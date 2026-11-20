@@ -40,7 +40,7 @@ in-situ calibrations of all paper movies, the development notes in `docs/` and t
 ```bash
 git clone https://github.com/qnano/simcode && cd simcode
 pip install -e .                                     # numpy, scipy, torch, torch-psf, dme, ... (pyproject.toml)
-python -m simcode.download_models                    # network weights of the example models m1809, g13 (GitHub release models-v2)
+python -m simcode.download_models                    # network weights of the example models m1809, g13 (GitHub release models-v3)
 python -m simcode.download_models --set pretrain     # only to train a new model: the pretraining networks
 ```
 
@@ -68,7 +68,7 @@ The baselines of the paper (`analysis/baselines`, on the `paper_figures` branch)
 ```bash
 export CUDA_VISIBLE_DEVICES=0
 python -m simcode.run --movie /mnt/data/dmdsf/bn_dnapaint/1809/cover1/2/simflux_5.5ms_500mW.tif \
-    --calib m1809/calib_1809_2_psf_v2.psf.zip --model m1809 --crop 5,5,110 --out out_1809_2
+    --calib m1809/calib_1809_2_psf_v4_axis.psf.zip --model m1809 --crop 5,5,110 --out out_1809_2
 python -m simcode.run --dataset 1809_2 --data-root /mnt/data/dmdsf/bn_dnapaint --out out_1809_2   # the same: a paper dataset
 ```
 
@@ -222,7 +222,7 @@ and every library function as arguments:
 python -m simcode.run --movie <movie.tif> --calib <calib or name in models/> --model m1809 --out <dir>
 python -m simcode.pipeline simcode/pipeline/configs/fourpi.py --work <4Pi work folder> --data <raw 4Pi movies> --only fourpi_MT
 ```
-`--calib m1809/calib_1809_2_psf_v2.psf.zip` works from anywhere (names are looked up in `<repo>/models`). The path
+`--calib m1809/calib_1809_2_psf_v4_axis.psf.zip` works from anywhere (names are looked up in `<repo>/models`). The path
 configuration of earlier versions (`simcode.json`, `~/.config/simcode.json`, `SIMCODE_CONFIG`, `SIMCODE_MODELS`,
 `SIMCODE_DATA`, `SIMCODE_OUT`, `SIMCODE_4PI`, `SIMCODE_4PI_DATA`, `DME_PATH`) was removed on 2026-11-16 and is not read.
 

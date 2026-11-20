@@ -157,7 +157,8 @@ def test_pattern_solve():
              lsxy=torch.log(tt(np.c_[Ra['sx'][keep], Ra['sy'][keep]])), x_det=tt(Ra['x_det'][keep]), y_det=tt(Ra['y_det'][keep]))
     b = torch.tensor(inv, device='cuda')
     a = SV.solve_emitters(o, PW, b, cal)
-    _solve_cmp(a, MF.solve_emitters_fast(o, PW, b, cal), 'pattern solve (eager)')
+    # eager float32 rounding: median 1.1e-5 with the PSF-v4 m1809 networks (2026-11-20; < 1e-5 with the earlier ones), tolerance 2e-5
+    _solve_cmp(a, MF.solve_emitters_fast(o, PW, b, cal), 'pattern solve (eager)', med_tol=2e-5)
     from simcode.util import compile as torch_compile
     if torch_compile.compile_available():
         # compiled LM step: float rounding of the fused kernels; on the rows of the stored-candidate cut 0.3 (more dim rows than

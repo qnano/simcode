@@ -1,0 +1,249 @@
+{
+ "source": "simcode.pipeline in-situ calibration of /mnt/data/dmdsf/bn_dnapaint/1809/cover1/2/simflux_5.5ms_500mW.tif (dataset 1809_2_psf_v3): per pattern axis PSF (Zernike 5-21 + focus + none blur, then frozen + photoselection 3); fit /mnt/data/dmdsf/bn_dnapaint/1809/cover1/2/simcode_results/psf_v4/fits/fit_final_j_psf.pt | final heights 0 - 0.4 um, all fits (out/merge_final/final_calib.py)",
+ "pixelsize_um": 0.10833,
+ "wavelength_um": 0.7,
+ "NA": 1.4900000095367432,
+ "n_imm": 1.518,
+ "n_med": 1.33,
+ "apod": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "zernike_noll": [
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  18,
+  19,
+  20,
+  21
+ ],
+ "zernike_waves": [
+  -0.0028562862426042557,
+  0.015123516321182251,
+  -0.004723037593066692,
+  0.015643076971173286,
+  0.004068656358867884,
+  0.0005002260440960526,
+  0.024981427937746048,
+  0.0016051902202889323,
+  -9.144442446995527e-05,
+  -0.003161926055327058,
+  -0.0027148642111569643,
+  -0.011753704398870468,
+  0.00136978377122432,
+  0.002492757048457861,
+  0.0022112650331109762,
+  0.002101212041452527,
+  -0.0011498730164021254
+ ],
+ "focus_um": 0.44736209511756897,
+ "npupil": 64,
+ "oversample": 2,
+ "pixel_integration": "exact",
+ "camera": {
+  "gain_e_per_adu": 0.4256,
+  "offset_adu": 103.926,
+  "readnoise_e": 0.9,
+  "maps": "camera_maps_1809_2_v2.npz",
+  "note": "paper camera v2 (models/m1809|m25 camera_maps_*_v2.npz, out/psf_v2/STATUS.md): gain 0.4256 e/ADU, offset map = fixed pattern + 103.93 ADU, read noise median 0.9 e (per-pixel map); the PSF fit used these maps per pixel (offset map subtracted, variance mu + rn^2 + extra^2 per pixel, extra = psf_v4.readnoise_extra_e)"
+ },
+ "pattern": {
+  "k_rad_per_px": [
+   [
+    -3.0361121132426843,
+    -0.06332418653825654
+   ],
+   [
+    0.0722638992883133,
+    -3.035080472349941
+   ]
+  ],
+  "pitch_nm": [
+   224.13845053520745,
+   224.19985960046563
+  ],
+  "depth": [
+   0.4964312471801269,
+   0.49989030890210223,
+   0.503592856783429,
+   0.5359260618330339,
+   0.5330509509323513,
+   0.5217187439654761
+  ],
+  "phase": [
+   0.292147596307904,
+   -1.7200325686318534,
+   2.417819291754098,
+   -1.864219011064094,
+   2.3274094712649025,
+   0.24525557813125634
+  ],
+  "relint": [
+   0.9780568113538111,
+   0.9834638134806839,
+   1.0384793762879074,
+   0.9962232287628827,
+   0.9858693972407242,
+   1.0179073746341167
+  ],
+  "note": "in-situ estimate from the track intensities (blocked slot order, angle = slot // 3); depth = regression modulation (diluted by bg / kinetics, low); used only by the simulators: the pipeline estimates the pattern from the data"
+ },
+ "tirf_depth_um": 0.082,
+ "emitter_z_median_um": 0.14558064937591553,
+ "psf_dipole_M_angle": [
+  [
+   [
+    0.3390466570854187,
+    -0.0014612795785069466,
+    0.0
+   ],
+   [
+    -0.0014612796949222684,
+    0.4090780019760132,
+    0.0
+   ],
+   [
+    0.0,
+    0.0,
+    0.2518753707408905
+   ]
+  ],
+  [
+   [
+    0.409068763256073,
+    0.0016679209657013416,
+    0.0
+   ],
+   [
+    0.0016679210821166635,
+    0.3390558958053589,
+    0.0
+   ],
+   [
+    0.0,
+    0.0,
+    0.2518753707408905
+   ]
+  ]
+ ],
+ "psf3d": {
+  "fit": "/mnt/data/dmdsf/bn_dnapaint/1809/cover1/2/simcode_results/psf_v4/fits/fit_final_j_psf.pt",
+  "gamma": 0.0700923278927803,
+  "zeta": 0.27086061239242554,
+  "e_dir": [
+   [
+    0.020852461457252502,
+    -0.9997825026512146
+   ],
+   [
+    0.9997166395187378,
+    0.023802801966667175
+   ]
+  ],
+  "resid_var": 1.0431995391845703,
+  "avg": false
+ },
+ "pixel_integration_note": "'exact' = torch-psf VectorialPSF pixel_integration 'spectral' (the exact pixel integral of the band-limited image, at oversample 2): needs a torch-psf with VectorialPSF.pixel_integration (branch pixint-fit, 1cf21b1 or later); a reader without it ignores the key and renders the box rule (wrong by ~1 % of the peak)",
+ "emitter_z_quantiles_um": {
+  "q01": 0.0023527846205979586,
+  "q05": 0.0452333502471447,
+  "q10": 0.06889133900403976,
+  "q25": 0.10849671065807343,
+  "q50": 0.14558064937591553,
+  "q75": 0.1857144832611084,
+  "q90": 0.26338672637939453,
+  "q95": 0.3888254165649414,
+  "q99": 0.39734360575675964
+ },
+ "emitter_z_range_um": [
+  0.0,
+  0.4
+ ],
+ "psf_v4": {
+  "run": "/mnt/data/dmdsf/bn_dnapaint/1809/cover1/2/simcode_results/psf_v3",
+  "fit": "/mnt/data/dmdsf/bn_dnapaint/1809/cover1/2/simcode_results/psf_v4/fits/fit_final_j_psf.pt",
+  "name": "in-situ PSF v4 (2026-11-19, out/pixint_final)",
+  "pixel_integration": "exact (torch-psf 'spectral', oversample 2, npupil 64)",
+  "model": "Zernike Noll 5-21 + focus + photoselection 3 (gamma, zeta per pattern axis), no blur (v3 decision); fitted jointly with the corrected variable-projection gradient (torch-psf fit_tracks_spline vp_grad=True, 317f708), warm start from v3 / continuation to convergence (cb0 chain V1 -> V4 -> V5, then all samples)",
+  "selection": "paired held-out NLL on 16000 cb1 samples, refit offsets limited to 5 px, samples whose refit ran off (|x| or |y| > 2 px) under any of the 13 compared PSFs excluded (164 = 1.0 %): V-family (vp_grad) -0.81 +- 0.04 nats / sample vs v3 rendered exactly (z -18.5); V1 / V2 / V4 / V5 tied within 0.006 nats / sample (their median heights differ by 18 nm: the height scale is weakly determined)",
+  "fit_note": "fit_final_j_psf.pt: all 85337 track samples, init the cb0 fit V5, x / y / z start = multi-start refit, 1500 iterations, cosine lr decay to 0.05",
+  "samples": "all 85337 track samples of the whole movie (120000 frames)",
+  "camera_maps": "camera_maps_1809_2_v2.npz (per pixel)",
+  "readnoise_extra_e": 0.5,
+  "zmax_um": 0.2,
+  "code": "simcode psfclean 5596c319 + out/pixint_final/fit4.py, torch-psf pixint-fit 317f708"
+ },
+ "emitter_z_fit_0to0p2": {
+  "note": "fitted heights of 16000 held-out (cb1) samples under this PSF (x, y, z refit, offsets up to 5.0 px, z in [0, 0.2] um); quantiles = the fits not pinned within 5 nm of the limits",
+  "n": 16000,
+  "pinned_low": 0.0165,
+  "pinned_high": 0.1076875,
+  "quantiles_all": {
+   "q05": 0.044409386813640594,
+   "q25": 0.10752253979444504,
+   "q50": 0.14209921658039093,
+   "q75": 0.16412919759750366,
+   "q95": 0.19662410020828247
+  },
+  "quantiles_nonpinned": {
+   "q05": 0.05045846104621887,
+   "q25": 0.10469795763492584,
+   "q50": 0.13728027045726776,
+   "q75": 0.15725763142108917,
+   "q95": 0.1858600527048111
+  },
+  "heldout_nll_per_px": 2.1828387549272255,
+  "heldout_chi2_per_px": 1.0421974658966064,
+  "heldout_nll_per_sample": 2856.198486328125,
+  "zmax_um": 0.2,
+  "refit_xy_limit_px": 5.0
+ },
+ "emitter_z_fit": {
+  "note": "FINAL (2026-11-19): heights of the 16000 held-out (cb1) samples refitted under the final per-axis v4 PSF with z in [0, 0.4] um (x, y, z refit, offsets up to 5 px); emitter_z_quantiles_um = quantiles of ALL fits (fits at z = 0 kept: emitters at the coverslip)",
+  "source_fit": "/mnt/data/dmdsf/bn_dnapaint/1809/cover1/2/simcode_results/psf_v4/fits/fit_final_j_psf.pt",
+  "fit_z04": "/home/jc/simcode2/out/train_v4/heights/fit_final_j_1809_z04_psf.pt",
+  "n": 16000,
+  "zmax_um": 0.4,
+  "pinned_low": 0.01425,
+  "pinned_high": 0.0375,
+  "quantiles_all": {
+   "q01": 0.0023527846205979586,
+   "q05": 0.0452333502471447,
+   "q10": 0.06889133900403976,
+   "q25": 0.10849671065807343,
+   "q50": 0.14558064937591553,
+   "q75": 0.1857144832611084,
+   "q90": 0.26338672637939453,
+   "q95": 0.3888254165649414,
+   "q99": 0.39734360575675964
+  },
+  "quantiles_nonpinned": {
+   "q01": 0.01894146390259266,
+   "q05": 0.05173155292868614,
+   "q10": 0.07224253565073013,
+   "q25": 0.10870242863893509,
+   "q50": 0.1441698968410492,
+   "q75": 0.18029075860977173,
+   "q90": 0.23559531569480896,
+   "q95": 0.2843931317329407,
+   "q99": 0.3911493122577667
+  },
+  "frac_above_0p2": 0.2031875,
+  "heldout_nll_per_px": 2.1828267825259475,
+  "heldout_chi2_per_px": 1.042195439338684,
+  "heldout_nll_per_sample": 2856.182861328125,
+  "refit_xy_limit_px": 5.0
+ }
+}

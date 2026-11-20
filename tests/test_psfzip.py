@@ -130,7 +130,7 @@ def test_zstack_member():
 
 
 def test_model_folders():
-    for m, f in (('m1809', 'calib_1809_2_psf_v2'), ('g13', 'calib_gauss1.3')):
+    for m, f in (('m1809', 'calib_1809_2_psf_v4_axis'), ('g13', 'calib_gauss1.3')):
         assert json.load(open(M(f'{m}/model.json')))[m]['psf'] == f'{f}.psf.zip'
     S = json.load(open(os.path.join(REPO, 'simcode', 'models.json')))
     for m in ('m1809', 'g13'):
