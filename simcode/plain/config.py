@@ -1,0 +1,61 @@
+"""
+Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys overrides DEFAULTS, nested sections merged).
+
+  psf          list of plain psf.zip files (simcode/plain/psf.py); the first one is THE PSF (templates, z unit), the others
+               are the training PSF bank's mismatch variants
+  psf_weights  draw probabilities of the bank (default equal)
+  pixel_nm     lateral pixel size (nm); z of the networks is in px of it
+  window       frames per window (3: frame t and its neighbours; one localization set per frame t)
+  camera       EMCCD / camera conversion of the movie: adu_per_e (ADU per photoelectron, EM gain included), offset (ADU),
+               rn_adu (read noise, ADU) -- also the simulator's camera
+  sim          overrides of the simulator ranges (simcode/plain/simulate.RANGES)
+  detector     training of the detector: steps, batch, size, lr, pct, w_off, seed, min_on, min_phot (centre-frame targets)
+  emitter      training of the emitter network: steps, batch, lr, pct, seed, ch, w_mr, w_slope
+  run          processing: p_min (rows), batch (windows per batch), k (max candidates per frame), crop (x0, x1, y0, y1) or null
+"""
+import copy, json, os
+
+DEFAULTS = dict(
+    psf=[], psf_weights=None, pixel_nm=117.6, window=3,
+    camera=dict(adu_per_e=17.0, offset=400.0, rn_adu=4.5),
+    sim={},
+    detector=dict(steps=30000, batch=16, size=64, lr=1e-3, pct=0.05, w_off=1.0, seed=0, min_on=0.5, min_phot=100.0,
+                  ckpt_every=5000, eval_every=2500),
+    emitter=dict(steps=40000, batch=16, size=64, lr=5e-4, pct=0.05, seed=1, ch=96, w_mr=2.0, w_slope=50.0, ckpt_every=10000,
+                 eval_every=4000),
+    run=dict(p_min=0.5, batch=24, k=1024, crop=None),
+)
+
+
+def merge(a, b):
+    out = copy.deepcopy(a)
+    for k, v in (b or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load(path=None, **over):
+    """DEFAULTS <- the file (yaml / json; a top-level 'plain' section is used if present) <- over"""
+    c = {}
+    if path:
+        with open(path) as f:
+            if path.endswith(('.yaml', '.yml')):
+                import yaml
+                c = yaml.safe_load(f) or {}
+            else:
+                c = json.load(f)
+        c = c.get('plain', c)
+        base = os.path.dirname(os.path.abspath(path))
+        c['psf'] = [p if os.path.isabs(p) else os.path.join(base, p) for p in c.get('psf', [])]
+    c = merge(merge(DEFAULTS, c), over)
+    if not c['psf']: raise ValueError('plain config: psf (list of plain psf.zip files) is required')
+    return c
+
+
+def sim_kw(c):
+    """PlainSim keyword arguments of a config (the camera and pixel size go into the simulator ranges)"""
+    cam = c['camera']
+    return dict(c['sim'], adu_per_e=cam['adu_per_e'], offset=cam['offset'], rn_adu=cam['rn_adu'], pixel_nm=c['pixel_nm'])

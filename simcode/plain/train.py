@@ -1,0 +1,316 @@
+"""
+Trainers of the plain-SMLM networks (no illumination pattern): the SIMCODE detector (detector/model.Detector) and emitter
+network (emitter/model.EmitterNet) with windows of T = 3 frames (frame t and its two neighbours), trained on
+simcode/plain/simulate.PlainSim; ONE localization set per frame t (the centre frame).
+
+  detector   input [B, T, H, W] photoelectrons; targets = the emitters ON in the centre frame (simulate/targets.assign on
+             the centre-frame slice of the ground truth: on-fraction >= min_on and >= min_phot photons in that frame;
+             0 < on-fraction < min_on = don't care); the context frames are input only. Loss = the SIMCODE detector loss
+             (focal BCE + offset NLL with the nn-bin weights; detector/train.loss_of).
+  emitter    candidates of the trained detector (p >= 0.5, matched one-to-one < 1 px to the centre-frame GT); 21 x 21 x T
+             patches with the neighbour channels and the PSF template (the first PSF of the config at z = 0); targets:
+             the matched emitter's photons in the T frames (0 where it is off), its x, y and z (px of the lateral pixel),
+             the bg at its pixel. Loss = the 2D recipe's (emitter/train.loss_terms) with T frames: nll_joint / T + x, y
+             prior NLL + z | x, y NLL + 0.1 bg + w_mr anti-shrinkage + w_slope slope.
+  held-out   fixed seeded simulated batches: detector recall at p >= 0.5 (1 px, one-to-one; centre-frame targets >= 200
+             photons, interior) per nn / photon bin and FP per window; emitter: x, y, z RMSE (nm) and z-scores vs the
+             predicted sigma per photon bin.
+Checkpoints {'model', 'args' (arch tag, T, ch, plain=1, config), 'step'} -> <out>/ckpt_<step>.pt, <out>/final.pt.
+usage: python -m simcode.plain.train detector --config <plain.yaml> --out <dir>
+       python -m simcode.plain.train emitter --config <plain.yaml> --detector <dir>/final.pt --out <dir>
+"""
+import argparse, json, os, time
+import numpy as np, torch
+import torch.nn.functional as F
+from simcode.util.checkpoint import save as ckpt_save
+from simcode.detector import model as dmodel
+from simcode.detector.train import loss_of
+from simcode.detector.select import select_subpixel, select_points
+from simcode.emitter.model import EmitterNet, ARCH as EM_ARCH, PP, NBR_PMIN, nbr_map, nbr_patches, nll_joint, nll_z, mod_slope
+from simcode.layers.blocks import extract_patches
+from simcode.simulate.targets import assign, gt_nn, nn_weights, match_gt
+from simcode.plain import config as pconf
+from simcode.plain.simulate import PlainSim, centre_gt
+
+dev = 'cuda'
+
+
+def make_sim(c, size):
+    return PlainSim(c['psf'], c['psf_weights'], size, size, c['window'], **pconf.sim_kw(c))
+
+
+class Template:
+    """PSF template column of the emitter network: the config's first PSF at the centre of the training z range (sim.zr)
+    on the PP x PP patch"""
+    def __init__(self, psf, z):
+        self.psf, self.z = psf.resized(PP), float(z)
+
+    @classmethod
+    def of_config(cls, c):
+        from simcode import psf as spsf
+        from simcode.plain.simulate import RANGES
+        zr = tuple(c['sim'].get('zr', RANGES['zr']))
+        return cls(spsf.calib_psf(c['psf'][0], PP, device=dev, z_range=zr), 0.5 * (zr[0] + zr[1]))
+
+    def __call__(self, off):
+        with torch.no_grad():
+            return self.psf.render(torch.cat([off, torch.full_like(off[:, :1], self.z)], 1))
+
+
+def det_targets(o, c, T):
+    tc = T // 2
+    g = centre_gt(o['gt'], tc)
+    H, W = o['frames'].shape[-2:]
+    label, ign, tid, off = assign(g, o['nb'], H, W, min_on=c['detector']['min_on'], min_phot=c['detector']['min_phot'])
+    pm = label > 0
+    w = torch.ones(int(pm.sum()), device=dev)
+    if pm.any():
+        gi = tid[pm]; w = nn_weights(g['fov'][gi], gt_nn(g)[gi])
+    wmap = torch.zeros_like(label); wmap[pm] = w
+    return label, ign, off, pm, w, wmap
+
+
+def hold_batches(sim, n, nb, seed):
+    H = []
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(seed)
+        for _ in range(n): H.append(sim.scene(nb))
+    return H
+
+
+@torch.no_grad()
+def eval_detector(net, H, T, thr=0.5):
+    from simcode.benchmark.gate_scenes_report import match
+    was = net.training; net.eval(); rec = {}; nfp = 0; nw = 0
+    for o in H:
+        fr = o['frames']; S = fr.shape[-1]
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            out = net(fr)
+        cc = select_points(out, k=1024, p_min=thr)
+        kp = torch.isfinite(cc['logit'])
+        b, x, y = cc['b'][kp].cpu().numpy(), cc['x'][kp].cpu().numpy(), cc['y'][kp].cpu().numpy()
+        G = centre_gt(o['gt'], T // 2); act = G['onf'][:, 0] > 0
+        gx, gy, gf = G['x'][act].cpu().numpy(), G['y'][act].cpu().numpy(), G['fov'][act].cpu().numpy()
+        ph = G['phot'][act, 0].cpu().numpy(); onf = G['onf'][act, 0].cpu().numpy()
+        nnd = gt_nn({k: v[act] for k, v in G.items()}).cpu().numpy()
+        og = match(gf, gx, gy, b, x, y, 1.0)
+        hit = np.zeros(len(gx), bool); hit[og[og >= 0]] = True
+        inter = (gx >= 4) & (gx < S - 4) & (gy >= 4) & (gy < S - 4)
+        tgt = inter & (ph >= 200) & (onf >= 0.5)
+        oin = (x >= 4) & (x < S - 4) & (y >= 4) & (y < S - 4)
+        nfp += int(((og < 0) & oin).sum()); nw += o['nb']
+        for nm, (a, bb) in (('nn<1.5', (0, 1.5)), ('nn1.5-3', (1.5, 3)), ('nn>3', (3, 1e9))):
+            for pl, phh in ((200, 700), (700, 2000), (2000, 1e9)):
+                m = tgt & (nnd >= a) & (nnd < bb) & (ph >= pl) & (ph < phh)
+                r = rec.setdefault(f'{nm}|{pl}-{phh:.0f}', [0, 0]); r[0] += int(hit[m].sum()); r[1] += int(m.sum())
+        r = rec.setdefault('all', [0, 0]); r[0] += int(hit[tgt].sum()); r[1] += int(tgt.sum())
+    if was: net.train()
+    return dict(recall={k: (round(v[0] / max(v[1], 1), 4), v[1]) for k, v in rec.items()}, fp_per_win=nfp / max(nw, 1))
+
+
+def train_detector(c, out, init=''):
+    from simcode.util.proctitle import set_title; set_title('plain-detector')
+    d = c['detector']; T = c['window']
+    os.makedirs(out, exist_ok=True)
+    args = dict(arch=dmodel.ARCH, up=1, inp='stem', T=T, ch=[48, 96, 160], stem_ch=16, plain=1, config=c, init=init)
+    json.dump(args, open(out + '/args.json', 'w'), indent=1)
+    torch.manual_seed(d['seed'])
+    sim = make_sim(c, d['size'])
+    net = dmodel.build(args).to(dev)
+    if init:
+        sd = torch.load(init, map_location=dev, weights_only=False)['model']
+        if sd['cin.weight'].shape == net.cin.weight.shape: net.load_state_dict(sd)
+        else: dmodel.init_T(net, sd)
+    Hd = hold_batches(sim, 16, 16, 777)
+    opt = torch.optim.AdamW(net.parameters(), lr=d['lr'], weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=d['lr'], total_steps=d['steps'] + 1, pct_start=d['pct'])
+    log = open(out + '/log.jsonl', 'a'); elog = open(out + '/eval.jsonl', 'a'); t0 = time.time()
+    for step in range(d['steps'] + 1):
+        with torch.no_grad():
+            o = sim.scene(d['batch'])
+            label, ign, off, pm, w, wmap = det_targets(o, c, T)
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            pr = net(o['frames'])
+        loss, l_det, l_off, e, lg = loss_of(pr, label, ign, off, pm, w, wmap, d['w_off'])
+        opt.zero_grad(set_to_none=True)
+        if torch.isfinite(loss):
+            loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step()
+        sched.step()
+        if step % 250 == 0:
+            with torch.no_grad():
+                rm = float(e.pow(2).mean().sqrt()) if pm.any() else float('nan')
+                rc = float((torch.sigmoid(lg)[pm] > 0.5).float().mean()) if pm.any() else float('nan')
+            r = dict(step=step, t=round(time.time() - t0), loss=loss.item(), det=l_det.item(), off=l_off.item(), cell_recall=rc,
+                     n_pos=int(pm.sum()), off_rmse_px=rm, lr=sched.get_last_lr()[0])
+            log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
+        if step % d['eval_every'] == 0 and step > 0:
+            ev = eval_detector(net, Hd, T)
+            elog.write(json.dumps(dict(step=step, **ev)) + '\n'); elog.flush(); print('EVAL', step, json.dumps(ev), flush=True)
+        if step % d['ckpt_every'] == 0 and step > 0:
+            ckpt_save(dict(model=net.state_dict(), args=args, step=step), out + f'/ckpt_{step}.pt')
+    ckpt_save(dict(model=net.state_dict(), args=args, step=d['steps']), out + '/final.pt')
+
+
+# ------------------------------------------------------------------------------------------------ emitter network
+def loss_terms(out, Ig, tx, ty, tz, bgt, nnd, wt, w_mr, w_slope):
+    """emitter/train.loss_terms with T frames (the normalisations / T instead of / 6)"""
+    T = Ig.shape[1]
+    iso_w = (nnd >= 2.0).float()
+    ex = tx - out['x']; ey = ty - out['y']; ls = out['lsxy']
+    zp = torch.stack([ex / ls[:, 0].exp(), ey / ls[:, 1].exp()], 1)
+    nll_i, z = nll_joint(Ig, out['I'], out['L'], out['C'], zp)
+    nll_I = (wt * nll_i).mean()
+    nll_p = (wt * (0.5 * (ex / ls[:, 0].exp()) ** 2 + ls[:, 0] + 0.5 * (ey / ls[:, 1].exp()) ** 2 + ls[:, 1])).mean()
+    l_z = (wt * nll_z(out, tx, ty, tz)).mean()
+    cn = (Ig.clamp(min=0).sum(1, keepdim=True) / T + 30).sqrt()
+    mr = ((out['I'] - out['I'].mean(1, keepdim=True)) - (Ig - Ig.mean(1, keepdim=True))) / cn
+    l_mr = (wt[:, None] * F.huber_loss(mr, torch.zeros_like(mr), delta=3.0, reduction='none')).mean()
+    am = out['I'] - out['I'].mean(1, keepdim=True); gm = Ig - Ig.mean(1, keepdim=True)
+    slope_b = (am * gm * iso_w[:, None]).sum() / (gm * gm * iso_w[:, None]).sum().clamp(min=1e-6)
+    l_sl = (1 - slope_b) ** 2
+    l_bg = (wt[:, None] * ((out['bg'] - bgt) ** 2) / (bgt + 1.0)).mean()
+    loss = nll_I / T + nll_p + l_z + 0.1 * l_bg + w_mr * l_mr + w_slope * l_sl
+    rec = dict(nll_I=nll_I.item(), nll_p=nll_p.item(), l_z=l_z.item(), bg=l_bg.item(), mr=l_mr.item(), slope_iso=slope_b.item(), n=len(Ig),
+               zI=float((z ** 2).mean().sqrt()), pos_rmse=float(torch.sqrt((ex ** 2 + ey ** 2).mean() / 2)),
+               zp_rms=float((zp ** 2).mean().sqrt()), z_rmse=float((out['z'] - tz).pow(2).mean().sqrt()))
+    return loss, rec
+
+
+@torch.no_grad()
+def candidates(det, fr):
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        dd = det(fr)
+    lgm = dd['logit'].float()
+    cc = select_subpixel(lgm, dd['dxy'].float(), 1024, p_min=NBR_PMIN, radius=0.7)
+    kp = torch.isfinite(cc['logit'])
+    nbr = nbr_map(lgm, *(cc[k][kp] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit')))
+    return cc, nbr, lgm
+
+
+@torch.no_grad()
+def emitter_inputs(o, sim, det, col, T):
+    """matched candidates of a batch and the network inputs / targets (None if no match)"""
+    fr = o['frames']; tc = T // 2
+    cc, nbr, lgm = candidates(det, fr)
+    c5 = dict(cc, logit=torch.where(cc['logit'] >= 0, cc['logit'], torch.full_like(cc['logit'], -float('inf'))))
+    G = o['gt']
+    m = match_gt(dict(o, gt=centre_gt(G, tc)), c5)
+    if m is None: return None
+    g = m['g']
+    off = torch.stack([m['x'] - m['ix'].float(), m['y'] - m['iy'].float()], 1)
+    pt = extract_patches(fr, m['b'], m['iy'], m['ix'])
+    p_own = torch.sigmoid(lgm[m['b'], m['iy'], m['ix']])
+    nbp = nbr_patches(nbr, m['b'], m['iy'], m['ix'], m['x'], m['y'], p_own)
+    H, W = fr.shape[-2:]
+    tx, ty = G['x'][g], G['y'][g]
+    bgt = o['bg'][G['fov'][g], :, torch.round(ty).long().clamp(0, H - 1), torch.round(tx).long().clamp(0, W - 1)]
+    return dict(m=m, pt=pt, off=off, psf=col(off), nbp=nbp, Ig=G['phot'][g], tx=tx, ty=ty, tz=sim.z_px(G['z'][g]), bgt=bgt,
+                wt=nn_weights(G['fov'][g], m['nn']))
+
+
+def run_head(head, q):
+    out = head(q['pt'], None, q['off'], q['psf'], q['nbp'])
+    out['x'] = q['m']['x'] + out['dxy'][:, 0]; out['y'] = q['m']['y'] + out['dxy'][:, 1]
+    return out
+
+
+@torch.no_grad()
+def eval_emitter(head, det, sim, col, H, T, px_nm):
+    was = head.training; head.eval(); acc = {}
+    for o in H:
+        q = emitter_inputs(o, sim, det, col, T)
+        if q is None: continue
+        out = run_head(head, q)
+        ph = q['Ig'][:, T // 2]
+        ex, ey = out['x'] - q['tx'], out['y'] - q['ty']
+        sx, sy = out['lsxy'][:, 0].exp(), out['lsxy'][:, 1].exp()
+        zc = out['z']
+        var_z = out['lsz'].exp() ** 2 + (out['bz'][:, 0] * sx) ** 2 + (out['bz'][:, 1] * sy) ** 2
+        ez = zc - q['tz']
+        for nm, (a, b) in (('<700', (0, 700)), ('700-2000', (700, 2000)), ('2000-5000', (2000, 5000)), ('>5000', (5000, 1e9))):
+            mm = (ph >= a) & (ph < b) & (q['m']['nn'] >= 2.0)
+            if not mm.any(): continue
+            r = acc.setdefault(nm, dict(n=0, e2=0.0, z2=0.0, ez2=0.0, zz2=0.0, eI=[]))
+            r['n'] += int(mm.sum()); r['e2'] += float((ex[mm] ** 2 + ey[mm] ** 2).sum() / 2)
+            r['z2'] += float(((ex[mm] / sx[mm]) ** 2 + (ey[mm] / sy[mm]) ** 2).sum() / 2)
+            r['ez2'] += float((ez[mm] ** 2).sum()); r['zz2'] += float((ez[mm] ** 2 / var_z[mm]).sum())
+            r['eI'].append(((out['I'][mm, T // 2] - ph[mm]) / ph[mm]).cpu())
+    if was: head.train()
+    res = {}
+    for k, r in acc.items():
+        n = r['n']; eI = torch.cat(r['eI'])
+        res[k] = dict(n=n, xy_rmse_nm=round(float(np.sqrt(r['e2'] / n)) * px_nm, 2), xy_zrms=round(float(np.sqrt(r['z2'] / n)), 3),
+                      z_rmse_nm=round(float(np.sqrt(r['ez2'] / n)) * px_nm, 2), z_zrms=round(float(np.sqrt(r['zz2'] / n)), 3),
+                      I_bias=round(float(eI.median()), 4))
+    return res
+
+
+def train_emitter(c, out, detector, init=''):
+    from simcode.util.proctitle import set_title; set_title('plain-emitter')
+    e = c['emitter']; T = c['window']
+    os.makedirs(out, exist_ok=True)
+    args = dict(arch=EM_ARCH, T=T, ch=e['ch'], bf16=1, z3d=1, plain=1, config=c, detector=os.path.abspath(detector), init=init)
+    json.dump(args, open(out + '/args.json', 'w'), indent=1)
+    torch.manual_seed(e['seed'])
+    sim = make_sim(c, e['size'])
+    det, _ = dmodel.load(detector)
+    for p_ in det.parameters(): p_.requires_grad_(False)
+    head = EmitterNet(T, e['ch'], P=PP, bf16=True).to(dev)
+    if init: head.load_state_dict(torch.load(init, map_location=dev, weights_only=False)['model'])
+    col = Template(sim.psf, 0.5 * (sim.p['zr'][0] + sim.p['zr'][1]))
+    Hd = hold_batches(sim, 16, 16, 909)
+    opt = torch.optim.AdamW(head.parameters(), lr=e['lr'], weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=e['lr'], total_steps=e['steps'] + 1, pct_start=e['pct'])
+    log = open(out + '/log.jsonl', 'a'); elog = open(out + '/eval.jsonl', 'a'); t0 = time.time()
+    acc = {}; IS, GS = [], []
+    for step in range(e['steps'] + 1):
+        q = emitter_inputs(sim.scene(e['batch']), sim, det, col, T)
+        if q is None:
+            sched.step(); continue
+        o = run_head(head, q)
+        loss, rec = loss_terms(o, q['Ig'], q['tx'], q['ty'], q['tz'], q['bgt'], q['m']['nn'], q['wt'], e['w_mr'], e['w_slope'])
+        opt.zero_grad(set_to_none=True)
+        if torch.isfinite(loss):
+            loss.backward(); torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0); opt.step()
+        else:
+            acc['nonfinite'] = acc.get('nonfinite', 0) + 1
+        sched.step()
+        IS.append(o['I'].detach()); GS.append(q['Ig'])
+        for k, v in rec.items(): acc[k] = acc.get(k, 0) + v
+        acc['_n'] = acc.get('_n', 0) + 1
+        if step % 200 == 0:
+            n_ = acc.pop('_n', 1)
+            r = dict(step=step, t=round(time.time() - t0), lr=sched.get_last_lr()[0], slope=mod_slope(torch.cat(IS), torch.cat(GS)),
+                     **{k: v / n_ for k, v in acc.items()})
+            acc.clear(); IS.clear(); GS.clear()
+            log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
+        if step % e['eval_every'] == 0 and step > 0:
+            ev = eval_emitter(head, det, sim, col, Hd, T, c['pixel_nm'])
+            elog.write(json.dumps(dict(step=step, **ev)) + '\n'); elog.flush(); print('EVAL', step, json.dumps(ev), flush=True)
+        if step % e['ckpt_every'] == 0 and step > 0:
+            ckpt_save(dict(model=head.state_dict(), args=args, step=step), out + f'/ckpt_{step}.pt')
+    ckpt_save(dict(model=head.state_dict(), args=args, step=e['steps']), out + '/final.pt')
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description='trainers of the plain-SMLM networks')
+    ap.add_argument('net', choices=('detector', 'emitter'))
+    ap.add_argument('--config', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--detector', default='', help='emitter: the trained plain detector')
+    ap.add_argument('--init', default='')
+    ap.add_argument('--steps', type=int, default=None, help='override of the config steps (smoke runs)')
+    a = ap.parse_args(argv)
+    c = pconf.load(a.config)
+    if a.steps is not None:
+        c[a.net]['steps'] = a.steps
+        c[a.net]['eval_every'] = min(c[a.net]['eval_every'], max(1, a.steps)); c[a.net]['ckpt_every'] = max(a.steps, 1)
+    if a.net == 'detector':
+        train_detector(c, a.out, a.init)
+    else:
+        if not a.detector: raise SystemExit('--detector is required')
+        train_emitter(c, a.out, a.detector, a.init)
+
+
+if __name__ == '__main__':
+    main()

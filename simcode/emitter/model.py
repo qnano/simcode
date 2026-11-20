@@ -92,11 +92,12 @@ class EmitterNet(nn.Module):
     checkpoint without these rows loads with zero rows (pad_out): C = 0 = the independent prior / intensity model it was trained
     with. z | x, y as above."""
     NZ = 4      # appended z outputs
-    NC = 12     # appended joint-covariance outputs (C, T x 2, row-major)
+    NC = 12     # appended joint-covariance outputs (C, T x 2, row-major) of the 6-frame networks (instances: self.NC = 2 T)
 
     def __init__(self, T=6, ch=96, nblk=4, P=21, bf16=True, illum=False):
         super().__init__()
         self.T, self.P, self.bf16, self.illum = T, P, bf16, bool(illum)
+        self.NC = 2 * T     # joint-covariance outputs C [T, 2] (12 for the 6-frame networks)
         cin = 2 * T + 4 + 2
         self.cin = nn.Conv2d(cin, ch, 3, padding=1)
         self.blk = nn.Sequential(*[ResBlock(ch, 1 + (i % 2)) for i in range(nblk)])
@@ -201,16 +202,17 @@ def pad_out(sd, head):
     return sd
 
 
-def is_3d(sd):
-    """True for a state dict of a 3D head (the z rows of the out layer exist; with or without the joint C rows)"""
-    T = 6; nt = T * (T + 1) // 2; n0 = T + nt + 4 + T + EmitterNet.NZ
-    return sd['out.weight'].shape[0] in (n0, n0 + EmitterNet.NC)
+def is_3d(sd, T=6):
+    """True for a state dict of a 3D head (the z rows of the out layer exist; with or without the joint C rows); T = window
+    length of the network (6; plain SMLM 3)"""
+    nt = T * (T + 1) // 2; n0 = T + nt + 4 + T + EmitterNet.NZ
+    return sd['out.weight'].shape[0] in (n0, n0 + 2 * T)
 
 
-def is_joint(sd):
+def is_joint(sd, T=6):
     """True for a state dict with the joint prior / intensity covariance rows (C)"""
-    T = 6; nt = T * (T + 1) // 2
-    return sd['out.weight'].shape[0] == T + nt + 4 + T + EmitterNet.NZ + EmitterNet.NC
+    nt = T * (T + 1) // 2
+    return sd['out.weight'].shape[0] == T + nt + 4 + T + EmitterNet.NZ + 2 * T
 
 
 def nll_full(Ig, I, L):
@@ -324,7 +326,8 @@ def load(ck):
         return fourpi.load(resolve(ck))[0]
     if EMITTER_ARCH_TAGS.get(a.get('arch', ARCH), a.get('arch', ARCH)) != ARCH:
         raise ValueError(f"{ck}: emitter network arch {a.get('arch')!r} is not supported (only the neighbour-aware {ARCH!r} network)")
-    net = EmitterNet(6, a.get('ch', 96), P=PP, bf16=bool(a.get('bf16', 1)), illum=is_pass2(c['model'])).to(dev)
-    net.z3d = is_3d(c['model'])
+    T = int(a.get('T', 6))          # window length (args 'T': the plain-SMLM networks, simcode/plain; earlier checkpoints: 6)
+    net = EmitterNet(T, a.get('ch', 96), P=PP, bf16=bool(a.get('bf16', 1)), illum=is_pass2(c['model'])).to(dev)
+    net.z3d = is_3d(c['model'], T)
     net.load_state_dict(pad_out(c['model'], net)); net.eval()
     return net

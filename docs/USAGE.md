@@ -69,3 +69,28 @@ Other tables: `Dataset.load('smlm.npy', window=6)` (preprint code), `Dataset.loa
 window // 2).
 
 Command line: `python -m simcode.dataset out/run1 sel.hdf5 12` prints the summary and writes the selection (<= 12 nm).
+
+## Plain SMLM (no illumination pattern)
+
+`simcode/plain/` runs SIMCODE's two networks (the detector and the emitter network) on ordinary SMLM movies, without an
+illumination pattern, pattern estimation or pattern solve (DECODE-like: a window of 3 frames [t-1, t, t+1] as input, one
+localization set per frame t). The position is the emitter network's position prior (x, y, z | x, y with its covariance).
+
+- **PSF**: a plain psf.zip, either a measured spline table (`python -m simcode.plain.psf <knots.pt> <out.psf.zip>
+  --gain_adu_per_e 17 --offset 400 --readnoise_adu 4.5 --excess 2 --pixel_nm 117.6`: torch-psf psf.zip with a
+  `spline` channel (Catmull-Rom pixel table) and the camera block, EMCCD = `type emccd`, `excess_noise 2`) or a SIMCODE
+  calibration (calib json / psf.zip of a vectorial fit, rendered as its integrated cubic B-spline). Both are read by
+  `simcode.psf.calib_psf`.
+- **Config** (yaml / json; keys and defaults: `simcode/plain/config.py`): `psf` (list; the first is the PSF, the others
+  training PSF-mismatch variants), `psf_weights`, `pixel_nm`, `window` (3), `camera` {adu_per_e, offset, rn_adu},
+  `sim` (training ranges of `simcode/plain/simulate.RANGES`: density, on-time, photons, background, z range, ...),
+  `detector` / `emitter` (training steps, batch, lr), `run` (p_min, batch).
+- **Train**: `python -m simcode.plain.train detector --config plain.yaml --out runs/det`, then
+  `python -m simcode.plain.train emitter --config plain.yaml --detector runs/det/final.pt --out runs/em`; a model folder
+  holds `detector.pt` and `emitter.pt`.
+- **Run**: `python -m simcode.plain.run --config plain.yaml --model <model folder> --movie a.tif [b.tif ...] --out <dir>`
+  -> `<dir>/locs_plain.hdf5` (`Dataset.load`; one row per localization and frame, `n_frames` 1; fields pos (x, y, z px,
+  z in px of the lateral pixel), crlb (sx, sy, sz), cov, photons (frame t), sphot, intensities (the 3 window frames), bg,
+  score (detector p)).
+- **Pipeline**: acquisition config `setup: plain` with a `plain` section (stages train, process, report;
+  `plain.model` = an existing model folder skips training): `python -m simcode.pipeline <config>`.
