@@ -30,7 +30,7 @@ FIT_NPUPIL, FIT_OVERSAMPLE = 64, 2
 # _psf.pt / _psf.json and the calibration (calib_dict: pixel_integration, only when not 'box'). Default 'exact' since
 # 2026-11-19 (the v4 PSFs; 'box' only to reproduce older fits)
 FIT_PIXEL_INTEGRATION = 'exact'
-TORCH_PSF_PIXEL_INTEGRATION = {'exact': 'spectral'}        # SIMCODE (config psf.pixel_integration) -> torch-psf VectorialPSF names
+TORCH_PSF_PIXEL_INTEGRATION = {'exact': spsf.PIXEL_INTEGRATION_NAME['exact']}     # SIMCODE (config psf.pixel_integration) -> torch-psf VectorialPSF names
 
 
 class Fit:

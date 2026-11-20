@@ -24,6 +24,7 @@ Writes <work>/<step>/... (json / pt / npz) and logs.
 usage: python analysis/plain_smlm/insitu.py <step> [options]"""
 import argparse, json, math, os, subprocess, sys, time
 import numpy as np, torch
+from simcode import psf as spsf
 
 OUT = '/home/jc/simcode2/out/plain_smlm/psf/insitu'
 MOVIE = '/mnt/data/dmdsf/simcode2_out/plain_smlm/cache/tub_f0_40000.npy'
@@ -67,9 +68,12 @@ def st_tracks(a):
 
 # ------------------------------------------------------------------------------------------------ vectorial fit
 def bead_start(path):
+    """Zernikes, NA, apodization, n_med and the pixel size (um; a pair (x, y) for a non-square bead fit) of a bead fit"""
     S = torch.load(path, weights_only=False)
     J = json.load(open(path[:-3] + '.json'))
-    return S['zcoef'].float(), float(J['NA']), torch.as_tensor(S['apod']).float(), float(J['n_med'])
+    pix = S.get('pixel_um', OPTICS['pixel_um'])
+    pix = tuple(float(v) for v in pix) if isinstance(pix, (list, tuple)) else float(pix)
+    return S['zcoef'].float(), float(J['NA']), torch.as_tensor(S['apod']).float(), float(J['n_med']), pix
 
 
 def make_fit(R, optics, zc, apod, dev='cuda'):
@@ -89,6 +93,32 @@ def tracks_single(D, sel, dev='cuda'):
     return tr, torch.zeros_like(groups)
 
 
+def fit_tracks_z0():
+    """torch_psf fit_tracks with the per-sample heights started at given values (keyword z0_um [B]; torch-psf starts every
+    sample at zmax / 2, and with astigmatism a sample started on the wrong side of the focus can stay there): the same
+    function, its z initialisation line replaced (source copied at import time from the torch-psf in use)."""
+    import inspect, textwrap
+    from torch_psf.estimation import tracks as T_
+    src = textwrap.dedent(inspect.getsource(T_.fit_tracks))
+    old = 'zr = torch.zeros(B, device=dev, requires_grad=True)'
+    if old not in src: raise RuntimeError('fit_tracks changed: cannot set the starting heights')
+    i = src.index('):', src.index('def fit_tracks('))
+    src = src[:i] + ', z0_um=None' + src[i:]
+    src = src.replace('def fit_tracks(', 'def fit_tracks_z0(').replace(old,
+        'zr = (torch.zeros(B, device=dev) if z0_um is None else torch.logit((z0_um.to(dev) / zmax_um).clamp(0.02, 0.98))).requires_grad_(True)')
+    ns = dict(T_.__dict__); exec(src, ns)
+    return ns['fit_tracks_z0']
+
+
+def z_starts_of(tr, m, zmax, iters=150):
+    """per-sample heights of the samples tr under the model m (frozen; multi-start z, heldout_tracks)"""
+    from simcode.psf import heldout_tracks
+    spl = m.to_spline(tr.rois.shape[-1], (0.0, zmax), **spsf.SPLINE_KIND, oversample=2, dz_um=0.02, zpad=6, xy_limit=3.0)
+    h = heldout_tracks(tr, m, readnoise_e=RN_ADU * G_EFF, zmax_um=zmax, refit_psfs=spl,
+                       z_starts_um=tuple(f * zmax for f in (0.15, 0.35, 0.55, 0.75, 0.9)), iters=iters)
+    return torch.tensor(h['z'], dtype=torch.float32)
+
+
 def st_fit(a):
     from simcode.pipeline import psf_fit, psf_stage
     from simcode.psf import fit_tracks
@@ -96,8 +126,8 @@ def st_fit(a):
     a_zmax[0] = a.zmax
     D = dict(np.load(a.work + '/tracks/tracks.npz'))
     R = D['rois'].shape[-1]
-    zb, NA, apod, nmed = bead_start(a.beads)
-    optics = dict(OPTICS, NA=NA, n_med=a.n_med if a.n_med else OPTICS['n_med'])
+    zb, NA, apod, nmed, pix = bead_start(a.beads)
+    optics = dict(OPTICS, NA=NA, n_med=a.n_med if a.n_med else OPTICS['n_med'], pixel_um=pix)
     starts = []
     if a.init_pt:                     # continue a previous fit (its Zernikes + focus)
         S0 = torch.load(a.init_pt, weights_only=False)
@@ -114,7 +144,12 @@ def st_fit(a):
         F = make_fit(R, optics, z, apod)
         m = F.model
         t0 = time.time()
-        est = fit_tracks(tr, m, readnoise_e=RN_ADU * G_EFF, zmax_um=a.zmax, iters=a.iters, warmup=100, focus_um=f, blur=a.blur,
+        kw = {}
+        if a.z0:
+            m0 = m.resampled(R); m0.focus_um = f
+            kw['z0_um'] = z_starts_of(tr, m0, a.zmax)
+            log(f'{nm}: per-sample start heights q05/50/95 {np.quantile(kw["z0_um"].numpy(), [0.05, 0.5, 0.95]).round(3).tolist()}')
+        est = (fit_tracks_z0() if a.z0 else fit_tracks)(tr, m, **kw, readnoise_e=RN_ADU * G_EFF, zmax_um=a.zmax, iters=a.iters, warmup=100, focus_um=f, blur=a.blur,
                          groups=groups, ngroups=1, fix_zernike=bool(a.fix_zernike),
                          log=lambda it, tot, t, zc: (it % 100 == 0 or it == a.iters - 1) and log(f'{nm} {it:5d} nll/px {tot:.5f} |Z| {zc.norm().item():.3f}'))
         rep = est['report']; p = est['psf']
@@ -128,7 +163,7 @@ def st_fit(a):
     r, p = best
     pt = dict(zcoef=p.zcoef.detach().cpu(), NA=torch.tensor(r['NA']), apod=apod, focus=torch.tensor(r['focus']),
               logrn=torch.tensor(math.log(RN_ADU * G_EFF)), offset=torch.tensor(OFFSET), gain=G_EFF, zmax=a.zmax, optics=optics,
-              pixel_integration='spectral', **({'extras': dict(blur_px2=[r['blur_px2']])} if r['blur_px2'] is not None else {}))
+              pixel_integration=spsf.PIXEL_INTEGRATION_NAME['exact'], **({'extras': dict(blur_px2=[r['blur_px2']])} if r['blur_px2'] is not None else {}))
     torch.save(pt, d + f'/{a.name}_psf.pt')
     json.dump(dict(best=r['name'], fits=allres, nsamples=int(len(sel)), zmax=a.zmax, optics=optics, beads=a.beads,
                    fix_zernike=a.fix_zernike, blur=a.blur), open(d + f'/{a.name}_psf.json', 'w'), indent=1)
@@ -150,7 +185,8 @@ def vec_from_pt(pt, R, dev='cuda'):
     from simcode import psf as spsf
     S = torch.load(pt, weights_only=False)
     o = dict(S['optics']); o['NA'] = float(S['NA'])
-    m = spsf.VectorialPSF.from_optics(spsf.Optics.from_dict(o), R, npupil=64, oversample=2, device=dev, pixel_integration='spectral')
+    if isinstance(o.get('pixel_um'), (list, tuple)): o['pixel_um'] = tuple(float(v) for v in o['pixel_um'])
+    m = spsf.VectorialPSF.from_optics(spsf.Optics.from_dict(o), R, npupil=64, oversample=2, device=dev, pixel_integration=spsf.PIXEL_INTEGRATION_NAME['exact'])
     with torch.no_grad():
         m.zcoef.copy_(S['zcoef'].to(dev)); m.apod.copy_(torch.as_tensor(S['apod']).to(dev))
     m.focus_um = float(S['focus'])
@@ -228,10 +264,66 @@ def st_refine(a):
                        log=lambda *x: log(*[v for v in x if not torch.is_tensor(v)]))
     p = r['psf']
     rep = r.get('report', {})
+    if a.zfix:
+        p, zr = zremap(p, spl_copy(spl, K0), log)
+        rep = dict(rep, zremap=zr)
     log('refine report', json.dumps({k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in rep.items()}), f'{time.time() - t0:.0f} s')
     spsf.save_zip(d + f'/{a.name}.psf.zip', p, source=m, camera=spsf.Camera(gain_e_per_adu=G_EFF, offset_adu=OFFSET, readnoise_e=RN_ADU * G_EFF, type='emccd'),
                   acquisition=dict(note='B-spline refinement of ' + a.vec, z_heights_um=[0.0, zmax]))
     log('written', d + f'/{a.name}.psf.zip')
+
+
+def spl_copy(spl, K):
+    import copy as _c
+    q = _c.copy(spl); q.knots = K.reshape(1, *K.shape[-3:]).clone(); return q
+
+
+@torch.no_grad()
+def zmap(p, ref, n=121, photons=1e5, bg=1.0):
+    """z_ref(z): noise-free bright emitters at x = y = 0 and n heights inside p's z range rendered with p, localized with
+    ref (torch_psf.fit.localize, multi-start) -> (z [n], z_ref [n]) um"""
+    from torch_psf.fit import localize
+    zl = p.z_range; z = torch.linspace(zl[0] + 0.02, zl[1] - 0.02, n, device='cuda')
+    mu = photons * p.render(torch.stack([torch.zeros_like(z), torch.zeros_like(z), z], 1)) + bg
+    th, _ = localize(ref, mu, None, zstarts=9)
+    return z.cpu().numpy(), th[:, 2].cpu().numpy()
+
+
+def zremap(p, ref, log):
+    """the refined spline p with its z axis remapped onto that of ref (its vectorial base): P'(z) = P(g^-1(z)) with
+    g = z_ref(z) of zmap (a monotone fit, linear beyond the measured range): the coefficient planes of P are evaluated
+    along z (cubic B-spline in z) at g^-1(z_k) for every knot plane z_k and prefiltered along z again. The PSF shapes are
+    unchanged (the held-out likelihood, which refits z per sample, cannot see the remap); only the z label of each
+    shape is restored to the base model's (the axial gauge the free knots can warp)."""
+    from torch_psf.spline import bspline_prefilter
+    z, zr = zmap(p, ref)
+    o = np.argsort(z); z, zr = z[o], zr[o]
+    ok = np.isfinite(zr)
+    c = np.polyfit(z[ok], zr[ok], 5)
+    zf = np.linspace(z[0], z[-1], 2001); gf = np.polyval(c, zf)
+    mono = bool(np.all(np.diff(gf) > 0))
+    if not mono: raise RuntimeError('z map of the refined spline is not monotone: no remap')
+    # g^-1 at the knot planes (linear extension beyond the fitted range with the end slopes)
+    zk = p.zs.cpu().numpy()
+    s0 = (gf[1] - gf[0]) / (zf[1] - zf[0]); s1 = (gf[-1] - gf[-2]) / (zf[-1] - zf[-2])
+    t = np.interp(zk, gf, zf)
+    t = np.where(zk < gf[0], zf[0] + (zk - gf[0]) / s0, t); t = np.where(zk > gf[-1], zf[-1] + (zk - gf[-1]) / s1, t)
+    K = p.knots[0].double()                                              # [nz, nv, nu] coefficients
+    u = (torch.tensor(t, device=K.device, dtype=torch.float64) - float(p.zs[0])) / p.hz      # plane coordinate
+    j0 = torch.floor(u).long(); fr = u - j0
+    B = lambda x: torch.where(x.abs() < 1, 2 / 3 - x ** 2 + x.abs() ** 3 / 2, torch.where(x.abs() < 2, (2 - x.abs()) ** 3 / 6, torch.zeros_like(x)))
+    S_ = torch.zeros_like(K)
+    for d in (-1, 0, 1, 2):
+        j = (j0 + d).clamp(0, K.shape[0] - 1)
+        S_ += B(fr - d)[:, None, None] * K[j]
+    Kn = bspline_prefilter(S_, dims=(0,)).float()
+    q = spl_copy(p, Kn)
+    z2, zr2 = zmap(q, ref)
+    res = dict(z_scale_before=float(np.polyfit(z[ok], zr[ok], 1)[0]), z_scale_after=float(np.polyfit(z2, zr2, 1)[0]),
+               rms_before_nm=float(np.sqrt(np.mean((zr[ok] - z[ok]) ** 2)) * 1000), rms_after_nm=float(np.sqrt(np.mean((zr2 - z2) ** 2)) * 1000),
+               max_after_nm=float(np.max(np.abs(zr2 - z2)) * 1000))
+    log('z remap', json.dumps(res))
+    return q, res
 
 
 # ------------------------------------------------------------------------------------------------ microtubule axial ruler
@@ -336,11 +428,13 @@ def main():
     ap.add_argument('--nsamples', type=int, default=8000)
     ap.add_argument('--blur', default='none')
     ap.add_argument('--fix_zernike', type=int, default=0)
+    ap.add_argument('--z0', type=int, default=0, help='fit: start every sample at its multi-start height under the start model')
     ap.add_argument('--init_pt', default='', help='fit: start from this fit (_psf.pt) instead of the bead multi-start')
     ap.add_argument('--psfs', default='', help='heldout: comma list name:kind:path (kind knots | vec | spline)')
     ap.add_argument('--vec', default='')
     ap.add_argument('--lam_ref', type=float, default=3000.0); ap.add_argument('--lam_s', type=float, default=1000.0)
     ap.add_argument('--outer', type=int, default=12)
+    ap.add_argument('--zfix', type=int, default=0, help='refine: remap the refined z axis onto the vectorial base (zremap)')
     a = ap.parse_args()
     from simcode.util.proctitle import set_title; set_title('plain-insitu')
     globals()['st_' + a.step](a)

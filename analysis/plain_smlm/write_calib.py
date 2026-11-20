@@ -21,8 +21,8 @@ def main():
     a = ap.parse_args()
     S = torch.load(a.pt, weights_only=False)
     cam = json.load(open(a.camera))
-    c = psf_fit.psf_calib(S, 'spectral', optics=S['optics'])
-    c['pixel_integration'] = 'spectral'
+    c = psf_fit.psf_calib(S, 'exact', optics=S['optics'])
+    c['pixel_integration'] = 'exact'
     g = float(cam['gain'])
     c['camera'] = dict(gain_e_per_adu=g, offset_adu=float(cam['offset']), readnoise_e=a.readnoise_adu * g, type='emccd', excess_noise=2.0,
                        note='camera stage (white photon transfer, EMCCD excess factor 2) of the first 12000 frames')

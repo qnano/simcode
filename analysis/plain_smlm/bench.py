@@ -45,6 +45,9 @@ def make(a):
 
 
 def evaluate(gt, L, px_nm, r_lat=250.0, r_ax=500.0, p_min=0.5, edge=3.0, S=None):
+    """px_nm: nm per px, or a pair (x, y) for non-square pixels (z of the table in px of the x pixel)"""
+    pxx, pxy = (px_nm, px_nm) if np.ndim(px_nm) == 0 else px_nm
+    px_nm = pxx
     from scipy.optimize import linear_sum_assignment
     from scipy.spatial import cKDTree
     pos = gt[:, 5] >= 0.5
@@ -67,7 +70,7 @@ def evaluate(gt, L, px_nm, r_lat=250.0, r_ax=500.0, p_min=0.5, edge=3.0, S=None)
         Gp = Gi[pos[Gi] & ~dc_edge[Gi]] if len(Gi) else Gi
         Gd = Gi[~(pos[Gi] & ~dc_edge[Gi])] if len(Gi) else Gi
         if len(P) and len(Gp):
-            dl = np.hypot(x_p[P, None] - gt[None, Gp, 1], y_p[P, None] - gt[None, Gp, 2]) * px_nm
+            dl = np.hypot((x_p[P, None] - gt[None, Gp, 1]) * pxx, (y_p[P, None] - gt[None, Gp, 2]) * pxy)
             da = np.abs(z_p[P, None] * px_nm - gt[None, Gp, 3] * 1000.0)
             C = np.where((dl < r_lat) & (da < r_ax), dl, 1e9)
             r, cc = linear_sum_assignment(C); ok = C[r, cc] < 1e8
@@ -83,7 +86,7 @@ def evaluate(gt, L, px_nm, r_lat=250.0, r_ax=500.0, p_min=0.5, edge=3.0, S=None)
     TP = np.array(TP, int).reshape(-1, 2)
     nT = len(TP); J = nT / max(nT + FP + FN, 1)
     li_, gi = TP[:, 0], TP[:, 1]
-    ex = (x_p[li_] - gt[gi, 1]) * px_nm; ey = (y_p[li_] - gt[gi, 2]) * px_nm; ez = z_p[li_] * px_nm - gt[gi, 3] * 1000.0
+    ex = (x_p[li_] - gt[gi, 1]) * pxx; ey = (y_p[li_] - gt[gi, 2]) * pxy; ez = z_p[li_] * pxx - gt[gi, 3] * 1000.0
     rl = float(np.sqrt(np.mean(ex ** 2 + ey ** 2))); ra = float(np.sqrt(np.mean(ez ** 2)))
     out = dict(jaccard=J, recall=nT / max(nT + FN, 1), precision=nT / max(nT + FP, 1), n_tp=nT, n_fp=FP, n_fn=FN,
                rmse_lat_nm=rl, rmse_ax_nm=ra, rmse_x_nm=float(np.sqrt(np.mean(ex ** 2))), rmse_y_nm=float(np.sqrt(np.mean(ey ** 2))),
@@ -92,7 +95,7 @@ def evaluate(gt, L, px_nm, r_lat=250.0, r_ax=500.0, p_min=0.5, edge=3.0, S=None)
                rsd_z_nm=float(1.4826 * np.median(np.abs(ez - np.median(ez)))), frac_lat_gt_60nm=float(np.mean(np.hypot(ex, ey) > 60)),
                eff_lat=1 - math.sqrt((100 * (1 - J)) ** 2 + rl ** 2) / 100, eff_ax=1 - math.sqrt((100 * (1 - J)) ** 2 + (0.5 * ra) ** 2) / 100)
     if 'sx' in L:
-        zx = ex / (L['sx'][li_] * px_nm); zy = ey / (L['sy'][li_] * px_nm); zz = ez / (L['sz'][li_] * px_nm)
+        zx = ex / (L['sx'][li_] * pxx); zy = ey / (L['sy'][li_] * pxy); zz = ez / (L['sz'][li_] * pxx)
         out.update(zrms_x=float(np.sqrt(np.mean(zx ** 2))), zrms_y=float(np.sqrt(np.mean(zy ** 2))), zrms_z=float(np.sqrt(np.mean(zz ** 2))),
                    zrms_x_robust=float(1.4826 * np.median(np.abs(zx))), zrms_z_robust=float(1.4826 * np.median(np.abs(zz))))
         ph = gt[gi, 4]; bins = {}
@@ -103,8 +106,8 @@ def evaluate(gt, L, px_nm, r_lat=250.0, r_ax=500.0, p_min=0.5, edge=3.0, S=None)
                                               rsd_x_nm=float(1.4826 * np.median(np.abs(ex[m] - np.median(ex[m])))),
                                               rsd_z_nm=float(1.4826 * np.median(np.abs(ez[m] - np.median(ez[m])))),
                                               rmse_ax_nm=float(np.sqrt(np.mean(ez[m] ** 2))), zrms_x=float(np.sqrt(np.mean(zx[m] ** 2))),
-                                              zrms_z=float(np.sqrt(np.mean(zz[m] ** 2))), sd_pred_x_nm=float(np.median(L['sx'][li_][m])) * px_nm,
-                                              sd_pred_z_nm=float(np.median(L['sz'][li_][m])) * px_nm)
+                                              zrms_z=float(np.sqrt(np.mean(zz[m] ** 2))), sd_pred_x_nm=float(np.median(L['sx'][li_][m])) * pxx,
+                                              sd_pred_z_nm=float(np.median(L['sz'][li_][m])) * pxx)
         out['by_photons'] = bins
     if 'photons' in L:
         out['photon_ratio_median'] = float(np.median(L['photons'][li_] / np.maximum(gt[gi, 4], 1)))
@@ -116,7 +119,7 @@ def load_table(path):
     ds = Dataset.load(path); F = ds.numpy()
     L = dict(frame=F['frame'], x=F['pos'][:, 0], y=F['pos'][:, 1], z=F['pos'][:, 2], p=F['score'], photons=F['photons'])
     if 'crlb' in F: L.update(sx=F['crlb'][:, 0], sy=F['crlb'][:, 1], sz=F['crlb'][:, 2])
-    return L, ds.pixel_nm
+    return L, (float(ds.pixel_nm), float(ds.meta.get('pixel_nm_y') or ds.pixel_nm))
 
 
 def ev(a):

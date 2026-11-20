@@ -4,7 +4,8 @@ Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys o
   psf          list of plain psf.zip files (simcode/plain/psf.py); the first one is THE PSF (templates, z unit), the others
                are the training PSF bank's mismatch variants
   psf_weights  draw probabilities of the bank (default equal)
-  pixel_nm     lateral pixel size (nm); z of the networks is in px of it
+  pixel_nm     lateral pixel size (nm; x = image column); z of the networks is in px of it
+  pixel_nm_y   the y (row) pixel size for non-square pixels (None = square); metadata of the tables (pixel_nm_y)
   window       frames per window (3: frame t and its neighbours; one localization set per frame t)
   camera       EMCCD / camera conversion of the movie: adu_per_e (ADU per photoelectron, EM gain included), offset (ADU),
                rn_adu (read noise, ADU) -- also the simulator's camera
@@ -16,7 +17,7 @@ Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys o
 import copy, json, os
 
 DEFAULTS = dict(
-    psf=[], psf_weights=None, pixel_nm=117.6, window=3,
+    psf=[], psf_weights=None, pixel_nm=117.6, pixel_nm_y=None, window=3,
     camera=dict(adu_per_e=17.0, offset=400.0, rn_adu=4.5),
     sim={},
     detector=dict(steps=30000, batch=16, size=64, lr=1e-3, pct=0.05, w_off=1.0, seed=0, min_on=0.5, min_phot=100.0,

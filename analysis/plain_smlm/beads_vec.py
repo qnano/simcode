@@ -25,20 +25,22 @@ def main(argv=None):
     ap.add_argument('--iters', type=int, default=400)
     ap.add_argument('--na', type=float, default=1.43); ap.add_argument('--wl', type=float, default=0.68)
     ap.add_argument('--nmed', type=float, default=1.33); ap.add_argument('--nimm', type=float, default=1.518)
-    ap.add_argument('--pixel_um', type=float, default=0.1176)
+    ap.add_argument('--pixel_um', default='0.1176', help='um; a pair x,y = non-square pixels (x = image column)')
+    ap.add_argument('--fit_aspect', type=int, default=0, help='fit py / px at the fixed geometric-mean pixel (with the height)')
     ap.add_argument('--zmax', type=int, default=21)
     ap.add_argument('--fit_na', type=int, default=1); ap.add_argument('--fit_n_med', type=int, default=0)
     ap.add_argument('--fit_apod', type=int, default=1); ap.add_argument('--fit_dz_scale', type=int, default=1)
     ap.add_argument('--fit_height', type=int, default=1)
     ap.add_argument('--gain', type=float, default=4.74); ap.add_argument('--offset', type=float, default=400.0)
     ap.add_argument('--readnoise_e', type=float, default=20.7)
-    ap.add_argument('--pixint', default='spectral')
+    ap.add_argument('--pixint', default=spsf.PIXEL_INTEGRATION_NAME['exact'])
     a = ap.parse_args(argv)
     from simcode.util.proctitle import set_title; set_title('plain-beads')
     S = tifffile.imread(STACK)[a.p0:a.p1:a.step].astype(np.float32)
     dz = a.dz * a.step
     stacks = [S[:, :, :260], S[:, :, 260:]]
-    optics = spsf.Optics(pixel_um=a.pixel_um, NA=a.na, wavelength_um=a.wl, n_med=a.nmed, n_imm=a.nimm)
+    pix = tuple(float(v) for v in a.pixel_um.split(',')); pix = pix[0] if len(pix) == 1 else pix
+    optics = spsf.Optics(pixel_um=pix, NA=a.na, wavelength_um=a.wl, n_med=a.nmed, n_imm=a.nimm)
     start = spsf.VectorialPSF.from_optics(optics, a.roi, zernike_indices=tuple(range(5, a.zmax + 1)), npupil=64, oversample=2,
                                           device='cuda', pixel_integration=a.pixint)
     cam = spsf.Camera(gain_e_per_adu=a.gain, offset_adu=a.offset, readnoise_e=a.readnoise_e)
@@ -47,7 +49,7 @@ def main(argv=None):
     est = spsf.ZStackEstimator('vectorial', start=start, camera=cam, roisize=a.roi, sign=a.sign, nbeads=8, iters=a.iters,
                                holdout=ho, drift=True, fit_dz_scale=bool(a.fit_dz_scale), fit_height=bool(a.fit_height),
                                fit_na=bool(a.fit_na), fit_n_med=bool(a.fit_n_med), fit_apod=bool(a.fit_apod),
-                               intensity='bead_x_plane', progress=log)
+                               intensity='bead_x_plane', progress=log, **({'fit_aspect': True} if a.fit_aspect else {}))
     t0 = time.time()
     m = est.estimate(stacks, dz)
     rep = dict(est.report)
@@ -57,12 +59,13 @@ def main(argv=None):
                nll_per_px=rep.get('nll_per_px'), heldout_nll_per_px=rep.get('heldout_nll_per_px'),
                chi2_median=rep.get('chi2_median'), heldout_chi2_median=rep.get('heldout_chi2_median'),
                n_beads=int(rep['n_beads']), n_planes=int(rep['n_planes']), holdout=ho, planes=[a.p0, a.p1, a.step],
-               pixel_integration=m.pixel_integration, optics=dict(pixel_um=a.pixel_um, wavelength_um=a.wl, n_imm=a.nimm),
+               pixel_integration=m.pixel_integration, optics=dict(pixel_um=[float(v) for v in np.atleast_1d(np.asarray(m.pixel_um, dtype=float))] if np.ndim(m.pixel_um) else float(m.pixel_um), wavelength_um=a.wl, n_imm=a.nimm),
+               pixel_aspect=rep.get('pixel_aspect'), pixel_um_fit=rep.get('pixel_um'),
                seconds=time.time() - t0, method='torch_psf.ZStackEstimator', args=vars(a))
     print(json.dumps({k: v for k, v in res.items() if k != 'args'}, indent=1))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(res, open(a.out + '.json', 'w'), indent=1)
-    torch.save(dict(n_med=m.n_med.detach().cpu(), zcoef=m.zcoef.detach().cpu(), NA=m.NA.detach().cpu(), apod=m.apod.detach().cpu(),
+    torch.save(dict(n_med=m.n_med.detach().cpu(), zcoef=m.zcoef.detach().cpu(), NA=m.NA.detach().cpu(), apod=m.apod.detach().cpu(), pixel_um=res['optics']['pixel_um'],
                     zidx=list(m.zidx)), a.out + '.pt')
     spsf.save_zip(a.out + '.psf.zip', m, camera=cam, report=est,
                   acquisition=dict(bead_height_um=res['height_um'], dz_nm=res['dz_fit_nm'], stage_sign=a.sign, stack=STACK))

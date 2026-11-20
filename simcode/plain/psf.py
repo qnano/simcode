@@ -27,7 +27,7 @@ def knots_to_spline(d, roisize=23, device='cuda'):
     zpad = int(d.get('zpad', 2))
     zlo, zhi = z0 + zpad * hz, z0 + (K.shape[0] - 1 - zpad) * hz
     return spsf.SplinePSF(roisize, (zlo, zhi), oversample=S, dz_um=hz, zpad=zpad, knots=K, knot_z0_um=z0,
-                          kernel='catmull', value='pixel', device=device)
+                          **spsf.spline_kind('catmull', 'pixel'), device=device)
 
 
 def convert(src, out, camera, pixel_nm, note='', z_convention='nominal stage z (um) relative to the bead focus', roisize=23):

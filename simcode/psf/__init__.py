@@ -123,7 +123,34 @@ SPLINE = dict(z_range=(0.0, 0.4), roisize=41, xy_limit=2.0, oversample=4, dz_um=
 # its interpolant, passed explicitly so that torch-psf's default for new tables does not change SIMCODE's renders: the cubic
 # B-spline of point samples of the PSF density, integrated exactly over each pixel (psf.zip type 'integrated_spline'). The
 # trained models (m1809, m25) use it: keep it until a retrain.
-SPLINE_KIND = dict(kernel='bspline', value='density', backend='sep')
+# torch-psf after its API renames (master 272eb24: SplinePSF value='pixel' | 'density' -> integrated=False | True, pixel
+# integration 'box' / 'spectral' -> 'midpoint' / 'exact', psf.zip block 'cubic_spline'): the same interpolants under the new
+# names (the plain-SMLM runs with non-square pixels use such a torch-psf; the pinned one has the old names)
+import inspect as _inspect
+NEW_SPLINE_API = 'integrated' in _inspect.signature(SplinePSF.__init__).parameters
+
+
+def spline_kind(kernel, value):
+    """SplinePSF / to_spline keyword arguments of an interpolant (kernel 'catmull' | 'bspline', value 'pixel' | 'density')
+    for the torch-psf in use"""
+    return dict(kernel=kernel, integrated=value == 'density') if NEW_SPLINE_API else dict(kernel=kernel, value=value)
+
+
+# torch-psf's VectorialPSF pixel_integration name of SIMCODE's 'exact' / 'box' (config psf.pixel_integration)
+PIXEL_INTEGRATION_NAME = dict(exact='exact', box='midpoint') if NEW_SPLINE_API else dict(exact='spectral', box='box')
+SPLINE_KIND = dict(spline_kind('bspline', 'density'), backend='sep')
+
+if hasattr(_pz, 'zstack_tif_bytes'):
+    # workaround (torch-psf nonsquare-pixels cc0ce45): save_zip passes the pixel pair of a non-square model as the zstack.tif
+    # sample spacing, which zstack_tif_bytes divides by; a pair is written with the x pixel (the tif header has one
+    # resolution value per axis only for square samples here). No effect for square pixels.
+    _zstack_tif_bytes = _pz.zstack_tif_bytes
+
+    def _zstack_tif_bytes_pair(stack, z_um, sample_um=None, info=None):
+        if isinstance(sample_um, (list, tuple)):
+            sample_um = float(sample_um[0])
+        return _zstack_tif_bytes(stack, z_um, sample_um, info)
+    _pz.zstack_tif_bytes = _zstack_tif_bytes_pair
 _SPLINES = {}                       # (file, mtime, size, device) -> the SplinePSF of calib_psf (built on load)
 
 
@@ -147,7 +174,7 @@ def integrated_spline(calib, device='cuda', **grid):
     vecs = ([vectorial_psf(calib, g['roisize'], k, device) for k in range(2)] if has_angle_psf(c)
             else vectorial_psf(calib, g['roisize'], None, device))
     v0 = vecs[0] if isinstance(vecs, list) else vecs
-    if v0.pixel_integration != 'spectral':
+    if v0.pixel_integration != PIXEL_INTEGRATION_NAME['exact']:
         import warnings
         warnings.warn(f"{'calibration dict' if isinstance(calib, dict) else os.path.basename(str(calib))}: fitted with pixel_integration "
                       f"{v0.pixel_integration!r}; its PSF spline is the exact pixel integral of the same parameters (up to ~1 % of "
@@ -170,11 +197,13 @@ def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
     A psf.zip whose channel 0 is a measured spline table (type 'spline' / 'spline_table': the plain-SMLM PSFs of
     simcode/plain/psf.py, no vectorial model) is returned as stored (resized to roisize; z_range must lie inside its range)."""
     P = SPLINE['roisize'] if roisize is None else int(roisize)
-    if not isinstance(calib, dict) and is_psf_zip(str(calib)) and _zip_channel_type(str(calib)) in ('spline', 'spline_table'):
+    ctype = _zip_channel_type(str(calib)) if not isinstance(calib, dict) and is_psf_zip(str(calib)) else None
+    if ctype in ('spline', 'spline_table', 'cubic_spline'):
         spl = PSF.load(str(calib), device=device)
-        if z_range is not None and (z_range[0] < spl.z_range[0] - 1e-9 or z_range[1] > spl.z_range[1] + 1e-9):
+        if z_range is None or (z_range[0] >= spl.z_range[0] - 1e-9 and z_range[1] <= spl.z_range[1] + 1e-9):
+            return spl if spl.roisize == P else spl.resized(P)
+        if ctype != 'cubic_spline':      # a measured table: no vectorial model to extend it (a 'cubic_spline' zip of a newer torch-psf may have one)
             raise ValueError(f'{calib}: z_range {z_range} beyond the stored spline table {spl.z_range} (no vectorial model to extend it)')
-        return spl if spl.roisize == P else spl.resized(P)
     c = calib if isinstance(calib, dict) else read_calib(calib)
     if c.get('psf_gauss_sigma_um') is not None:
         return PSF.load(calib, roisize=P, device=device)
@@ -188,7 +217,7 @@ def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
         key = (path, st.st_mtime_ns, st.st_size, str(torch.device(device)), tuple(grid.get('z_range', ())))
         spl = _SPLINES.get(key)
         if spl is None:
-            if is_psf_zip(path) and _zip_channel_type(path) == 'integrated_spline':
+            if is_psf_zip(path) and _zip_channel_type(path) in ('integrated_spline', 'cubic_spline'):
                 spl = PSF.load(path, device=device)
                 if not covers(spl.z_range):
                     spl = integrated_spline(path, device, z_range=(min(zr[0], spl.z_range[0]), max(zr[1], spl.z_range[1])))

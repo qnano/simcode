@@ -59,9 +59,10 @@ def load_part(name):
 
 def load_ours(path):
     from simcode.dataset import Dataset
-    F = Dataset.load(path).numpy()
-    return dict(frame=F['frame'].astype(np.int64), x=F['pos'][:, 0], y=F['pos'][:, 1], z=F['pos'][:, 2], sx=F['crlb'][:, 0],
-                sy=F['crlb'][:, 1], sz=F['crlb'][:, 2], photons=F['photons'], p=F['score'])
+    ds = Dataset.load(path); F = ds.numpy()
+    k = float(ds.pixel_nm) / PX_NM          # the table's z unit (px of its pixel_nm) -> px of PX_NM (this script's z unit)
+    return dict(frame=F['frame'].astype(np.int64), x=F['pos'][:, 0], y=F['pos'][:, 1], z=F['pos'][:, 2] * k, sx=F['crlb'][:, 0],
+                sy=F['crlb'][:, 1], sz=F['crlb'][:, 2] * k, photons=F['photons'], p=F['score'])
 
 
 def drift_correct(L, nfr, log):
