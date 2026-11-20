@@ -22,8 +22,8 @@
  "_files": {
   "psf": {
    "file": "calib_1809_2_psf_v4_axis.psf.zip",
-   "sha256": "6fb28ed8d13157c4a77f080ba701ffa1c396ac11282d2cbd055721ca74539cec",
-   "bytes": 141930
+   "sha256": "63f4bef4482fd4990a9670f8d76ef032b56acc56442465de42acabfbef969367",
+   "bytes": 236242
   },
   "detector": {
    "file": "detector_pass1.pt",
