@@ -97,6 +97,7 @@ class EmitterNet(nn.Module):
     def __init__(self, T=6, ch=96, nblk=4, P=21, bf16=True, illum=False):
         super().__init__()
         self.T, self.P, self.bf16, self.illum = T, P, bf16, bool(illum)
+        self.amp_dtype = torch.bfloat16      # the autocast type of the trunk (bf16 = as trained; inference option fp16: inference_fast)
         cin = 2 * T + 4 + 2
         self.cin = nn.Conv2d(cin, ch, 3, padding=1)
         self.blk = nn.Sequential(*[ResBlock(ch, 1 + (i % 2)) for i in range(nblk)])
@@ -120,7 +121,7 @@ class EmitterNet(nn.Module):
         """bf16 CNN trunk + MLP (the autocast region of forward) -> m1, d1 (bf16 maps before the fp32 1x1 read-outs), hm.
         Separate method (2026-11-11, speed branch; identical ops) so that the fast path can torch.compile this part only."""
         n, T = x.shape[0], self.T
-        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16):
+        with torch.autocast('cuda', dtype=getattr(self, 'amp_dtype', torch.bfloat16), enabled=self.bf16):
             hmap = self.blk(F.gelu(self.cin(x) if illp is None else self.cin(x) + self.cin_il(illp)))
             m1 = F.gelu(self.wmap[0](hmap)); d1 = F.gelu(self.dmap[0](hmap))
             h = self.down(hmap).flatten(1)
@@ -138,19 +139,36 @@ class EmitterNet(nn.Module):
 
     def forward(self, pt, rn2p, off, psf=None, nbrp=None, illp=None, trunk_fn=None):
         """pt [n,T,P,P] photons, rn2p unused (None), off [n,2] detector point - patch centre (px), psf [n,P,P] template (None:
-        Gaussian sigma 1.3 px), nbrp [n,2,P,P] (nbr_patches), illp [n,2T,P,P] the illumination patches (pass 2; None for pass 1)"""
+        Gaussian sigma 1.3 px), nbrp [n,2,P,P] (nbr_patches), illp [n,2T,P,P] the illumination patches (pass 2; None for pass 1).
+        = inputs -> trunk -> readout (2026-11-20: three methods, the same operations in the same order, so that the fast path
+        can compile them as separate graphs; trunk_fn replaces self.trunk)"""
+        x, b0 = self.inputs(pt, off, nbrp)
+        m1, d1, hm = (trunk_fn or self.trunk)(x, b0, off, illp)
+        return self.readout(pt, off, psf, b0, m1, d1, hm)
+
+    def inputs(self, pt, off, nbrp):
+        """the fp32 network input channels x [n, 2T+6, P, P] and the per-frame border median b0 [n, T]"""
         n, T, P, _ = pt.shape
-        flat = pt.reshape(n, T, -1)
         border = torch.cat([pt[:, :, 0], pt[:, :, -1], pt[:, :, 1:-1, 0], pt[:, :, 1:-1, -1]], -1)
         b0 = border.median(-1).values
         lvl = b0.mean(1)[:, None, None, None]
-        o = torch.arange(P, device=pt.device, dtype=torch.float32) - P // 2
-        dx = o[None, None, :] - off[:, 0, None, None]; dy = o[None, :, None] - off[:, 1, None, None]
+        dx, dy = self._dxy(off, P, pt.device)
         cx = dx.expand(n, P, P) / (P // 2); cy = dy.expand(n, P, P) / (P // 2)
         lin = (pt - lvl) / 100.0
         x = torch.cat([norm_photons(pt), norm_photons(pt.mean(1, keepdim=True)), lin, lin.mean(1, keepdim=True),
                        cx[:, None], cy[:, None], nbrp], 1)
-        m1, d1, hm = (trunk_fn or self.trunk)(x, b0, off, illp)
+        return x, b0
+
+    @staticmethod
+    def _dxy(off, P, dev):
+        o = torch.arange(P, device=dev, dtype=torch.float32) - P // 2
+        return o[None, None, :] - off[:, 0, None, None], o[None, :, None] - off[:, 1, None, None]
+
+    def readout(self, pt, off, psf, b0, m1, d1, hm):
+        """the fp32 read-out of the trunk outputs: per-frame readout maps, intensities, covariance, bg, position / z prior"""
+        n, T, P, _ = pt.shape
+        flat = pt.reshape(n, T, -1)
+        dx, dy = self._dxy(off, P, pt.device)
         m = self.wmap[2](m1.float())[:, 0]; d = self.dmap[2](d1.float())
         q = self.out(hm.float())
         if psf is not None:
@@ -264,6 +282,53 @@ class PSFCol:
     def __call__(self, off):
         with torch.no_grad():
             return self.psf.render(torch.cat([off, torch.full_like(off[:, :1], self.z)], 1))
+
+    def fixed_z(self, check=True):
+        """(2026-11-20, speed-tune) a faster function off [n, 2] -> the same templates [n, P, P] for an integrated / cubic
+        SplinePSF (torch_psf, 'sep' or 'conv' backend): the z contraction of the spline coefficients is the same for every
+        candidate (z fixed), so it is done once (the knot plane at z), and per candidate only the P x P lateral contraction of
+        its Lw x Lw block remains (4x fewer coefficients gathered; = SplinePSF._render_sep after the z step). Equal to
+        __call__ up to float32 round-off (the z sum is done once instead of per candidate: on the 1809/2 v4 PSF max relative
+        difference 1.5e-7, 91 % of the values bit-identical). None for any other PSF type, or when the self-check against
+        __call__ on random offsets fails (relative difference > 1e-5)."""
+        p = self.psf
+        need = ('_knot_coords', '_z_weights', '_lat_weights', 'default_volume', 'Lw', 'nu', 'nv', 'nz', 'S', 'taps', 'spline_index')
+        if type(p).__name__ != 'SplinePSF' or not all(hasattr(p, k) for k in need) or not getattr(p, 'integrated', False):
+            return None
+        try:
+            with torch.no_grad():
+                if p.spline_index.numel() == 1:
+                    K = p.knots.reshape(-1, p.nz, p.nv, p.nu)[int(p.spline_index.reshape(-1)[0])]
+                elif p.n_angles and p.angle is not None and not p.has_dipole:
+                    K = p.knots.reshape(-1, p.nz, p.nv, p.nu)[int(p.spline_index[p.angle])]
+                else:
+                    K = p.default_volume()
+                if tuple(K.shape) != (p.nz, p.nv, p.nu):
+                    return None
+                fr, i0 = p._knot_coords(torch.tensor([[0.0, 0.0, self.z]], device=K.device))
+                wz = p._z_weights(fr[:, 0], False)[0]
+                iz = int(i0[0, 0])
+                plane = torch.einsum('z,zvu->vu', wz, K[iz:iz + 4]).contiguous().reshape(-1)
+                r = torch.arange(p.Lw, device=K.device)
+                pat = (r[:, None] * p.nu + r[None, :]).reshape(-1)
+                Lw, S, T, nu, z = p.Lw, p.S, p.taps, p.nu, self.z
+
+                def tmpl(off):
+                    pos = torch.cat([off, torch.full_like(off[:, :1], z)], 1)
+                    fr, i0 = p._knot_coords(pos)
+                    A = plane.index_select(0, ((i0[:, 1] * nu + i0[:, 2])[:, None] + pat).reshape(-1)).reshape(len(off), Lw, Lw)
+                    wy = p._lat_weights(fr[:, 1], False); wx = p._lat_weights(fr[:, 2], False)
+                    Ax = torch.einsum('nvjt,nt->nvj', A.unfold(2, T, S), wx)
+                    return torch.einsum('nijt,nt->nij', Ax.unfold(1, T, S), wy)
+                if check:
+                    g = torch.Generator(device=K.device).manual_seed(0)
+                    off = (torch.rand(256, 2, device=K.device, generator=g) - 0.5) * 3.0
+                    a, b = self(off), tmpl(off)
+                    if not bool(((a - b).abs().max() <= 1e-5 * a.abs().max()).item()):
+                        return None
+            return tmpl
+        except Exception:
+            return None
 
 
 @torch.no_grad()

@@ -15,15 +15,24 @@ Queued fixed-size batching (shared by pass 1 and pass 2):
             syncs are the per-detector-batch candidate counts, on the detector stream)
   outputs   written into preallocated GPU tensors, post-processed (time centroid, central / inside / own flags) once per chunk,
             copied to the CPU once per chunk
-  compile   the heads are not compiled (torch.compile of EmitterNet changed the outputs far beyond the bf16 noise on the real
-            0.5 nM chunk: I up to 275 ph, p99.9 59 ph vs 1.4 ph run-to-run); `compile` ('auto' | 'on' | 'off') applies to the
-            pattern solve's LM step (solve/solve_fast.py)
+  options   (QueuedFront arguments; simcode.run / run_uncalibrated --compile_emitter, --emitter_precision; 2026-11-20, speed-tune)
+            compile_emitter 'off' | 'auto' | 'on' (pipeline default 'auto' = when torch.compile works here, i.e. Linux + Triton; the
+            fronts' own default 'off'): three pieces compiled separately with static shapes (fixed emitter_batch): (1) the batch
+            input assembly (patch gather, neighbour patches with the own stamp removed, pass-2 illumination patches) together with
+            the PSF templates evaluated as PSFCol.fixed_z (the spline's z contraction done once; = the render up to fp32 round-off),
+            (2) the fp32 network inputs (EmitterNet.inputs), the bf16 trunk (EmitterNet.trunk) and the fp32 read-out
+            (EmitterNet.readout), each its own graph (no graph breaks; CUDA-graph modes clone the outputs). The pieces stay separate on purpose: torch.compile of the WHOLE forward changes the intensities far beyond the
+            bf16 noise (real 0.5 nM batches: I up to 105 ph from the fp32 reference vs 4.4 ph for the eager bf16 network; the
+            earlier finding 'I up to 275 ph'); compiled as separate graphs the compiled network is as close to the fp32 reference as the
+            eager one (I rms 0.37 vs 0.42 ph, max 3.8 vs 4.4 ph; out/speed_v4/tune). compile_mode: torch.compile mode of the pieces.
+            precision of the trunk: 'bf16' (autocast as trained, default), 'fp16' (autocast), 'tf32', 'fp32' (no autocast;
+            tf32 / fp32 set the TF32 flags around the network call only). compile_detector: torch.compile of the detector (off).
 Pattern solve (the explicit intensity-domain solve; not "pass 2"): simcode/solve/solve_fast.solve_emitters_fast over the whole chunk
 in batches of `solve_batch` rows (default 16384).
 Timing keys: read, detector, head, solve (GPU busy time per stage from CUDA events; with streams the stage sums can exceed
 the wall time) + wall.
 """
-import json, time
+import contextlib, functools, json, time
 import numpy as np, torch
 import torch.nn.functional as F
 from simcode.psf import TiffMovie
@@ -101,21 +110,101 @@ class _Ev:
         return {k: sum(a.elapsed_time(b) for a, b in v) / 1e3 for k, v in self.ev.items()}
 
 
+PRECISIONS = ('bf16', 'fp16', 'tf32', 'fp32')
+
+
+@contextlib.contextmanager
+def _precision_ctx(precision):
+    """TF32 flags for the emitter-network call: 'tf32' = TF32 convolutions and matmuls (no autocast), 'fp32' = TF32 off (true
+    fp32); bf16 / fp16 leave the process flags as they are (PyTorch defaults: cuDNN TF32 on, matmul TF32 off)"""
+    if precision not in ('tf32', 'fp32'):
+        yield; return
+    old = (torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32)
+    torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = precision == 'tf32'
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32 = old
+
+
+def _forward3(inputs, trunk, readout, pt, rn2p, off, psf=None, nbrp=None, illp=None):
+    """EmitterNet.forward with its three pieces given (the compiled inputs, trunk and readout of QueuedFront)"""
+    x, b0 = inputs(pt, off, nbrp)
+    m1, d1, hm = trunk(x, b0, off, illp)
+    return readout(pt, off, psf, b0, m1, d1, hm)
+
+
+def _cloned(fn, step=False):
+    """fn with its tensor outputs cloned (the outputs of a CUDA-graph replay are overwritten by the next replay); step: a new
+    CUDA-graph step begins with this call (the first compiled call of a batch)"""
+    import torch.utils._pytree as pytree
+    def call(*a, **k):
+        if step: torch.compiler.cudagraph_mark_step_begin()
+        return pytree.tree_map(lambda t: t.clone() if isinstance(t, torch.Tensor) else t, fn(*a, **k))
+    return call
+
+
+def _batch_inputs(framesP, nbrP, st_t, w, iy, ix, xs, ys, lg, PWall, tmpl=None):
+    """the emitter-network inputs of one queue batch (= the eager code in QueuedFront.run.drain) + the PSF templates
+    tmpl(off) (None: no template); compiled as one graph by QueuedFront with compile_emitter"""
+    from simcode.emitter.model import own_stamp
+    S = framesP.shape[-1] - (PP - 1)
+    off = torch.stack([xs - ix.float(), ys - iy.float()], 1)
+    rows = st_t[w][:, None] + torch.arange(T, device=framesP.device)[None]
+    pt = gather_patches(framesP, rows, iy, ix)
+    q = gather_patches(nbrP, w, iy, ix)
+    p = torch.sigmoid(lg)
+    stmp = own_stamp(off, p.float(), iy, ix, S, S)
+    nbp = torch.stack([(q[:, 0] - stmp).clamp(min=0), q[:, 1]], 1)
+    ilp = illum_patches(PWall[w], iy, ix, S, S) if PWall is not None else None
+    return off, pt, nbp, ilp, (tmpl(off) if tmpl is not None else None)
+
+
 # ------------------------------------------------------------------------------------------------ queued front-end
 class QueuedFront:
     """detector -> GPU queue -> fixed-size emitter-network batches (see the module doc); emitters: dict name -> EmitterNet (a
-    pass-2 network, net.illum, also gets the illumination patches; a pass-2 detector, det.illum, the illumination maps)"""
+    pass-2 network, net.illum, also gets the illumination patches; a pass-2 detector, det.illum, the illumination maps).
+    Inference options (module doc 'options'): compile_emitter 'off' | 'auto' | 'on', compile_mode (torch.compile mode of the
+    compiled pieces; None = 'default'), precision of the emitter-network trunk (None / 'bf16' = as trained, 'fp16', 'tf32',
+    'fp32'), compile_detector 'off' | 'auto' | 'on'."""
 
-    def __init__(self, detector, emitters, col, dev='cuda'):
+    def __init__(self, detector, emitters, col, dev='cuda', compile_emitter='off', compile_mode=None, precision=None,
+                 compile_detector='off'):
+        from simcode.util import compile as UC
         self.detector, self.col, self.dev = detector, col, dev
         self.emitters = dict(emitters)
+        self.precision = precision or 'bf16'
+        if self.precision not in PRECISIONS:
+            raise ValueError(f'emitter precision {precision!r}: one of {", ".join(PRECISIONS)}')
+        for h in self.emitters.values():
+            h.bf16 = self.precision in ('bf16', 'fp16') and h.bf16
+            h.amp_dtype = torch.float16 if self.precision == 'fp16' else torch.bfloat16
+        self.compiled = UC.resolve(compile_emitter)
+        kw = dict(dynamic=False, torch_mode=compile_mode)
+        cmode = compile_emitter if self.compiled else 'off'
+        self._fwd = {}
+        # CUDA-graph modes (reduce-overhead, max-autotune): the graphs' output buffers are reused by the next replay -> clone
+        cg = _cloned if compile_mode in ('reduce-overhead', 'max-autotune') else (lambda f, step=False: f)
+        if self.compiled:
+            for nm, h in self.emitters.items():
+                h._diag_idx(next(h.parameters()).device)   # the device index cache exists before tracing (key = the tensors' device)
+                parts = [cg(UC.maybe_compile(f, cmode, **kw)) for f in (h.inputs, h.trunk, h.readout)]
+                self._fwd[nm] = functools.partial(_forward3, *parts)
+            tm = col.fixed_z() if col is not None else None
+            self._inputs = cg(UC.maybe_compile(functools.partial(_batch_inputs, tmpl=tm or col), cmode, **kw), step=True)
+        self.det_fn = self.detector
+        if UC.resolve(compile_detector):
+            self.det_fn = UC.maybe_compile(self.detector, compile_detector, **kw)
 
-    def _head_call(self, nm, pt, off, nbp, ilp):
+    def _head_call(self, nm, pt, off, nbp, ilp, psf=None):
         h = self.emitters[nm]
-        psf = self.col(off) if self.col is not None else None
-        if h.illum:
-            return h(pt, None, off, psf, nbp, ilp)
-        return h(pt, None, off, psf, nbp)
+        if psf is None:
+            psf = self.col(off) if self.col is not None else None
+        fwd = self._fwd.get(nm, h)
+        with _precision_ctx(self.precision):
+            if h.illum:
+                return fwd(pt, None, off, psf, nbp, ilp)
+            return fwd(pt, None, off, psf, nbp)
 
     @torch.no_grad()
     def run(self, frames, starts, k_cand, PWall=None, det_batch=64, emitter_batch=1024, streams=True, outs=('I', 'L', 'C', 'bg', 'x', 'y', 'lsxy', 'z', 'lsz', 'bz'),
@@ -154,16 +243,20 @@ class QueuedFront:
                         cur = {k: torch.cat([v, v[-1:].expand(pad, *v.shape[1:])]) for k, v in cur.items()}
                     done = ev.rec('head', s_head)
                     w, iy, ix, xs, ys, lg = (cur[k] for k in ('w', 'iy', 'ix', 'x', 'y', 'lg'))
-                    off = torch.stack([xs - ix.float(), ys - iy.float()], 1)
-                    rows = st_t[w][:, None] + torch.arange(T, device=dev)[None]
-                    pt = gather_patches(framesP, rows, iy, ix)
-                    q = gather_patches(nbrP, w, iy, ix)
-                    p = torch.sigmoid(lg)
-                    stmp = own_stamp(off, p.float(), iy, ix, S, S)
-                    nbp = torch.stack([(q[:, 0] - stmp).clamp(min=0), q[:, 1]], 1)
-                    ilp = illum_patches(PWall[w], iy, ix, S, S) if PWall is not None else None
+                    if self.compiled:        # the same input assembly as below + the fixed-z PSF template, as one compiled graph
+                        off, pt, nbp, ilp, psf = self._inputs(framesP, nbrP, st_t, w, iy, ix, xs, ys, lg, PWall)
+                    else:
+                        off = torch.stack([xs - ix.float(), ys - iy.float()], 1)
+                        rows = st_t[w][:, None] + torch.arange(T, device=dev)[None]
+                        pt = gather_patches(framesP, rows, iy, ix)
+                        q = gather_patches(nbrP, w, iy, ix)
+                        p = torch.sigmoid(lg)
+                        stmp = own_stamp(off, p.float(), iy, ix, S, S)
+                        nbp = torch.stack([(q[:, 0] - stmp).clamp(min=0), q[:, 1]], 1)
+                        ilp = illum_patches(PWall[w], iy, ix, S, S) if PWall is not None else None
+                        psf = None
                     for nm in self.emitters:
-                        o = self._head_call(nm, pt, off, nbp, ilp)
+                        o = self._head_call(nm, pt, off, nbp, ilp, psf)
                         o['x'] = xs + o['dxy'][:, 0]; o['y'] = ys + o['dxy'][:, 1]
                         for k in outs:
                             res[nm][k].append(o[k][:take].float())
@@ -179,9 +272,9 @@ class QueuedFront:
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     if self.detector.illum:
                         from simcode.pattern import illumination as IL
-                        dd = self.detector(x, IL.illum_maps(PWall[wi[0]:wi[-1] + 1], S, S))
+                        dd = self.det_fn(x, IL.illum_maps(PWall[wi[0]:wi[-1] + 1], S, S))
                     else:
-                        dd = self.detector(x)
+                        dd = self.det_fn(x)
                 lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
                 c = select_subpixel(lgm, dd['dxy'].float(), k_cand, p_min=THR0, radius=0.7)
                 nb = nbr_map_padded(lgm, c['b'], c['iy'], c['ix'], c['x'], c['y'], c['logit'])
@@ -222,7 +315,7 @@ def _np(r):
 class Pass1FrontFast:
     """= pass1_inference.Pass1Front (same constructor arguments) with the queued front-end"""
 
-    def __init__(self, calib_path, emitter=EMITTER, detector=DETECTOR, dev='cuda'):
+    def __init__(self, calib_path, emitter=EMITTER, detector=DETECTOR, dev='cuda', **opts):
         from simcode.emitter import model as EM
         from simcode.detector import model as DM
         from simcode.simulate.simulator import Simulator
@@ -231,7 +324,7 @@ class Pass1FrontFast:
         self.emitter = EM.load(emitter)
         self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev))
         self.dev = dev
-        self.front = QueuedFront(self.detector, {'h': self.emitter}, self.col, dev)
+        self.front = QueuedFront(self.detector, {'h': self.emitter}, self.col, dev, **opts)     # opts: QueuedFront inference options
 
     @torch.no_grad()
     def run_chunk(self, movie: TiffMovie, cal, f0, f1, crop=(5, 5, 110), margin=5, pad=12, det_batch=64, emitter_batch=1024, streams=True,
@@ -339,7 +432,7 @@ def run_chunk_pattern_solve_fast(R, info, pattern, solve_cal, dev='cuda', solve_
 class Pass2FrontFast:
     """= pass2_inference.Pass2Front (same constructor arguments) with the queued front-end and one chunk-wide pattern solve"""
 
-    def __init__(self, calib_path, emitter=None, detector=None, dev='cuda', compile='auto'):
+    def __init__(self, calib_path, emitter=None, detector=None, dev='cuda', compile='auto', **opts):
         from simcode.emitter import model as EM
         from simcode.detector import model as DM
         from simcode.solve import z_conditioning as ZC
@@ -350,7 +443,7 @@ class Pass2FrontFast:
         self.emitter = EM.load(emitter)
         self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev))
         self.dev = dev
-        self.front = QueuedFront(self.detector, dict(h=self.emitter), self.col, dev)
+        self.front = QueuedFront(self.detector, dict(h=self.emitter), self.col, dev, **opts)    # opts: QueuedFront inference options
         self.compile = compile          # pattern solve LM step
 
     @torch.no_grad()

@@ -45,7 +45,8 @@ FRAME_ORDER = ('blocked: frame f = pattern step f % 6 = orientation (f % 6) // 3
                'windows of 6 frames starting every 3 frames')
 # arguments of simcode.run that define the results (the others: out, claim, redo, config)
 # (intensity_map: an option 2026-11-19 only, now always on; a record's value is not passed)
-RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb')
+RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb', 'compile_emitter',
+              'emitter_precision')
 
 
 def now():
@@ -483,6 +484,8 @@ def rerun_argv(R):
     # settings of earlier records that are no longer options (2026-11-15: format, subset, sigma_max, prefetch, sig_u = the
     # model's; 2026-11-17: cal_kind, see simcode.run._from_config) are not passed; an earlier record's crop is (its default
     # 5,5,110 was written into the record)
+    if 'compile_emitter' not in S and (R.get('fixed') or {}).get('compile_emitter'):
+        S['compile_emitter'] = R['fixed']['compile_emitter']    # a record before 2026-11-20: its fixed value ('off' = the eager path)
     for k in RERUN_KEYS:
         v = S.get(k)
         if v is None or v == '' or (k in ('nframes',) and not v): continue

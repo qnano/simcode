@@ -38,6 +38,8 @@ from simcode import config
 
 
 COMPILE = 'auto'          # torch.compile of the solve's LM step when available (simcode/util/compile.py)
+COMPILE_EMITTER = 'auto'  # torch.compile of the emitter-network path when available (2026-11-20; 'off' = the earlier eager path)
+EMITTER_PRECISION = 'bf16'
 
 
 def build_parser():
@@ -70,7 +72,22 @@ def build_parser():
     ap.add_argument('--det_batch', type=int, default=64)
     ap.add_argument('--emitter_batch', type=int, default=1024)
     ap.add_argument('--solve_batch', type=int, default=16384)
+    # inference options of the fast fronts (2026-11-20, speed-tune; processing/inference_fast.py module doc 'options')
+    ap.add_argument('--compile_emitter', default=COMPILE_EMITTER, choices=('auto', 'on', 'off'),
+                    help='torch.compile of the emitter-network path (auto: when torch.compile works here, else eager; off: the eager path)')
+    ap.add_argument('--compile_mode', default='default', help="torch.compile mode of the compiled pieces ('default', 'reduce-overhead', "
+                    "'max-autotune-no-cudagraphs', ...)")
+    ap.add_argument('--emitter_precision', default=EMITTER_PRECISION, choices=('bf16', 'fp16', 'tf32', 'fp32'),
+                    help='precision of the emitter-network trunk: bf16 = autocast as trained (default); fp16 autocast, tf32 or fp32 '
+                    'opt-in (fp32 / tf32 are slower)')
+    ap.add_argument('--compile_detector', default='off', choices=('auto', 'on', 'off'), help='torch.compile of the detectors')
     return ap
+
+
+def front_options(a):
+    """the QueuedFront inference options of the parsed arguments"""
+    return dict(compile_emitter=a.compile_emitter, compile_mode=a.compile_mode, precision=a.emitter_precision,
+                compile_detector=a.compile_detector)
 
 
 def main(argv=None):
@@ -118,9 +135,10 @@ def main(argv=None):
     if 'pass1' in stages:
         t0 = time.time()
         from simcode.processing.inference_fast import Pass1FrontFast
-        p1 = Pass1FrontFast(a.calib, emitter=a.emitter, detector=a.detector)
+        p1 = Pass1FrontFast(a.calib, emitter=a.emitter, detector=a.detector, **front_options(a))
         RT['networks_pass1'] = dict(emitter=a.emitter, detector=a.detector, cal=a.cal)
-        RT['fast'] = dict(compile=COMPILE, det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch)
+        RT['fast'] = dict(compile=COMPILE, det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch,
+                          **front_options(a), emitter_compiled=p1.front.compiled)
         torch.cuda.synchronize(); RT['setup_nets_s'] = time.time() - t0
         RT.setdefault('pass1', {})
         U = units('pass1')
@@ -188,7 +206,7 @@ def main(argv=None):
     if 'pass2' in stages:
         from simcode.processing.inference_fast import Pass2FrontFast
         t0 = time.time()
-        p2 = Pass2FrontFast(a.calib, emitter=a.emitter_pass2, detector=a.detector_pass2, compile=COMPILE)
+        p2 = Pass2FrontFast(a.calib, emitter=a.emitter_pass2, detector=a.detector_pass2, compile=COMPILE, **front_options(a))
         torch.cuda.synchronize(); RT['setup_p2_s'] = time.time() - t0
         RT['networks_pass2'] = dict(detector=a.detector_pass2, emitter=a.emitter_pass2, cal=a.cal_pass2)
         pats = [('est2', f'{a.out}/pattern_est.pt')]

@@ -8,6 +8,8 @@ the 1809/2 production run with that set (tests/data/pattern_est_1809_2.pt). Chec
     fp32 (bf16 autocast and TF32 off in both): identical candidate list, |dx|, |dy| < 1e-4 px, |dI| < 1e-2 ph
     bf16 (as in production): identical candidate list; I / x differences <= 2 x the bf16 noise reference (the original
          run with a different window batch, which changes the cuDNN algorithms) + 1e-6
+  compiled emitter network (compile_emitter 'on', the pipeline default 'auto'): identical candidate list; I / x no further from the
+    fp32 reference than the eager bf16 network (rms within 1.25 x, max within 2 x); PSFCol.fixed_z template = the render within 1e-6
   pattern solve (solve.solve_emitters vs solve_fast.solve_emitters_fast): median |dr| < 1e-5 px (compiled LM step: < 5e-5 px), p99 < 2e-3 px (the original
     solve's own sensitivity to a 1-ulp input change is p99.9 ~6e-4, max ~0.09 px), kinetic-model choice >= 99.9 % equal
   pattern-aware pass 2 (Pass2Front vs Pass2FrontFast, fp32): identical rows, |d prior| < 1e-4 px, solve positions as above; the
@@ -261,7 +263,39 @@ def test_spatial_hash():
     print(f'  ok spatial hash vs cKDTree ({", ".join(devs)}; r 1 / 2 / 5, shifted keys, duplicates, empty keys)')
 
 
+def test_compiled_emitter():
+    """compile_emitter 'on' (2026-11-20): the same candidates (the detector is not compiled), and the compiled emitter network is
+    no further from the fp32 reference (precision 'fp32': no autocast, TF32 off) than the eager bf16 network: rms of the I / x
+    deviations within 1.25 x, max within 2 x those of eager bf16 (the compiled bf16 trunk rounds at other points, so it differs
+    from eager bf16 by the bf16 round-off itself, not by the much smaller batch-composition noise); PSFCol.fixed_z = the
+    template render within 1e-6 (relative to the peak)"""
+    from simcode.util import compile as UC
+    if not UC.compile_available():
+        print('  skip (torch.compile unavailable)'); return
+    from simcode.processing.inference_fast import Pass1FrontFast
+    mov, cal = sim_movie()
+    R = {}
+    for k, o in (('eager', {}), ('comp', dict(compile_emitter='on')), ('fp32', dict(precision='fp32'))):
+        fr = Pass1FrontFast(CALIB, emitter=EMITTER, detector=DETECTOR, **o)
+        R[k] = canon(fr.run_chunk(mov, cal, 0, mov.n)[0])
+        if k == 'comp':
+            tm = fr.col.fixed_z()
+            if tm is not None:
+                off = (torch.rand(512, 2, device='cuda') - 0.5) * 3.0
+                a, b = fr.col(off), tm(off)
+                assert float((a - b).abs().max()) <= 1e-6 * float(a.abs().max()), 'fixed_z template differs from the render'
+            print(f'  fixed_z template: {"checked" if tm is not None else "not available for this PSF (render used)"}')
+    for k in ('comp', 'fp32'):
+        assert np.array_equal(_keys(R[k]), _keys(R['eager'])), f'{k}: candidate list differs'
+    dev = lambda A: dict(I=np.abs(A['I'] - R['fp32']['I']), x=np.abs(np.r_[A['x'] - R['fp32']['x'], A['y'] - R['fp32']['y']]))
+    de, dc = dev(R['eager']), dev(R['comp'])
+    for c in ('I', 'x'):
+        re_, rc = np.sqrt(np.mean(de[c] ** 2)), np.sqrt(np.mean(dc[c] ** 2))
+        assert rc <= 1.25 * re_ and dc[c].max() <= 2 * de[c].max(), f'compiled {c}: rms {rc:.3g} max {dc[c].max():.3g} vs eager bf16 rms {re_:.3g} max {de[c].max():.3g}'
+        print(f'  ok compiled emitter network {c} vs fp32: rms {rc:.3g} max {dc[c].max():.3g} (eager bf16 rms {re_:.3g} max {de[c].max():.3g})')
+
+
 if __name__ == '__main__':
-    for f in (test_pass1_fp32, test_pass1_bf16, test_pattern_solve, test_pass2_p2_fp32, test_prefetch_reader, test_spatial_hash):
+    for f in (test_pass1_fp32, test_pass1_bf16, test_compiled_emitter, test_pattern_solve, test_pass2_p2_fp32, test_prefetch_reader, test_spatial_hash):
         print(f.__name__, flush=True); f()
     print('ALL OK')
