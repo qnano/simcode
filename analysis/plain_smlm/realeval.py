@@ -167,9 +167,11 @@ def align(P, ref, log):
     return L, info
 
 
-def pair_precision(L, r=1.0, nmax=3000000):
-    """consecutive-frame nearest neighbours within r px: robust sd / sqrt 2 per axis (nm), by photon tercile"""
-    B = dict(frame=L['frame'] - 1, X=np.stack([L['x'], L['y']], 1))
+def pair_precision(L, r=1.0, nmax=3000000, lag=1):
+    """nearest neighbours within r px in the frame lag frames later (the same emitter still on): robust sd / sqrt 2 per
+    axis (nm), by photon tercile. lag 1 = consecutive frames; for a method with a context window of W frames (ours: 3)
+    the estimates of frames closer than W share input frames and are correlated: lag >= W is the independent pair."""
+    B = dict(frame=L['frame'] - lag, X=np.stack([L['x'], L['y']], 1))
     A = dict(frame=L['frame'], X=B['X'])
     ia, ib = match_frames(A, B, r, nmax=nmax)
     ok = ia != ib
@@ -214,6 +216,7 @@ def main():
     ap.add_argument('--ours', required=True); ap.add_argument('--out', required=True)
     ap.add_argument('--methods', default='SMAP-2018,Cspline,ThunderSTORM-WOBBLE,3D-DAOSTORM-WOBBLE,RapidSTORM-WOBBLE,MIAtool-WOBBLE,QuickPALM')
     ap.add_argument('--p_min', type=float, default=0.5)
+    ap.add_argument('--max_sigma_nm', type=float, default=None, help='our rows with max(sx, sy) (nm) at most this')
     ap.add_argument('--z_ours_offset_nm', type=float, default=None, help='shift of our z for the colour scale (default: median match)')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True); os.makedirs(CACHE, exist_ok=True)
@@ -221,7 +224,10 @@ def main():
     def log(*v):
         s = ' '.join(str(x) for x in v); print(s, flush=True); logf.write(s + '\n'); logf.flush()
     M = {}; info = {}
-    O = load_ours(a.ours); O = {k: v[O['p'] >= a.p_min] for k, v in O.items()}
+    O = load_ours(a.ours)
+    keep = O['p'] >= a.p_min
+    if a.max_sigma_nm: keep &= np.maximum(O['sx'] * PX_X, O['sy'] * PX_Y) <= a.max_sigma_nm
+    O = {k: v[keep] for k, v in O.items()}
     log(f'ours: {len(O["x"])} rows'); O, dr = drift_correct(O, NFR, log); M['SIMCODE plain'] = O
     np.save(a.out + '/drift_ours.npy', dr)
     S = load_smlm(); log(f'SMLM: {len(S["x"])} rows'); S, _ = drift_correct(S, NFR, log); M['SMLM (MLE spline)'] = S
@@ -237,16 +243,22 @@ def main():
         L = {k: v[m] for k, v in L.items()}; M[nm] = L
         from simcode.evaluation.frc import frc_halves
         fr = frc_halves(L['x'] * PX_X, L['y'] * PX_Y, L['frame'], blk=500, px=5.0, units='nm')
-        pp = pair_precision(L)
-        R[nm] = dict(n=int(len(L['x'])), per_frame=len(L['x']) / (f1 - f0), frc_nm=float(fr), pair=pp,
+        pp = pair_precision(L); pp3 = pair_precision(L, lag=3)
+        R[nm] = dict(n=int(len(L['x'])), per_frame=len(L['x']) / (f1 - f0), frc_nm=float(fr), pair=pp, pair_lag3=pp3,
                      photons_q=np.quantile(L['photons'], [0.05, 0.5, 0.95]).tolist(), z_nm_q=np.quantile(L['z'] * PX_NM, [0.05, 0.5, 0.95]).tolist())
-        log(nm, json.dumps(dict(n=R[nm]['n'], per_frame=round(R[nm]['per_frame'], 1), frc=round(fr, 1), pair_x=round(pp['x_nm'], 1), pair_z=round(pp['z_nm'], 1))))
+        log(nm, json.dumps(dict(n=R[nm]['n'], per_frame=round(R[nm]['per_frame'], 1), frc=round(fr, 1), pair_x=round(pp['x_nm'], 1), pair_z=round(pp['z_nm'], 1), pair3_x=round(pp3['x_nm'], 1), pair3_z=round(pp3['z_nm'], 1), n_pair=pp['n_pairs'], n_pair3=pp3['n_pairs'])))
     json.dump(dict(frames=[f0, f1], field_px=box, alignment=info, results=R), open(a.out + '/realeval.json', 'w'), indent=1)
     # renders: the same boxes for every method (zoom boxes at crossings of the SMLM render)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from zoompick import pick_crossings
     S = M['SMLM (MLE spline)']
-    boxes = pick_crossings(S['x'], S['y'], lim=(10, 314, 10, 261), n=3, size=17.0, px=0.25)
+    # bright compact blobs (fiducial-like aggregates, out-of-focus clusters) win the density ranking of the crossings: the
+    # localizations in 1 px bins with more than 8 x the median non-empty bin count are left out of the box search
+    Hc, _, _ = np.histogram2d(S['y'], S['x'], bins=[271, 324], range=[[-0.5, 270.5], [-0.5, 323.5]])
+    thr = 8 * np.median(Hc[Hc > 0])
+    iy = np.clip(np.round(S['y']).astype(int), 0, 270); ix = np.clip(np.round(S['x']).astype(int), 0, 323)
+    ok = Hc[iy, ix] <= thr
+    boxes = pick_crossings(S['x'][ok], S['y'][ok], lim=(10, 314, 10, 261), n=4, size=17.0, px=0.25)
     json.dump(boxes, open(a.out + '/zoom_boxes_px.json', 'w'))
     import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
     names = list(M)
