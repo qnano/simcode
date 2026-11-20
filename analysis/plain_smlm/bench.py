@@ -88,6 +88,8 @@ def evaluate(gt, L, px_nm, r_lat=250.0, r_ax=500.0, p_min=0.5, edge=3.0, S=None)
     out = dict(jaccard=J, recall=nT / max(nT + FN, 1), precision=nT / max(nT + FP, 1), n_tp=nT, n_fp=FP, n_fn=FN,
                rmse_lat_nm=rl, rmse_ax_nm=ra, rmse_x_nm=float(np.sqrt(np.mean(ex ** 2))), rmse_y_nm=float(np.sqrt(np.mean(ey ** 2))),
                bias_z_nm=float(np.mean(ez)),
+               rsd_x_nm=float(1.4826 * np.median(np.abs(ex - np.median(ex)))), rsd_y_nm=float(1.4826 * np.median(np.abs(ey - np.median(ey)))),
+               rsd_z_nm=float(1.4826 * np.median(np.abs(ez - np.median(ez)))), frac_lat_gt_60nm=float(np.mean(np.hypot(ex, ey) > 60)),
                eff_lat=1 - math.sqrt((100 * (1 - J)) ** 2 + rl ** 2) / 100, eff_ax=1 - math.sqrt((100 * (1 - J)) ** 2 + (0.5 * ra) ** 2) / 100)
     if 'sx' in L:
         zx = ex / (L['sx'][li_] * px_nm); zy = ey / (L['sy'][li_] * px_nm); zz = ez / (L['sz'][li_] * px_nm)
@@ -98,6 +100,8 @@ def evaluate(gt, L, px_nm, r_lat=250.0, r_ax=500.0, p_min=0.5, edge=3.0, S=None)
             m = (ph >= lo) & (ph < hi)
             if m.sum() > 20:
                 bins[f'{lo}-{hi:.0f}'] = dict(n=int(m.sum()), rmse_lat_nm=float(np.sqrt(np.mean(ex[m] ** 2 + ey[m] ** 2))),
+                                              rsd_x_nm=float(1.4826 * np.median(np.abs(ex[m] - np.median(ex[m])))),
+                                              rsd_z_nm=float(1.4826 * np.median(np.abs(ez[m] - np.median(ez[m])))),
                                               rmse_ax_nm=float(np.sqrt(np.mean(ez[m] ** 2))), zrms_x=float(np.sqrt(np.mean(zx[m] ** 2))),
                                               zrms_z=float(np.sqrt(np.mean(zz[m] ** 2))), sd_pred_x_nm=float(np.median(L['sx'][li_][m])) * px_nm,
                                               sd_pred_z_nm=float(np.median(L['sz'][li_][m])) * px_nm)

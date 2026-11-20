@@ -68,8 +68,9 @@ def drift_correct(L, nfr, log):
     from simcode.util.drift import dme_v2
     ok = (L['sx'] > 0) & (L['sx'] < 0.6) & np.isfinite(L['z'])
     pos = np.stack([L['x'], L['y'], L['z']], 1)[ok]; cr = np.stack([L['sx'], L['sy'], L['sz']], 1)[ok]
+    nfr = min(nfr, int(L['frame'].max()) + 1)
     dr = np.asarray(dme_v2(pos, L['frame'][ok], cr, nfr))
-    log(f'drift: lateral range {np.ptp(dr[:, 0]) * PX_NM:.0f} / {np.ptp(dr[:, 1]) * PX_NM:.0f} nm, axial {np.ptp(dr[:, 2]) * PX_NM:.0f} nm')
+    log(f'drift: lateral range {np.ptp(dr[:, 0]) * PX_X:.0f} / {np.ptp(dr[:, 1]) * PX_Y:.0f} nm, axial {np.ptp(dr[:, 2]) * PX_NM:.0f} nm')
     L = dict(L); f = L['frame']
     L['x'] = L['x'] - dr[f, 0]; L['y'] = L['y'] - dr[f, 1]; L['z'] = L['z'] - dr[f, 2]
     return L, dr
@@ -196,8 +197,8 @@ def render(L, box, px_nm=10.0, zr=None):
     if zr is None: zr = tuple(np.quantile(L['z'] * PX_NM, [0.05, 0.95]))
     x0, x1, y0, y1 = box
     m = (L['x'] >= x0) & (L['x'] < x1) & (L['y'] >= y0) & (L['y'] < y1)
-    s = PX_NM / px_nm; W, H = int((x1 - x0) * s), int((y1 - y0) * s)
-    ix = ((L['x'][m] - x0) * s).astype(int); iy = ((L['y'][m] - y0) * s).astype(int)
+    sx_, sy_ = PX_X / px_nm, PX_Y / px_nm; W, H = int((x1 - x0) * sx_), int((y1 - y0) * sy_)
+    ix = np.clip(((L['x'][m] - x0) * sx_).astype(int), 0, W - 1); iy = np.clip(((L['y'][m] - y0) * sy_).astype(int), 0, H - 1)
     zz = np.clip((L['z'][m] * PX_NM - zr[0]) / (zr[1] - zr[0]), 0, 1)
     cnt = np.zeros((H, W)); zs = np.zeros((H, W))
     np.add.at(cnt, (iy, ix), 1); np.add.at(zs, (iy, ix), zz)
@@ -253,7 +254,8 @@ def main():
     for k, nm in enumerate(names):
         A = ax.flat[k]; A.imshow(render(M[nm], box, px_nm=40.0)); A.set_title(f'{nm}\nFRC {R[nm]["frc_nm"]:.0f} nm', fontsize=9); A.axis('off')
         for (x0, x1, y0, y1) in boxes:
-            s = PX_NM / 40.0; A.add_patch(plt.Rectangle(((x0 - box[0]) * s, (y0 - box[2]) * s), (x1 - x0) * s, (y1 - y0) * s, fill=False, ec='w', lw=0.6))
+            sx_, sy_ = PX_X / 40.0, PX_Y / 40.0
+            A.add_patch(plt.Rectangle(((x0 - box[0]) * sx_, (y0 - box[2]) * sy_), (x1 - x0) * sx_, (y1 - y0) * sy_, fill=False, ec='w', lw=0.6))
     for A in ax.flat[len(names):]: A.axis('off')
     fig.tight_layout(); fig.savefig(a.out + '/renders_full.png', dpi=150); plt.close(fig)
     fig, ax = plt.subplots(len(boxes), len(names), figsize=(2.6 * len(names), 2.7 * len(boxes)), squeeze=False)
