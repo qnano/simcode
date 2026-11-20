@@ -20,8 +20,12 @@ import numpy as np
 D = '/mnt/data/SMLM_challenge/Tubulin-A647-3D'
 PART = '/home/jc/simcode2/out/plain_smlm/participants'
 CACHE = '/mnt/data/dmdsf/simcode2_out/plain_smlm/cache'
-PX_NM = 117.6
+PX_NM = 117.6                   # the networks' / PSF fits' lateral pixel (z unit of our table)
+PX_X, PX_Y = 117.0, 127.0       # nm per camera px along x / y of the participants' standardized files (affine fit of every
+                                # submission onto our pixels: 117.0 / 127.0 +- 0.05; the cylindrical lens' anisotropic
+                                # magnification): the lateral nm of every metric
 NFR = 91946
+LAG_HINTS = (20738, 22988)      # participant frame - our frame of the well-matched submissions (ThunderSTORM, 3D-DAOSTORM, MIAtool, Cspline; SMAP-2018)
 
 
 def mad(v):
@@ -105,11 +109,28 @@ def align(P, ref, log):
     """participant P (nm) -> our px frame: frame lag, affine xy map, z relation"""
     lag, cc = frame_offset(ref['frame'], P['frame'])
     R0 = dict(frame=ref['frame'], X=np.stack([ref['x'], ref['y']], 1))
-    # initial scale guess 117.6 nm / px, offset by medians; then affine refits (emitters blink over several frames, so a
-    # lag a few frames off still gives matches), then the lag refined by the number of matches within 0.3 px over +-6 frames
-    X = np.stack([P['xn'], P['yn']], 1) / PX_NM
-    X = X - np.median(X, 0) + np.median(R0['X'], 0)
-    A = np.eye(3)
+    # initial map: per-axis scale (nm / px) from a few candidates and the shift from the cross-correlation of the
+    # time-integrated renders (0.5 px bins); then the lag refined by the number of same-frame matches within 0.3 px in a
+    # block of 3000 frames (lags +-6), then affine refits on the matches
+    X = np.stack([P['xn'], P['yn']], 1)
+    def hist(xy):
+        return np.histogram2d(xy[:, 1], xy[:, 0], bins=[600, 700], range=[[-15, 285], [-15, 335]])[0]
+    Hr = hist(R0['X']); Fr = np.fft.rfft2(Hr - Hr.mean())
+    best = None
+    for sx in (117.0, 117.6, 118.2, 126.5):
+        for sy in (117.0, 117.6, 118.2, 126.5):
+            Xs = X / [sx, sy]
+            Hp = hist(Xs - np.median(Xs, 0) + np.median(R0['X'], 0))
+            xc = np.fft.irfft2(Fr * np.conj(np.fft.rfft2(Hp - Hp.mean())), Hr.shape)
+            j = np.unravel_index(np.argmax(xc), xc.shape); v = xc[j] / (np.linalg.norm(Hr - Hr.mean()) * np.linalg.norm(Hp - Hp.mean()))
+            if best is None or v > best[0]:
+                dy = (j[0] if j[0] < Hr.shape[0] // 2 else j[0] - Hr.shape[0]) * 0.5
+                dx = (j[1] if j[1] < Hr.shape[1] // 2 else j[1] - Hr.shape[1]) * 0.5
+                best = (v, sx, sy, dx, dy, np.median(Xs, 0))
+    v, sx, sy, dx, dy, med = best
+    A = np.eye(3); A[0, 0], A[1, 1] = 1 / sx, 1 / sy
+    A[:2, 2] = -med + np.median(R0['X'], 0) + [dx, dy]
+    log(f'  initial map: scale {sx} / {sy} nm per px, shift {dx:+.1f} / {dy:+.1f} px (render correlation {v:.3f})')
 
     def refit(Pf, A, radii):
         for r in radii:
@@ -122,18 +143,23 @@ def align(P, ref, log):
                 res = np.linalg.norm(src @ M - dst, axis=1); w = res < 3 * np.median(res) + 1e-9
             A = np.eye(3); A[:2, :2] = M[:2].T; A[:2, 2] = M[2]
         return A
-    A = refit(P['frame'] - lag, A, (12.0, 6.0, 3.0, 1.5))
     Xm = X @ A[:2, :2].T + A[:2, 2]
-    cnt = {dl: len(match_frames(dict(frame=P['frame'] - lag - dl, X=Xm), R0, 0.3, nmax=60000)[0]) for dl in range(-6, 7)}
-    lag = lag + max(cnt, key=cnt.get)
-    log(f'  frame lag {lag} (count-correlation peak {cc:.3f}; refined by 0.3 px matches {sorted(cnt.items())})')
+    fs = np.arange(40000, 43000)
+    # candidate lags: around the count-correlation peak and around the lags of the other participants (LAG_HINTS: the
+    # count correlation of the sparse submissions can peak far off)
+    cands = sorted(set(range(lag - 6, lag + 7)) | {h + d for h in LAG_HINTS for d in range(-4, 5)})
+    cnt = {L_: len(match_frames(dict(frame=P['frame'] - L_, X=Xm), R0, 0.5, fsel=fs, nmax=10 ** 9)[0]) for L_ in cands}
+    lag0, lag = lag, max(cnt, key=cnt.get)
+    cnt = {L_ - lag0: v for L_, v in cnt.items() if abs(L_ - lag) <= 3}
+    log(f'  frame lag {lag} (count-correlation peak {cc:.3f}; refined by 0.5 px matches {sorted(cnt.items())})')
     Pf = P['frame'] - lag
+    A = refit(Pf, A, (2.0, 1.0))
     A = refit(Pf, A, (1.0, 1.0))
     Xm = X @ A[:2, :2].T + A[:2, 2]
     ia, ib = match_frames(dict(frame=Pf, X=Xm), dict(frame=ref['frame'], X=np.stack([ref['x'], ref['y']], 1)), 0.5)
     zr = np.polyfit(P['zn'][ia], ref['z'][ib] * PX_NM, 1)
     info = dict(lag=lag, count_corr=cc, n_match=int(len(ia)), resid_px=float(np.median(np.linalg.norm(Xm[ia] - np.stack([ref['x'][ib], ref['y'][ib]], 1), axis=1))),
-                affine=A.tolist(), their_nm_per_our_px=[float(PX_NM / np.linalg.norm(A[:2, 0])), float(PX_NM / np.linalg.norm(A[:2, 1]))],
+                affine=A.tolist(), their_nm_per_our_px=[float(1 / np.linalg.norm(A[:2, 0])), float(1 / np.linalg.norm(A[:2, 1]))],
                 z_fit_ours_nm_vs_theirs=dict(slope=float(zr[0]), offset_nm=float(zr[1])))
     log('  ' + json.dumps({k: v for k, v in info.items() if k != 'affine'}))
     L = dict(frame=Pf, x=Xm[:, 0], y=Xm[:, 1], z=P['zn'] / PX_NM, photons=P['photons'])
@@ -147,14 +173,15 @@ def pair_precision(L, r=1.0, nmax=3000000):
     ia, ib = match_frames(A, B, r, nmax=nmax)
     ok = ia != ib
     ia, ib = ia[ok], ib[ok]
-    d = lambda k: (L[k][ib] - L[k][ia]) * PX_NM
+    sc = dict(x=PX_X, y=PX_Y, z=PX_NM)
+    d = lambda k: (L[k][ib] - L[k][ia]) * sc[k]
     out = dict(n_pairs=int(len(ia)), x_nm=mad(d('x')) / np.sqrt(2), y_nm=mad(d('y')) / np.sqrt(2), z_nm=mad(d('z')) / np.sqrt(2))
     ph = 0.5 * (L['photons'][ia] + L['photons'][ib]); q = np.quantile(ph, [1 / 3, 2 / 3]); terc = []
     for lo, hi in ((0, q[0]), (q[0], q[1]), (q[1], np.inf)):
         m = (ph >= lo) & (ph < hi)
         t = dict(photons_median=float(np.median(ph[m])), x_nm=mad(d('x')[m]) / np.sqrt(2), z_nm=mad(d('z')[m]) / np.sqrt(2))
         if 'sx' in L:
-            sxp = np.sqrt(0.5 * (L['sx'][ia] ** 2 + L['sx'][ib] ** 2))[m] * PX_NM
+            sxp = np.sqrt(0.5 * (L['sx'][ia] ** 2 + L['sx'][ib] ** 2))[m] * PX_X
             szp = np.sqrt(0.5 * (L['sz'][ia] ** 2 + L['sz'][ib] ** 2))[m] * PX_NM
             t.update(pred_x_nm=float(np.median(sxp)), pred_z_nm=float(np.median(szp)),
                      zscore_x=mad(d('x')[m] / np.sqrt(2) / sxp), zscore_z=mad(d('z')[m] / np.sqrt(2) / szp))
@@ -208,7 +235,7 @@ def main():
         m = (L['frame'] >= f0) & (L['frame'] < f1) & (L['x'] >= box[0]) & (L['x'] < box[1]) & (L['y'] >= box[2]) & (L['y'] < box[3])
         L = {k: v[m] for k, v in L.items()}; M[nm] = L
         from simcode.evaluation.frc import frc_halves
-        fr = frc_halves(L['x'], L['y'], L['frame'], blk=500, px=5.0, units='px', px_nm=PX_NM)
+        fr = frc_halves(L['x'] * PX_X, L['y'] * PX_Y, L['frame'], blk=500, px=5.0, units='nm')
         pp = pair_precision(L)
         R[nm] = dict(n=int(len(L['x'])), per_frame=len(L['x']) / (f1 - f0), frc_nm=float(fr), pair=pp,
                      photons_q=np.quantile(L['photons'], [0.05, 0.5, 0.95]).tolist(), z_nm_q=np.quantile(L['z'] * PX_NM, [0.05, 0.5, 0.95]).tolist())

@@ -277,11 +277,12 @@ def st_ruler(a):
                             z_starts_um=tuple(f * zmax for f in (0.15, 0.35, 0.55, 0.75, 0.9)), iters=a.iters)
         x = hh['xy'][:, 0] + h + cx; y = hh['xy'][:, 1] + h + cy; z = hh['z'] * 1000.0; I = hh['I'][:, 0]
         bright = I > np.quantile(I, 0.5)
-        su, sz = [], []
+        su, sz, pu, pz = [], [], [], []
+        PXY = np.array([117.0, 127.0])           # nm per px along x / y (the participants' standardized scale; cylindrical-lens anisotropy)
         for i, s in enumerate(S):
             mi = seg == i
-            c = np.array(s['centre_px']); e = np.array(s['direction']); n = np.array([-e[1], e[0]])
-            u = ((np.stack([x, y], 1) - c) @ n) * OPTICS['pixel_um'] * 1000.0
+            c = np.array(s['centre_px']) * PXY; e = np.array(s['direction']) * PXY; e = e / np.linalg.norm(e); n = np.array([-e[1], e[0]])
+            u = (np.stack([x, y], 1) * PXY - c) @ n
             uu, zz = u.copy(), z.copy()
             for b in np.unique(blk[mi]):
                 mb = mi & (blk == b)
@@ -291,11 +292,25 @@ def st_ruler(a):
             if mm.sum() < 30: continue
             mad = lambda v: 1.4826 * np.median(np.abs(v - np.median(v)))
             su.append(mad(uu[mm])); sz.append(mad(zz[mm]))
-        su, sz = np.array(su), np.array(sz)
-        Z[nm] = z
+            # precision from repeats: the same emitter in consecutive frames (spots of this segment within 0.7 px)
+            ii = np.nonzero(mi & bright & np.isfinite(uu))[0]
+            fr = L['frame'][ii]; o = np.argsort(fr); ii, fr = ii[o], fr[o]
+            du, dz = [], []
+            for k in range(len(ii)):
+                j = ii[(fr == fr[k] + 1)]
+                if len(j) == 0: continue
+                dd = np.hypot(x[j] - x[ii[k]], y[j] - y[ii[k]]); m_ = dd < 0.7
+                if m_.sum() == 1: du.append(u[j[m_][0]] - u[ii[k]]); dz.append(z[j[m_][0]] - z[ii[k]])
+            pu.append(mad(np.array(du)) / np.sqrt(2) if len(du) >= 10 else np.nan)
+            pz.append(mad(np.array(dz)) / np.sqrt(2) if len(dz) >= 10 else np.nan)
+        su, sz, pu, pz = np.array(su), np.array(sz), np.array(pu), np.array(pz)
+        Wu = np.sqrt(np.clip(su ** 2 - pu ** 2, 0, None)); Wz = np.sqrt(np.clip(sz ** 2 - pz ** 2, 0, None)); okw = np.isfinite(Wu) & np.isfinite(Wz) & (Wu > 0)
+        Z[nm] = z; np.savez(d + f'/{a.name}_{nm}_locs.npz', x=x, y=y, z=z, I=I, seg=seg, frame=L['frame'])
         res[nm] = dict(n_segments=int(len(su)), sd_u_nm=float(np.median(su)), sd_z_nm=float(np.median(sz)),
                        ratio_z_u=float(np.median(sz / su)), ratio_iqr=np.quantile(sz / su, [0.25, 0.75]).tolist(),
-                       z_q05_50_95_nm=np.quantile(z, [0.05, 0.5, 0.95]).tolist())
+                       z_q05_50_95_nm=np.quantile(z, [0.05, 0.5, 0.95]).tolist(),
+                       prec_u_nm=float(np.nanmedian(pu)), prec_z_nm=float(np.nanmedian(pz)), W_u_nm=float(np.median(Wu[okw])),
+                       W_z_nm=float(np.median(Wz[okw])), W_ratio_z_u=float(np.median(Wz[okw] / Wu[okw])), n_W=int(okw.sum()))
         log(nm, json.dumps(res[nm]))
     ref = list(Z)[0]
     for nm in Z:
