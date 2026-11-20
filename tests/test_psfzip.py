@@ -135,6 +135,8 @@ def test_model_folders():
     S = json.load(open(os.path.join(REPO, 'simcode', 'models.json')))
     for m in ('m1809', 'g13'):
         assert S[m]['psf'].endswith('.psf.zip') and os.path.isfile(M(S[m]['psf']))
+    from simcode.psf import read_calib       # 2026-11-20: a model PSF zip carries its camera (with the maps), as the calib json
+    assert read_calib(M(S['m1809']['psf'])).get('camera', {}).get('maps')
     for d in S['_production']['datasets'].values():
         assert d['calib'].endswith('.psf.zip') and os.path.isfile(M(d['calib']))
 
