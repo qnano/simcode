@@ -37,8 +37,8 @@ the table's knots) and `spline` (a refined knot table plus the table change of a
 
 ## The pin
 
-`pyproject.toml` pins torch-psf to one commit. Current pin (2026-11-20): `272eb24`, torch-psf master with the API renames merged
-(its `torch_psf/` tree is that of the tested `api-renames` head `b423783`). Before it: `44b387a`, torch-psf master with the unified PSF classes (psf-unify) merged. The
+`pyproject.toml` pins torch-psf to one commit. Current pin (2026-11-20): `cc0ce45`, torch-psf master with non-square pixel support
+(`pixel_um=(x, y)`); square-pixel renders are bit-identical to the previous pin `272eb24` (tests/check_psf_pins.py, 1000 arrays). Before it: `44b387a`, torch-psf master with the unified PSF classes (psf-unify) merged. The
 models m1809 / m25 and the final in-situ PSF files of the paper data (`<movie>/simcode_results/psf_v4/`) were made with
 the previous pin `4b0ffc3` (2026-11-19); the checks below show that the new pin renders them identically.
 
