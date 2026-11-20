@@ -299,7 +299,10 @@ def zremap(p, ref, log):
     z, zr = zmap(p, ref)
     o = np.argsort(z); z, zr = z[o], zr[o]
     ok = np.isfinite(zr)
-    c = np.polyfit(z[ok], zr[ok], 5)
+    for _ in range(3):        # robust: localizations on the other astigmatism branch (outliers) left out
+        c = np.polyfit(z[ok], zr[ok], 5)
+        r_ = zr - np.polyval(c, z); md = np.median(np.abs(r_[ok]))
+        ok = np.isfinite(zr) & (np.abs(r_) < max(5 * 1.4826 * md, 0.005))
     zf = np.linspace(z[0], z[-1], 2001); gf = np.polyval(c, zf)
     mono = bool(np.all(np.diff(gf) > 0))
     if not mono: raise RuntimeError('z map of the refined spline is not monotone: no remap')
@@ -319,11 +322,57 @@ def zremap(p, ref, log):
     Kn = bspline_prefilter(S_, dims=(0,)).float()
     q = spl_copy(p, Kn)
     z2, zr2 = zmap(q, ref)
-    res = dict(z_scale_before=float(np.polyfit(z[ok], zr[ok], 1)[0]), z_scale_after=float(np.polyfit(z2, zr2, 1)[0]),
-               rms_before_nm=float(np.sqrt(np.mean((zr[ok] - z[ok]) ** 2)) * 1000), rms_after_nm=float(np.sqrt(np.mean((zr2 - z2) ** 2)) * 1000),
-               max_after_nm=float(np.max(np.abs(zr2 - z2)) * 1000))
+    d2 = zr2 - z2; ok2 = np.abs(d2 - np.median(d2)) < max(5 * 1.4826 * np.median(np.abs(d2 - np.median(d2))), 0.005)
+    res = dict(z_scale_before=float(np.polyfit(z[ok], zr[ok], 1)[0]), z_scale_after=float(np.polyfit(z2[ok2], zr2[ok2], 1)[0]),
+               rms_before_nm=float(np.sqrt(np.mean((zr[ok] - z[ok]) ** 2)) * 1000), rms_after_nm=float(np.sqrt(np.mean(d2[ok2] ** 2)) * 1000),
+               max_after_nm=float(np.max(np.abs(d2[ok2])) * 1000), outliers_before=int((~ok).sum()), outliers_after=int((~ok2).sum()), n=int(len(z)))
     log('z remap', json.dumps(res))
     return q, res
+
+
+def remap_spline(p, t):
+    """p with knot plane k replaced by the B-spline-in-z evaluation of p's coefficients at plane coordinate t[k] (um),
+    prefiltered along z again: P'(z_k) = P(t_k)"""
+    from torch_psf.spline import bspline_prefilter
+    K = p.knots[0].double()
+    u = (torch.tensor(t, device=K.device, dtype=torch.float64) - float(p.zs[0])) / p.hz
+    j0 = torch.floor(u).long(); fr = u - j0
+    B = lambda x: torch.where(x.abs() < 1, 2 / 3 - x ** 2 + x.abs() ** 3 / 2, torch.where(x.abs() < 2, (2 - x.abs()) ** 3 / 6, torch.zeros_like(x)))
+    S_ = torch.zeros_like(K)
+    for d in (-1, 0, 1, 2):
+        S_ += B(fr - d)[:, None, None] * K[(j0 + d).clamp(0, K.shape[0] - 1)]
+    return spl_copy(p, bspline_prefilter(S_, dims=(0,)).float())
+
+
+def st_remap_data(a):
+    """z axis of a refined spline mapped onto its vectorial base ON THE DATA: the per-sample heights of the same held-out
+    track samples under both PSFs (heldout <name>_fits.npz, keys <new>_z, <base>_z) give z_base = h(z_new) (robust
+    monotone polynomial on the samples inside the 2-98 % range of both); the spline's planes are resampled at h^-1(z_k)
+    (remap_spline), so a sample localized with the remapped spline gets the base model's height. (The noise-free map at the
+    ROI centre, zremap, does not hold the scale for real spots.)"""
+    from simcode import psf as spsf
+    d = a.work + '/refine'; log = log_to(d + f'/{a.name}.log')
+    Z = np.load(a.npz)
+    zn, zb = Z[a.key_new + '_z'], Z[a.key_base + '_z']
+    ok = np.isfinite(zn) & np.isfinite(zb)
+    lo, hi = np.quantile(zn[ok], [0.02, 0.98]); ok &= (zn > lo) & (zn < hi) & (zb > np.quantile(zb, 0.01)) & (zb < np.quantile(zb, 0.99))
+    for _ in range(4):
+        c = np.polyfit(zn[ok], zb[ok], 3); r_ = zb - np.polyval(c, zn)
+        md = 1.4826 * np.median(np.abs(r_[ok])); ok &= np.abs(r_) < 4 * md
+    p = spsf.PSF.load(a.src, device='cuda')
+    zg = np.linspace(lo, hi, 400); hg = np.polyval(c, zg)
+    if not np.all(np.diff(hg) > 0): raise RuntimeError('data z map not monotone')
+    s0 = np.polyval(np.polyder(c), lo); s1 = np.polyval(np.polyder(c), hi)
+    zk = p.zs.cpu().numpy()
+    t = np.interp(zk, hg, zg)
+    t = np.where(zk < hg[0], lo + (zk - hg[0]) / s0, t); t = np.where(zk > hg[-1], hi + (zk - hg[-1]) / s1, t)
+    q = remap_spline(p, t)
+    res = dict(n=int(ok.sum()), poly=c.tolist(), slope_mid=float(np.polyval(np.polyder(c), np.median(zn[ok]))), range_um=[float(lo), float(hi)],
+               resid_sd_nm=float(md * 1000))
+    log('data z remap', json.dumps(res))
+    meta_src = spsf.read_calib(a.src) if False else None
+    spsf.save_zip(a.out, q, source=spsf.PSF.load(a.src, device='cuda'), acquisition=dict(note='z remapped onto the vectorial base on held-out samples', remap=res))
+    log('written', a.out)
 
 
 # ------------------------------------------------------------------------------------------------ microtubule axial ruler
@@ -414,7 +463,9 @@ def st_ruler(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('step', choices=('camera', 'spots', 'tracks', 'fit', 'heldout', 'refine', 'ruler'))
+    ap.add_argument('step', choices=('camera', 'spots', 'tracks', 'fit', 'heldout', 'refine', 'ruler', 'remap_data'))
+    ap.add_argument('--src', default=''); ap.add_argument('--npz', default=''); ap.add_argument('--key_new', default=''); ap.add_argument('--key_base', default='')
+    ap.add_argument('--out', default='')
     ap.add_argument('--work', default=OUT)
     ap.add_argument('--dev', default='cuda')
     ap.add_argument('--maxframe', type=int, default=40000)
