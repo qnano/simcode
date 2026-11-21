@@ -42,29 +42,37 @@ def gate_calib(calib=''):
     return config.resolve(calib) if calib else config.model(config.model_set()['psf'])
 
 
-def rsim(pre):
-    if pre not in RSI:
-        RSI[pre] = AcquisitionSim(pre, S, S, 6, calib=CD.a.calib)
-    return RSI[pre]
+def rsim(pre, side=S):
+    key = pre if side == S else (pre, side, CD.a.calib)
+    if key not in RSI:
+        RSI[key] = AcquisitionSim(pre, side, side, 6, calib=CD.a.calib)
+    return RSI[key]
 
 
 POVER, SOVER = {}, {}     # mismatch ablation (analysis/ablation_cov/gate_dump.py): AcquisitionSim preset / scene() overrides for the *pm / *qm scenes
 Q_MED = {'0.5nM': 1260.0, '2.5nM': 1890.0}    # iteration 32: label-unit paper brightness (rs05q / rs25q) = SIMCODE fit x kappa, sc7/kappa.txt
 Q_SD = 0.45
-def gen(sc, it, seed, T=6):
+def gen(sc, it, seed, T=6, *, halo=0):
+    side = S + 2*halo
     # rs05pm / rs25pm (iteration 31, critic 30 #2): seeded as rs05p / rs25p -> the same emitters and paper_bright draw
     # rs05qm / rs25qm (iteration 32): seeded as rs05q / rs25q (label-unit brightness Q_MED / Q_SD)
     sk = sc[:-1] if sc in ('rs05pm', 'rs25pm', 'rs05qm', 'rs25qm') else sc
     torch.manual_seed(seed * 1000003 + it * 7919 + sum(ord(c) * (i + 1) for i, c in enumerate(sk)))
     exact = dict(emitter_var=False, psf_var=False, cam_err=False, exact_est=True, bgmode='struct')
     if sc == 'iso' or sc.startswith('pair'):
-        rs = rsim('0.5nM'); nb = 24
+        rs = rsim('0.5nM', side); nb = 24
+        grid = None
+        if halo:
+            # Continue the same 18px lattice into the halo, anchored at the original core centres.
+            start = (halo + 14) % 18
+            grid = torch.arange(start, side, 18, device=dev, dtype=torch.float32)
+            nb = max(1, nb * 9 // grid.numel()**2)  # bound the number of PSF stacks per batch
         if sc == 'iso':
-            em = ST.iso_emitters(nb, T, rs.zmax, tau=50.0, min_on=3.0)
+            em = ST.iso_emitters(nb, T, rs.zmax, tau=50.0, min_on=3.0, grid=grid)
             em['t0'] = torch.full_like(em['t0'], -1e4); em['t1'] = torch.full_like(em['t1'], 1e4)
             ST.wide_brightness(em, T)
         else:
-            em, _ = ST.pair_emitters(nb, float(sc[4:]), T, rs.zmax)
+            em, _ = ST.pair_emitters(nb, float(sc[4:]), T, rs.zmax, grid=grid)
             n = len(em['x']) // 2
             tot = torch.exp(math.log(300.0) + (math.log(5000.0) - math.log(300.0)) * torch.rand(n, device=dev))
             em['bright'] = torch.cat([tot, tot]) / T
@@ -72,9 +80,9 @@ def gen(sc, it, seed, T=6):
         o = rs.scene(nb, em=em, **dict(exact, bgmode='flat'))
     else:
         pre = {'rs05': '0.5nM', 'rs25': '2.5nM'}[sc[:4]]
-        rs = rsim(pre)
+        rs = rsim(pre, side)
         dens = rs.p['dens'] * (2.0 if sc == 'rs25s' else 1.0)
-        nb = max(2, min(24, int(2.4e4 // max(1.0, dens * (T + 50) / 50 * (S + 12) ** 2 * 10))))
+        nb = max(2, min(24, int(2.4e4 // max(1.0, dens * (T + 50) / 50 * (side + 12) ** 2 * 10))))
         if sc == 'rs25s': nb = min(nb, 4)          # CRLB memory (many neighbours per target)
         if sc in ('rs25q', 'rs25qm'): nb = min(nb, 12)    # iteration 32: CRLB memory (brighter -> more visible neighbours)
         em = rs.emitters(nb, dens=dens)

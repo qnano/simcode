@@ -15,6 +15,8 @@ Pass 2 (illum 1): the pass-1 detector + illumination inputs, zero-initialised fr
   recipe, simulate/batches.P_STD_DEDICATED / P_STD): from a pass-1 --init the SIMCODE pattern only (the dedicated pass-2
   detector), from a pass-2 --init (fine-tuning) generic patterns in half the FOVs. Held-out: fixed seeded batches (make_pattern_hold), recall at p >= 0.5 per nn bin and FP per
   window, with the pass-1 detector --pass1_ref on the same batches as reference (eval_ref.json).
+(2026-11-21) --halo h adds real simulated context outside the --size square. Only cells in the square
+contribute focal and offset loss. Their nearest neighbours can be anywhere in the simulated field.
 --illum: default = that of --init (0 without --init). Pass 2 without --init starts from the default model's pass-1 detector.
 Checkpoints {'model', 'args' (arch = model.ARCH, ch, stem_ch, up = 1, illum), 'step'} -> <out>/ckpt_<step>.pt, <out>/final.pt.
 usage: CUDA_VISIBLE_DEVICES=1 python -m simcode.detector.train --out runs/det --calib <psf.json> ...
@@ -30,7 +32,7 @@ from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint wr
 from simcode import config
 from simcode.detector.model import ARCH, Detector, build, is_pass2, n_params
 from simcode.detector.select import select_points
-from simcode.simulate.targets import detector_targets, gt_nn, nn_weights
+from simcode.simulate.targets import candidate_count, detector_targets, gt_nn, interior, nn_weights
 
 dev = 'cuda'
 # defaults that differ between the passes (None in the parser)
@@ -70,19 +72,22 @@ def load_for_training(ck, illum, norm=None):
 
 
 # ------------------------------------------------------------------------------------------------ pass-2 held-out
-def make_pattern_hold(gen, n=24, nb=16, seed=777):
+def make_pattern_hold(gen, n=24, nb=16, seed=777, *, halo=0):
+    from simcode.simulate.batches import heldout_to
     H = []
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(seed)
         for i in range(n):
             o = gen.illumination_batch(nb, mix='paper', pair_sep=(0.3, 3.0))
-            H.append(dict(frames=o['frames'], illum=o['illum_input'], gt={k: v for k, v in o['gt'].items()}, nb=nb))
+            batch = dict(frames=o['frames'], illum=o['illum_input'], gt=o['gt'], nb=nb)
+            H.append(heldout_to(batch, 'cpu') if halo else batch)
     return H
 
 
 @torch.no_grad()
-def eval_pattern_hold(net, H, thr=0.5, *, by_nn=False):
+def eval_pattern_hold(net, H, thr=0.5, *, by_nn=False, halo=0):
     """recall (1 px, one-to-one, targets >= 1 on-frame, >= 200 window photons, interior) per nn bin x photon bin, FP / window"""
+    from simcode.simulate.batches import heldout_to
     from simcode.benchmark.gate_scenes_report import match
     was = net.training; net.eval()
     rec = {}; nfp = 0; nw = 0
@@ -90,21 +95,25 @@ def eval_pattern_hold(net, H, thr=0.5, *, by_nn=False):
     hits = {name: [0, 0, 0] for name, _ in bins}
     empty_fp = 0
     for h in H:
+        if halo: h = heldout_to(h, dev)
         fr = h['frames']; S = fr.shape[-1]
         with torch.autocast('cuda', dtype=torch.bfloat16):
             out = net(fr, h['illum']) if net.illum else net(fr)
-        c = select_points(out, k=640, p_min=thr)
+        c = select_points(out, k=candidate_count(S, halo), p_min=thr)
         keep = torch.isfinite(c['logit'])
         b, x, y = c['b'][keep].cpu().numpy(), c['x'][keep].cpu().numpy(), c['y'][keep].cpu().numpy()
+        if halo:
+            core = interior(x, y, S, halo)
+            b, x, y = b[core], x[core], y[core]
         G = h['gt']; act = G['onf'].sum(1) > 0
         gx, gy, gf = G['x'][act].cpu().numpy(), G['y'][act].cpu().numpy(), G['fov'][act].cpu().numpy()
         ph = G['phot'][act].sum(1).cpu().numpy()
-        nnd = gt_nn({k: v[act] for k, v in G.items()}).cpu().numpy()
+        nnd = gt_nn({k: v[act] for k, v in G.items()}, per_fov=bool(halo)).cpu().numpy()
         og = match(gf, gx, gy, b, x, y, 1.0)
         hit = np.zeros(len(gx), bool); hit[og[og >= 0]] = True
-        inter = (gx >= 4) & (gx < S - 4) & (gy >= 4) & (gy < S - 4)
+        inter = interior(gx, gy, S, halo or 4)
         tgt = inter & (ph >= 200)
-        oin = (x >= 4) & (x < S - 4) & (y >= 4) & (y < S - 4)
+        oin = interior(x, y, S, halo or 4)
         fp = (og < 0) & oin
         nfp += int(fp.sum()); nw += h['nb']
         if by_nn:
@@ -149,6 +158,7 @@ def parser():
                     'pass-1 detector, else the default model\'s detector)')
     ap.add_argument('--steps', type=int, default=40000)
     ap.add_argument('--batch', type=int, default=16)
+    ap.add_argument('--halo', type=int, default=0, help='real simulated context on each side of the supervised square')
     ap.add_argument('--size', type=int, default=64)
     ap.add_argument('--lr', type=float, default=None)
     ap.add_argument('--w_off', type=float, default=1.0)
@@ -176,6 +186,7 @@ def parser():
 
 def main(argv=None):
     a = parser().parse_args(argv)
+    if a.halo < 0: raise SystemExit('--halo must be nonnegative')
     if a.check: return check()
     if a.stats: return stats(a.stats)
     if not a.out or not a.calib: raise SystemExit('--out and --calib are required')
@@ -195,18 +206,28 @@ def main(argv=None):
     (train_pass2 if a.illum else train_pass1)(a)
 
 
-def weights(o, label, tid, nnw=True):
+def weights(o, label, tid, nnw=True, *, halo=0):
     """per-positive nn-bin weights (unit weights with nnw False) and their map"""
     pm = label > 0
     w = torch.ones(int(pm.sum()), device=dev)
     if nnw and pm.any():
         gi = tid[pm]
-        w = nn_weights(o['gt']['fov'][gi], gt_nn(o['gt'])[gi])
+        w = nn_weights(o['gt']['fov'][gi], gt_nn(o['gt'], per_fov=bool(halo))[gi])
     wmap = torch.zeros_like(label); wmap[pm] = w
     return pm, w, wmap
 
 
-def loss_of(out, label, ign, off, pm, w, wmap, w_off):
+def supervised_targets(o, side, halo):
+    """Assign on the whole simulated field (including cell collisions), then supervise the core."""
+    targets = detector_targets(o, 1, side, side)
+    if halo:
+        return tuple(t[..., halo:-halo, halo:-halo] for t in targets)
+    return targets
+
+
+def loss_of(out, label, ign, off, pm, w, wmap, w_off, *, halo=0):
+    if halo:
+        out = {k: v[..., halo:-halo, halo:-halo] for k, v in out.items()}
     lg = out['logit'].float(); dxy = out['dxy'].float(); ls = out['log_sig'].float()
     l_det = focal_w(lg, label, ign, wmap)
     e = None
@@ -225,7 +246,8 @@ def train_pass1(a):
     args = vars(a); args.update(arch=ARCH, up=1, fch=32)
     json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     torch.manual_seed(a.seed)
-    gen = TrainingBatches(a.size, a.size, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a))
+    S = a.size + 2*a.halo
+    gen = TrainingBatches(S, S, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a))
     net = build(args).to(dev)
     if a.init:
         net.load_state_dict(torch.load(config.resolve(a.init), map_location=dev, weights_only=False)['model'])
@@ -233,15 +255,15 @@ def train_pass1(a):
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
     log = open(a.out + '/log.jsonl', 'a')
-    t0 = time.time(); S = a.size
+    t0 = time.time()
     for step in range(a.steps + 1):
         with torch.no_grad():
             o = gen.detector_batch(a.batch, em_photons=EM_PHOTONS, **({'dens': tuple(float(v) for v in a.dens.split(','))} if a.dens else {}))
-            label, ign, tid, off = detector_targets(o, 1, S, S)
-            pm, w, wmap = weights(o, label, tid, a.nnw)
+            label, ign, tid, off = supervised_targets(o, S, a.halo)
+            pm, w, wmap = weights(o, label, tid, a.nnw, halo=a.halo)
         with torch.autocast('cuda', dtype=torch.bfloat16):
             out = net(o['frames'])
-        loss, l_det, l_off, e, lg = loss_of(out, label, ign, off, pm, w, wmap, a.w_off)
+        loss, l_det, l_off, e, lg = loss_of(out, label, ign, off, pm, w, wmap, a.w_off, halo=a.halo)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -272,33 +294,34 @@ def train_pass2(a):
     args = vars(a); args.update(arch=ARCH, up=1)
     json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     torch.manual_seed(a.seed)
-    gen = TrainingBatches(a.size, a.size, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a), p_std=a.p_std)
+    S = a.size + 2*a.halo
+    gen = TrainingBatches(S, S, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a), p_std=a.p_std)
     psub = {}
     if a.dens: psub['dens'] = tuple(float(v) for v in a.dens.split(','))
     if a.tau: psub['tau_r'] = tuple(float(v) for v in a.tau.split(','))
     net = load_for_training(init, True, a.norm)
     print('params', n_params(net), flush=True)
-    Hd = make_pattern_hold(gen)
+    Hd = make_pattern_hold(gen, halo=a.halo)
     if a.no_illum:
         for h in Hd: h['illum'] = torch.zeros_like(h['illum'])
     det1, _ = load_det(a.pass1_ref)
-    ref = eval_pattern_hold(det1, Hd); del det1
-    ev0 = eval_pattern_hold(net, Hd)
+    ref = eval_pattern_hold(det1, Hd, halo=a.halo); del det1
+    ev0 = eval_pattern_hold(net, Hd, halo=a.halo)
     json.dump(dict(pass1_ref=ref, pass2_init=ev0), open(a.out + '/eval_ref.json', 'w'), indent=1)
     print('REF pass-1 detector', json.dumps(ref), '\nINIT pass 2', json.dumps(ev0), flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
-    t0 = time.time(); S = a.size
+    t0 = time.time()
     for step in range(a.steps + 1):
         with torch.no_grad():
             mix = 'paper' if step % 2 == 0 else 'det'
             o = gen.illumination_batch(a.batch, mix=mix, pair_sep=(0.3, 3.0), **psub)
-            label, ign, tid, off = detector_targets(o, 1, S, S)
-            pm, w, wmap = weights(o, label, tid)
+            label, ign, tid, off = supervised_targets(o, S, a.halo)
+            pm, w, wmap = weights(o, label, tid, halo=a.halo)
         with torch.autocast('cuda', dtype=torch.bfloat16):
             out = net(o['frames'], o['illum_input'] * (0.0 if a.no_illum else 1.0))
-        loss, l_det, l_off, e, lg = loss_of(out, label, ign, off, pm, w, wmap, a.w_off)
+        loss, l_det, l_off, e, lg = loss_of(out, label, ign, off, pm, w, wmap, a.w_off, halo=a.halo)
         opt.zero_grad(set_to_none=True)
         if torch.isfinite(loss):
             loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step()
@@ -309,7 +332,7 @@ def train_pass2(a):
                      w_il=float(net.cin_il.weight.abs().mean()), w_st=float(net.stem[0].weight[:, 1:].abs().mean()))
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
         if step % a.eval_every == 0 and step > 0:
-            ev = eval_pattern_hold(net, Hd)
+            ev = eval_pattern_hold(net, Hd, halo=a.halo)
             elog.write(json.dumps(dict(step=step, t=round(time.time() - t0), **ev)) + '\n'); elog.flush()
             print('EVAL', step, json.dumps(ev), flush=True)
         if step % a.ckpt_every == 0 and step > 0:

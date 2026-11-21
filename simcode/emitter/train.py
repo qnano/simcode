@@ -1,6 +1,8 @@
 """
 Trainer of the pass-1 and pass-2 emitter networks (see --illum). With --emitter_arch dense, dense_frame or dense_det (2026-11-21), the
 whole simulated window supplies shared features for its matched candidates. All architectures share targets and losses.
+(2026-11-21) --halo h simulates real context on all sides of the 64 x 64 supervision square.
+The detector and dense encoders see the full field. Only matched candidates in the square enter the loss.
 For pass 2, a pass-1 --init of the same architecture warm-starts the model with zero illumination weights.
 
 Common: candidates of a given detector (--detector) on simulated batches (simulate/batches.TrainingBatches), matched one-to-one to
@@ -36,7 +38,7 @@ from simcode import config
 from simcode.emitter.model import (build_emitter, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
                                    mod_slope, detect_candidates, detector_maps, candidates_from_maps,
                                    EmitterNetDenseDet, apply_to_candidates, is_pass2)
-from simcode.simulate.targets import nn_weights, match_gt, emitter_targets
+from simcode.simulate.targets import candidate_count, nn_weights, match_gt, emitter_targets
 
 dev = 'cuda'
 # defaults that differ between the passes (None in the parser)
@@ -116,26 +118,32 @@ def loss_terms(out, t, m, wt, tz, w_mr, w_slope):
 
 
 # ------------------------------------------------------------------------------------------------ pass-2 held-out
-def make_pattern_hold(gen, n=30, nb=16, seed=909, pert_model='v1'):
+def make_pattern_hold(gen, n=30, nb=16, seed=909, pert_model='v1', *, halo=0):
+    from simcode.simulate.batches import heldout_to
     H = []
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(seed)
         for i in range(n):
             o = gen.illumination_batch(nb, mix='paper', pair_curr=True, pert_model=pert_model)
+            if halo:
+                fields = ('frames', 'illum_input', 'gt', 'calib_i')
+                o = heldout_to({k: o[k] for k in fields if k in o}, 'cpu')
             H.append(o)
     return H
 
 
 @torch.no_grad()
-def eval_pattern_hold(det, head, col, H, il_on=True):
+def eval_pattern_hold(det, head, col, H, il_on=True, halo=0):
+    from simcode.simulate.batches import heldout_to
     was = head.training; head.eval()
     acc = {}
     for o in H:
+        if halo: o = heldout_to(o, dev)
         il = o['illum_input'] if il_on else torch.zeros_like(o['illum_input'])
         dd = detector_maps(det, o['frames'], il, return_features=isinstance(head, EmitterNetDenseDet))
-        c, nbr, lgm = candidates_from_maps(dd)
+        c, nbr, lgm = candidates_from_maps(dd, k=candidate_count(dd['logit'].shape[-1], halo))
         c5 = dict(c, logit=torch.where(c['logit'] >= 0, c['logit'], torch.full_like(c['logit'], -float('inf'))))
-        m = match_gt(o, c5)
+        m = match_gt(o, c5, halo=halo)
         if m is None: continue
         p_own = torch.sigmoid(lgm[m['b'], m['iy'], m['ix']])
         template = col[o['calib_i']] if isinstance(col, list) else col
@@ -164,6 +172,7 @@ def eval_pattern_hold(det, head, col, H, il_on=True):
 # ------------------------------------------------------------------------------------------------ training
 def parser():
     ap = argparse.ArgumentParser(description='trainer of the emitter network (pass 1 and pass 2)')
+    ap.add_argument('--halo', type=int, default=0, help='simulate context outside the supervised 64x64 square')
     ap.add_argument('--out', default='')
     ap.add_argument('--illum', type=int, default=None, help='1: pass-2 network (illumination inputs); default: from --detector / --init')
     ap.add_argument('--detector', default=None, help="detector of the candidates (pass 1 default 'pretrain_detector_pass1.pt'; required for pass 2)")
@@ -216,6 +225,7 @@ def infer_illum(a):
 
 def main(argv=None):
     a = parser().parse_args(argv)
+    if a.halo < 0: raise SystemExit('--halo must be nonnegative')
     if a.check: return check()
     if not a.out or not a.calib: raise SystemExit('--out and --calib are required')
     if a.illum is None: a.illum = infer_illum(a)
@@ -231,10 +241,10 @@ def main(argv=None):
 
 def train_pass1(a):
     from simcode.simulate.batches import TrainingBatches, Z_RANGE_UM, Z_UNIF, BRIGHT_TAIL, z_target_px
-    from simcode.emitter.heldout import default_path, HOLD5_NAME, eval_hold
+    from simcode.emitter.heldout import default_path, HOLD5_NAME, eval_hold, validate_halo
     from simcode.detector.model import load as load_det
     from simcode.detector.select import select_subpixel
-    hold = default_path(4, a.emitter_arch != 'patch')
+    hold = default_path(4, a.emitter_arch != 'patch', a.halo)
     if a.hold is None and os.path.isfile(hold): a.hold = hold
     args = dict(vars(a), arch=ARCH, paper=1, bright_tail=','.join(f'{v:g}' for v in BRIGHT_TAIL))
     args.update(z3d=1, z_range_um=list(Z_RANGE_UM), z_unif=Z_UNIF)
@@ -242,13 +252,15 @@ def train_pass1(a):
     det, _ = load_det(a.detector)
     if a.emitter_arch == 'dense_det':
         args['det_ch'] = det.head[-1].in_channels
-    gen = TrainingBatches(64, 64, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a))
+    side = 64 + 2*a.halo
+    gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a))
     args.update(heights=gen.heights())
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, False, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch, args.get('det_ch', 48))
     col = PSFCol(gen.rs['0.5nM'].sim)
     cols = [PSFCol(r['0.5nM'].sim) for r in gen.rsm] if getattr(gen, 'calibs', None) else None
     Hd = torch.load(a.hold, weights_only=False) if a.hold else None
+    if Hd is not None: validate_halo(Hd, a.halo)
     sc5 = Hd is not None and (os.path.basename(a.hold) == HOLD5_NAME or 'rs25p' in Hd)
     tau_r = tuple(float(v) for v in a.tau.split(','))
     dens = tuple(float(v) for v in a.dens.split(',')); med = tuple(float(v) for v in a.med.split(','))
@@ -264,11 +276,11 @@ def train_pass1(a):
             fr = o['frames']
             dd = detector_maps(det, fr, return_features=isinstance(head, EmitterNetDenseDet))
             lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
-            c = select_subpixel(lgm, dd['dxy'].float(), 640, p_min=NBR_PMIN, radius=0.7)
+            c = select_subpixel(lgm, dd['dxy'].float(), candidate_count(side, a.halo), p_min=NBR_PMIN, radius=0.7)
             kp = torch.isfinite(c['logit'])
             nbr = nbr_map(lgm, *(c[k][kp] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit')))
             c = dict(c, logit=torch.where(c['logit'] >= 0, c['logit'], torch.full_like(c['logit'], -float('inf'))))   # targets p >= 0.5
-            m = match_gt(o, c)
+            m = match_gt(o, c, halo=a.halo)
         if m is None:
             sched.step(); continue
         with torch.no_grad():
@@ -325,7 +337,8 @@ def train_pass2(a):
     a.p_std = P_STD          # share of SIMCODE-pattern FOVs (fixed recipe, models/README.md; stored in args)
     args = dict(vars(a), arch=ARCH)
     torch.manual_seed(a.seed)
-    gen = TrainingBatches(64, 64, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a), p_std=a.p_std)
+    side = 64 + 2*a.halo
+    gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a), p_std=a.p_std)
     psub = {}
     if a.dens: psub['dens'] = tuple(float(v) for v in a.dens.split(','))
     if a.tau: psub['tau_r'] = tuple(float(v) for v in a.tau.split(','))
@@ -337,14 +350,14 @@ def train_pass2(a):
     col = PSFCol(gen.rs['0.5nM'].sim)
     if getattr(gen, 'calibs', None): col = [PSFCol(r['0.5nM'].sim) for r in gen.rsm]    # per-calib template columns
     cols = col
-    Hd = make_pattern_hold(gen, pert_model=a.pert_model)
-    Hv1 = make_pattern_hold(gen, n=a.hold_v1, seed=919) if a.hold_v1 else None
+    Hd = make_pattern_hold(gen, pert_model=a.pert_model, halo=a.halo)
+    Hv1 = make_pattern_hold(gen, n=a.hold_v1, seed=919, halo=a.halo) if a.hold_v1 else None
     ilon = not a.no_illum
     # references: the default model's pass-1 network on its pass-1 detector's candidates (config.EMITTER / config.DETECTOR; evaluation
     # only), and the initial network on this detector
     det1, _ = load_det(config.model(config.DETECTOR))
-    ref = dict(p1_ref=eval_pattern_hold(det1, load_net(config.model(config.EMITTER)), col, Hd), init=eval_pattern_hold(det, head, col, Hd, ilon))
-    if Hv1: ref['init_v1'] = eval_pattern_hold(det, head, col, Hv1, ilon)
+    ref = dict(p1_ref=eval_pattern_hold(det1, load_net(config.model(config.EMITTER)), col, Hd, halo=a.halo), init=eval_pattern_hold(det, head, col, Hd, ilon, halo=a.halo))
+    if Hv1: ref['init_v1'] = eval_pattern_hold(det, head, col, Hv1, ilon, halo=a.halo)
     del det1
     json.dump(ref, open(a.out + '/eval_ref.json', 'w'), indent=1)
     opt = torch.optim.AdamW(head.parameters(), lr=a.lr, weight_decay=1e-4)
@@ -357,9 +370,9 @@ def train_pass2(a):
             col = cols[o['calib_i']] if isinstance(cols, list) else cols
             fr = o['frames']; il = o['illum_input'] if ilon else torch.zeros_like(o['illum_input'])
             dd = detector_maps(det, fr, il, return_features=isinstance(head, EmitterNetDenseDet))
-            c, nbr, lgm = candidates_from_maps(dd)
+            c, nbr, lgm = candidates_from_maps(dd, k=candidate_count(side, a.halo))
             c5 = dict(c, logit=torch.where(c['logit'] >= 0, c['logit'], torch.full_like(c['logit'], -float('inf'))))
-            m = match_gt(o, c5)
+            m = match_gt(o, c5, halo=a.halo)
         if m is None:
             sched.step(); continue
         with torch.no_grad():
@@ -375,8 +388,8 @@ def train_pass2(a):
             r = log_record(step, t0, sched, acc, IS, GS, w_il=float(head.cin_il.weight.abs().mean()))
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
         if step % a.eval_every == 0 and step > 0:
-            ev = eval_pattern_hold(det, head, cols, Hd, ilon)
-            if Hv1: ev['v1'] = eval_pattern_hold(det, head, cols, Hv1, ilon)
+            ev = eval_pattern_hold(det, head, cols, Hd, ilon, halo=a.halo)
+            if Hv1: ev['v1'] = eval_pattern_hold(det, head, cols, Hv1, ilon, halo=a.halo)
             elog.write(json.dumps(dict(step=step, t=round(time.time() - t0), **ev)) + '\n'); elog.flush()
             print('EVAL', step, json.dumps(ev), flush=True)
         if step % a.ckpt_every == 0 and step > 0:

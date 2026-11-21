@@ -4,7 +4,9 @@ seed 401; heldout5: + rs05p / rs25p, >= 150 photons, the pass-1 detector's candi
 target -> projected efficiency (median of (w.e)^2 / w C_or w over chi2_1 median) and Sigma_net calibration along the
 B-profiled phase-gradient directions, nll_I, slope, I_lin / I_gt and |I - I_lin| / I_gt, prior z, per nn bin; prepared once
 (prep), evaluated during training from the stored patches (eval_hold). For dense networks, --windows also keeps the source
-frames and full neighbour maps for each matched window (2026-11-21), under windows/ by default.
+frames and full neighbour maps for each matched window (2026-11-21), under windows/ by default. --halo adds
+real context to the 64 x 64 scoring region. The original physical-edge guard still protects the CRLB patch.
+Preparation can use the training run's detector for its candidate list and neighbour maps.
 --eval CHECKPOINT scores a prepared set with the same metrics and photon bands as the trainer.
 usage: python -m simcode.emitter.heldout [--out <file>]           -> simcode_out/emitter_heldout/heldout4.pt
        python -m simcode.emitter.heldout --set 5 [--out <file>]   -> simcode_out/emitter_heldout/heldout5.pt (the set of the model recipe)
@@ -13,6 +15,7 @@ import argparse, json, os, time
 import numpy as np, torch
 from simcode import config
 from simcode.layers.blocks import extract_patches
+from simcode.simulate.targets import candidate_count, interior
 from simcode.emitter.model import EmitterNetDense, EmitterNetDenseDet, detector_maps, shared_features, own_stamp, PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
 
 dev = 'cuda'
@@ -23,12 +26,16 @@ SC5_SCEN = (('iso', 13000), ('pair2', 5000), ('rs25x', 5000), ('rs05p', 6000), (
 PHB = ((200, 400), (400, 700), (700, 1200), (1200, 2000), (2000, 1e9))
 
 
-def default_path(set_number, windows):
+def default_path(set_number, windows, halo=0):
     path = HOLD5 if set_number == 5 else HOLD
-    return os.path.join(os.path.dirname(path), 'windows', os.path.basename(path)) if windows else path
+    if windows:
+        path = os.path.join(os.path.dirname(path), 'windows', os.path.basename(path))
+    if halo:
+        path = os.path.join(os.path.dirname(path), f'halo{halo}', os.path.basename(path))
+    return path
 
 
-def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=HOLD, minph=300, windows=False):
+def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=HOLD, minph=300, windows=False, halo=0, detector=None):
     """gate-type scenes (own seed), det candidates (p >= 0.2 splat; score >= 0.5 matched to targets on x_det, 1 px),
     stored per matched target: frame patch, offset, PSF column, neighbour patch, GT I, cov_or I-block, the B-profiled
     phase-gradient projection vectors (cov_or metric) and their reference variances, nn, photons, kinetics."""
@@ -40,21 +47,25 @@ def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=
     from simcode.detector.model import load as load_det
     from simcode.simulate.crlb import illum_at
     T = 6
+    side = S + 2*halo
     CD.a.calib = config.model(config.INSITU_05)               # the PSF of the scenes (gate.gen renders with it)
     sim, rpsf = CD.models(T)
-    det, _ = load_det(config.DETECTOR)
+    det, _ = load_det(detector or config.DETECTOR)
     col = PSFCol(sim)
     H = {}
     for sc, ntarget in scen:
         context = []
         rec = []; need = ntarget; it = 0; t0 = time.time()
-        while need > 0 and it < 400:
+        max_batches = 400 * ((side + S - 1) // S)**2
+        while need > 0 and it < max_batches:
             it += 1
-            o = GA.gen(sc, it, seed); nb = o['nb']
+            o = GA.gen(sc, it, seed, halo=halo); nb = o['nb']
             G = o['gt']; act = G['onf'].sum(1) > 0
             G = {k: v[act] for k, v in G.items()}
             ph = G['phot'].sum(1); on = G['onf'].sum(1)
-            inter = (G['x'] >= 9) & (G['x'] <= S - 10) & (G['y'] >= 9) & (G['y'] <= S - 10)
+            inter = (G['x'] >= 9) & (G['x'] <= side - 10) & (G['y'] >= 9) & (G['y'] <= side - 10)
+            if halo:
+                inter &= interior(G['x'], G['y'], side, halo)
             tg = torch.nonzero(inter & (on >= 1) & (ph >= minph))[:, 0]
             if len(tg) == 0: continue
             nnd = ST.nn_dist(G, tg)
@@ -68,12 +79,14 @@ def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=
                 fr = o['frames']
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     dd = det(fr)
-                c = select_subpixel(dd['logit'].float(), dd['dxy'].float(), 640, p_min=NBR_PMIN, radius=0.7)
+                c = select_subpixel(dd['logit'].float(), dd['dxy'].float(), candidate_count(side, halo), p_min=NBR_PMIN, radius=0.7)
                 keep = torch.isfinite(c['logit'])
                 b, iy, ix, x, y, lg = (c[k][keep] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
                 nbr = nbr_map(dd['logit'].float()[:, 0] if dd['logit'].dim() == 4 else dd['logit'].float(), b, iy, ix, x, y, lg)
                 Gx = G['x'] + o['shift_est'][G['fov']][:, 0]; Gy = G['y'] + o['shift_est'][G['fov']][:, 1]
                 s5 = torch.sigmoid(lg) >= 0.5
+                if halo:
+                    s5 &= interior(x, y, side, halo)
                 ci = torch.nonzero(s5)[:, 0]
                 og = match(G['fov'][tg].cpu().numpy(), Gx[tg].cpu().numpy(), Gy[tg].cpu().numpy(),
                            b[ci].cpu().numpy(), x[ci].cpu().numpy(), y[ci].cpu().numpy(), 1.0)
@@ -108,12 +121,21 @@ def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=
                                         iy=iy[cj].cpu(), ix=ix[cj].cpu(), p=lg[cj].sigmoid().cpu()))
                 need -= len(gi)
             torch.cuda.empty_cache()
+        if halo and need > 0:
+            raise RuntimeError(f'{sc}: missing {need} of {ntarget} held-out targets with halo {halo}')
         H[sc] = {k: torch.cat([r[k] for r in rec]) for k in rec[0]}
+        if halo:
+            H[sc]['halo'] = halo
         if windows:
             H[sc]['windows'] = context
         print(f'heldout {sc}: {len(H[sc]["Ig"])} matched targets ({time.time() - t0:.0f}s)', flush=True)
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     torch.save(H, out)
+
+
+def validate_halo(data, halo):
+    if any(scene.get('halo', 0) != halo for scene in data.values()):
+        raise ValueError(f'held-out scene halo differs from --halo {halo}; prepare a matching held-out set')
 
 
 def _heldout_outputs(head, D, chunk, detector=None):
@@ -201,16 +223,19 @@ def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False, detector=None)
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
+    ap.add_argument('--halo', type=int, default=0, help='width of simulated context in the prepared set')
     ap.add_argument('--set', type=int, default=4, choices=[4, 5])
     ap.add_argument('--out', default='', help=f'output file (default {HOLD} / {HOLD5}; set 5 must be named {HOLD5_NAME})')
     ap.add_argument('--windows', action='store_true', help='include full window context for dense evaluation (2026-11-21)')
     ap.add_argument('--eval', metavar='CHECKPOINT', help='evaluate this checkpoint on the prepared --out set')
-    ap.add_argument('--detector', help='paired detector for dense_det evaluation (default: training checkpoint path)')
+    ap.add_argument('--detector', help='detector for preparing candidates (default: reference detector) or evaluating dense_det')
     a = ap.parse_args()
-    out = a.out or default_path(a.set, a.windows)
+    if a.halo < 0: ap.error('--halo must be nonnegative')
+    out = a.out or default_path(a.set, a.windows, a.halo)
     if a.eval:
         from simcode.emitter.model import load
         data = torch.load(out, weights_only=False, map_location='cpu')
+        validate_halo(data, a.halo)
         detector = None
         if a.detector:
             from simcode.detector.model import load as load_detector
@@ -218,6 +243,6 @@ if __name__ == '__main__':
         print(json.dumps(eval_hold(load(a.eval), data, band=(200, 2000) if a.set == 5 else (500, 5000),
                                    extra=a.set == 5, detector=detector), indent=2))
     elif a.set == 4:
-        prep(out=out, windows=a.windows)
+        prep(out=out, windows=a.windows, halo=a.halo, detector=a.detector)
     else:
-        prep(SC5_SCEN, out=out, minph=150, windows=a.windows)
+        prep(SC5_SCEN, out=out, minph=150, windows=a.windows, halo=a.halo, detector=a.detector)
