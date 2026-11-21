@@ -220,16 +220,23 @@ def iso(a):
 
 # ------------------------------------------------------------------------------------------------ pairs
 def pairs(a):
+    R = {}
+    for nm, path, pm in parse_tables(a.tables):
+        R[nm] = pair_rows(a.movie, sel(load_any(path), pm))
+        print(nm, ' '.join(f"{k}:{v['resolved']:.2f}/{v['merged']:.2f}/{v['rec_partner']:.2f}" for k, v in R[nm].items()), flush=True)
+    json.dump(R, open(a.out, 'w'), indent=1)
+
+
+def pair_rows(movie, T):
+    """pairs evaluation of one table T on the pairs movie (module doc) -> {'<partner e->|<sep>': outcome fractions}"""
     from scipy.optimize import linear_sum_assignment
     from scipy.spatial import cKDTree
-    M = np.load(a.movie); G = M['gt']
+    M = np.load(movie); G = M['gt']
     sep, prt, role, pid = M['lab_sep'], M['lab_partner'], M['lab_role'].astype(int), M['lab_pair'].astype(int)
     order = np.lexsort((role, pid)); G, sep, prt, role, pid = G[order], sep[order], prt[order], role[order], pid[order]
     P0, P1 = G[role == 0], G[role == 1]; s0, pp0 = sep[role == 0], prt[role == 0]
     mid = 0.5 * (P0[:, 1:3] + P1[:, 1:3])
-    R = {}
-    for nm, path, pm in parse_tables(a.tables):
-        T = sel(load_any(path), pm)
+    if True:
         key = lambda f, x: f * 1000.0 + x
         tr = cKDTree(np.stack([key(T['frame'], T['x']), T['y']], 1))
         nb = tr.query_ball_point(np.stack([key(P0[:, 0], mid[:, 0]), mid[:, 1]], 1), 5.0)
@@ -259,9 +266,7 @@ def pairs(a):
                                               rec_primary=float(f0[m].mean()), rec_partner=float(f1[m].mean()), mean_rows=float(nloc[m].mean()),
                                               rmse_lat_primary=float(np.sqrt(np.nanmean(e0[m, 0] ** 2 + e0[m, 1] ** 2))),
                                               rmse_z_primary=float(np.sqrt(np.nanmean(e0[m, 2] ** 2))))
-        R[nm] = rows
-        print(nm, ' '.join(f"{k}:{v['resolved']:.2f}/{v['merged']:.2f}/{v['rec_partner']:.2f}" for k, v in rows.items()), flush=True)
-    json.dump(R, open(a.out, 'w'), indent=1)
+    return rows
 
 
 # ------------------------------------------------------------------------------------------------ bench error classes
@@ -536,17 +541,47 @@ def calib(a):
     json.dump(R, open(a.out, 'w'), indent=1)
 
 
+def sweep(a):
+    """held-out choice of the post-processing: tables of all candidates (p >= 0.2) of the --movies (name=<bench npz>, table
+    pattern --table with {mv}) and of the pairs movie (--pairs_movie, --pairs_table); for every p_min x dedupe_px
+    (dedupe_rows on column p): Jaccard / recall / precision per movie (bench matching) and the pairs outcomes"""
+    movies = dict(s_.split('=', 1) for s_ in a.movies)
+    R = dict(bench={}, pairs={})
+    for mv, path in movies.items():
+        z = np.load(path); gt = z['gt']; S_ = json.loads(str(z['info']))['size']
+        T0 = load_any(a.table.format(mv=mv))
+        for th in a.pmins:
+            for r in a.radii:
+                T = dedupe_rows(T0, th, r, col='p')
+                tp_g, fp, pos = match_movie(gt, T, S_)
+                ntp = int((tp_g >= 0).sum()); npos = int(pos.sum())
+                R['bench'][f'{mv}|{th}|{r}'] = dict(J=ntp / max(npos + len(fp), 1), recall=ntp / max(npos, 1), precision=ntp / max(ntp + len(fp), 1),
+                                                   rows_per_frame=len(T['x']) / json.loads(str(z['info']))['frames'])
+        print(mv, ' '.join(f"{th}/{r}:{R['bench'][f'{mv}|{th}|{r}']['J']:.3f}" for th in a.pmins for r in a.radii), flush=True)
+    if a.pairs_movie:
+        T0 = load_any(a.pairs_table)
+        for th in a.pmins:
+            for r in a.radii:
+                R['pairs'][f'{th}|{r}'] = pair_rows(a.pairs_movie, dedupe_rows(T0, th, r, col='p'))
+        print('pairs resolved 2000|0.5, 2000|1.0, 600|1.0:', ' '.join(f"{k}:{v['2000|0.5']['resolved']:.2f}/{v['2000|1.0']['resolved']:.2f}/{v['600|1.0']['resolved']:.2f}"
+                                                                      for k, v in R['pairs'].items()), flush=True)
+    json.dump(R, open(a.out, 'w'), indent=1)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=('make', 'iso', 'pairs', 'bench', 'trainstats', 'run_pint', 'dedupe', 'calib'))
+    ap.add_argument('cmd', choices=('make', 'iso', 'pairs', 'bench', 'trainstats', 'run_pint', 'dedupe', 'calib', 'sweep'))
     ap.add_argument('--r_int', type=float, default=1.0); ap.add_argument('--r_dup', type=float, default=0.0); ap.add_argument('--th', type=float, default=0.4)
     ap.add_argument('--kind', default='iso1'); ap.add_argument('--reps', type=int, default=400); ap.add_argument('--seed', type=int, default=11)
     ap.add_argument('--movie'); ap.add_argument('--tables', nargs='*', default=[]); ap.add_argument('--out')
+    ap.add_argument('--movies', nargs='*', default=[]); ap.add_argument('--table', default=''); ap.add_argument('--pairs_movie', default='')
+    ap.add_argument('--pairs_table', default=''); ap.add_argument('--pmins', type=float, nargs='*', default=[0.35, 0.4, 0.45])
+    ap.add_argument('--radii', type=float, nargs='*', default=[0.0, 0.7, 0.85, 1.0])
     ap.add_argument('--thr', type=float, nargs='*', default=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
     ap.add_argument('--p_op', default='{}', help='json name -> operating p threshold of the error classes (default: the table p_min)')
     a = ap.parse_args()
     a.p_op = json.loads(a.p_op)
-    dict(make=make, iso=iso, pairs=pairs, bench=bench, trainstats=trainstats, run_pint=run_pint, dedupe=dedupe, calib=calib)[a.cmd](a)
+    dict(make=make, iso=iso, pairs=pairs, bench=bench, trainstats=trainstats, run_pint=run_pint, dedupe=dedupe, calib=calib, sweep=sweep)[a.cmd](a)
 
 
 if __name__ == '__main__':
