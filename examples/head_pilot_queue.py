@@ -19,6 +19,8 @@ REPO = Path.home() / 'simcode2'
 CHECKOUT = Path.home() / 'codex-headpilot'
 OUTPUT = REPO / 'out/head_pilot'
 ARMS = [('A', 32, 2), ('B', 64, 2), ('C', 64, 3)]
+# (2026-11-22) only the GPUs agreed with the other qnano1 jobs (GPU 0: DECODE, GPU 1: plain trainings)
+ALLOWED_GPUS = set(os.environ.get('HEAD_PILOT_GPUS', '2').split(','))
 
 
 def free_gpu():
@@ -28,7 +30,7 @@ def free_gpu():
             ['nvidia-smi', f'--query-{flag}={fields}', '--format=csv,noheader,nounits'], text=True)
         return [row for row in csv.reader(result.splitlines(), skipinitialspace=True) if row]
 
-    devices = query('gpu', 'index,uuid')
+    devices = [d for d in query('gpu', 'index,uuid') if d[0] in ALLOWED_GPUS]
     busy = {uuid for uuid, pid in query('compute-apps', 'gpu_uuid,pid')}
     return next(((index, uuid) for index, uuid in devices if uuid not in busy), None)
 
