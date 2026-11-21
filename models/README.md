@@ -3,7 +3,7 @@
 This directory is where the code looks up the names of networks and calibrations (`simcode/config.py`: `MODELS` =
 `<repo>/models`; there is no setting to move it: give a path, or a model folder with a `model.json`, to use files elsewhere).
 
-**Network weights (`*.pt`) are not in git.** They are assets of the GitHub release `models-v2` of the repository (2026-11-17: the emitter networks fine-tuned with the joint prior / intensity covariance; `models-v1` = before); fetch,
+**Network weights (`*.pt`) are not in git.** They are assets of the GitHub release `models-v3` of the repository (2026-11-20: m1809 retrained on the final in-situ PSF v4; g13 and the pretraining networks = those of `models-v2`, 2026-11-17, the emitter networks fine-tuned with the joint prior / intensity covariance; `models-v1` = before); fetch,
 verify (sha256) and unpack them with
 
 ```bash
@@ -27,7 +27,8 @@ The sha256 of every asset and file are in `simcode/download_models.py`.
 | `<set>/model.json` | the model (format of `simcode/models.json`, paths relative to the folder) with its training record |
 | `<set>/calib/calib_emitter_pass1_sim.json` | pass-1 solve calibration of a model: prior_off (simulated gate scenes), start box and posterior temperature (no brightness noise c since 2026-11-17: it is estimated per dataset with the pattern) (no sigma factors since 2026-11-17: the networks' joint prior / intensity covariance); used for real and simulated movies (the `_real` variant with a real-data sigma multiplier was removed on 2026-11-17) |
 | `<set>/calib/calib_emitter_pass2_sim.json` | the same for pass 2 |
-| `m1809/calib_1809_2_psf_v2.psf.zip` (+ `.json`, `camera_maps_1809_2_v2.npz`) | the PSF + camera m1809 was trained on: in-situ vectorial PSF v2 of the 1809/2 movie (Zernike Noll 5-21, focus 0.20 um, gain 0.4256 e/ADU, offset / read-noise maps, fitted emitter heights) as psf.zip (torch-psf PSF_FORMAT 0.2.0: PSF, camera with its per-pixel maps, pattern, heights, provenance, z-stack TIFF, preview, fit report); the json + npz give identical results (`tests/test_psfzip.py`) |
+| `m1809/calib_1809_2_psf_v4_axis.psf.zip` (+ `.json`) | the PSF + camera m1809 is trained on (2026-11-20): the final in-situ PSF v4 of the 1809/2 movie (vectorial, exact pixel integration, Zernike Noll 5-21 + focus + photoselection, per pattern angle; camera v2), the calibration of `<movie>/simcode_results/psf_v4/` as a small psf.zip (vectorial model only: `simcode.psf.calib_psf` builds the integrated cubic B-spline on load, bit-identical to the stored spline of the large zip next to the data) |
+| `m1809/calib_1809_2_psf_v2.psf.zip` (+ `.json`, `camera_maps_1809_2_v2.npz`) | the PSF + camera of the previous m1809 (release models-v2): in-situ vectorial PSF v2 of the 1809/2 movie (Zernike Noll 5-21, focus 0.20 um, gain 0.4256 e/ADU, offset / read-noise maps, fitted emitter heights) as psf.zip (torch-psf PSF_FORMAT 0.2.0: PSF, camera with its per-pixel maps, pattern, heights, provenance, z-stack TIFF, preview, fit report); the json + npz give identical results (`tests/test_psfzip.py`) |
 | `g13/calib_gauss1.3.psf.zip` (+ `.json`) | Gaussian PSF sigma 1.3 px (the preprint's simulation PSF), the PSF of g13 |
 | `calib/template_calib_emitter_pass{1,2}_sim.json` | calibrations of the pretraining networks: the templates from which the calibration of a new model is fitted (`simcode.pipeline.training`, `simcode.calibration.fit_cal_set`; `config.TEMPLATE_CAL_*`); the pass-1 one is also the start of the automatic-c fit |
 | `calib/template_calib_emitter_pass1_base.json` | the base calibration from which the pass-1 templates were fitted (`analysis/calib/fit_cal.py`, paper_figures branch) |
@@ -46,7 +47,7 @@ One model = four networks, trained on one averaged in-situ PSF, and their calibr
 
 | model | PSF it was trained on | used for | files (sha256, first 16 hex digits) |
 |---|---|---|---|
-| `m1809` (default) | `m1809/calib_1809_2_psf_v2.psf.zip` | the 1809/2 movie; the realistic-PSF paper simulations | `m1809/`: `detector_pass1.pt` 18bd16f99613a67b, `emitter_pass1.pt` 92ab26c0fd0799cd, `detector_pass2.pt` 92d4487a7fe8ced5, `emitter_pass2.pt` 5329890b80311d02 |
+| `m1809` (default) | `m1809/calib_1809_2_psf_v4_axis.psf.zip` (final in-situ PSF v4, 2026-11-20: exact pixel integration, per pattern angle, training heights 0 - 0.4 um; a small psf.zip with the vectorial model only, the integrated cubic B-spline is built on load by `simcode.psf.calib_psf`) | the 1809/2 movie; the realistic-PSF paper simulations | `m1809/`: `detector_pass1.pt` 39e3c2cf2fcc1930, `emitter_pass1.pt` 2ad2c2a3689c7084, `detector_pass2.pt` 957cce5431358c46, `emitter_pass2.pt` eb03017f7fc7d29d (release models-v3; the PSF v2 model of models-v2: 18bd16f99613a67b / 92ab26c0fd0799cd / 92d4487a7fe8ced5 / 5329890b80311d02, its PSF `m1809/calib_1809_2_psf_v2.psf.zip` stays in the folder) |
 | `g13` | `g13/calib_gauss1.3.psf.zip` | the preprint-condition simulations (Gaussian PSF) | `g13/`: `detector_pass1.pt` 7a6130f3d34ca111, `emitter_pass1.pt` 17be7aa32028e232, `detector_pass2.pt` d1037970932898d3, `emitter_pass2.pt` 0e23e4a66f8e6e06 |
 
 Sizes: detector 7.3 MB, emitter network 5.5 MB, pass-2 detector 7.3 MB, pass-2 emitter network 5.6 MB. Both models have the

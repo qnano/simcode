@@ -71,12 +71,13 @@ def resolve(mode):
     return compile_available()
 
 
-def maybe_compile(fn, mode='auto', **kw):
-    """fn compiled with torch.compile(**kw) if resolve(mode), else fn itself"""
+def maybe_compile(fn, mode='auto', torch_mode=None, **kw):
+    """fn compiled with torch.compile(**kw) (torch_mode: torch.compile's own `mode`, e.g. 'reduce-overhead'; None = its default)
+    if resolve(mode), else fn itself"""
     if not resolve(mode):
         return fn
     import torch
-    cf = torch.compile(fn, **kw)
+    cf = torch.compile(fn, **kw, **({} if torch_mode in (None, 'default') else dict(mode=torch_mode)))
     strict = (mode if isinstance(mode, str) else 'on').lower() == 'on'
     state = {'ok': True}
 

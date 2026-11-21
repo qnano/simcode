@@ -63,6 +63,9 @@ class Pass2Front:
         PF = pattern_frames(pattern, np.arange(l0, l1), X0, Y0, dev)             # [F,5] region coordinates
         k_cand = int(640 * S * S / 64 ** 2)
         x0c, y0c, szc = crop
+        from simcode.emitter.frame_cache import FrameFeatureCache
+        cache = (FrameFeatureCache(frames, starts, batch, T, self.emitter.encode_frames)
+                 if isinstance(self.emitter, EM.EmitterNetDenseFrame) else None)
         rows = []
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]
@@ -70,19 +73,27 @@ class Pass2Front:
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
             PW = torch.stack([PF[s0:s0 + T] for s0 in st])
             il = IL.illum_maps(PW, S, S)
-            c, nbr, lgm = EM.detect_candidates(self.detector, x, il, k=k_cand)
+            dd = EM.detector_maps(self.detector, x, il, return_features=isinstance(self.emitter, EM.EmitterNetDenseDet),
+                                  origin=(X0, Y0))
+            c, nbr, lgm = EM.candidates_from_maps(dd, k_cand)
             sync(); timing['detector'] = timing.get('detector', 0) + time.time() - t_
-            if len(c['b']) == 0: continue
             t_ = time.time()
+            if cache is not None:
+                cache.advance()
+            if len(c['b']) == 0: continue
             s5 = torch.sigmoid(c['logit']) >= CAND_PMIN
             b, iy, ix, xs, ys, lg = (c[k][s5] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
             if len(b) == 0: continue
             p = torch.sigmoid(lg)
+            if cache is not None:
+                features = self.emitter.fuse_windows(cache.windows(), nbr, il)
+            else:
+                features = EM.shared_features(self.emitter, x, nbr, il, dd.get('features'))
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)
                 args = (x, il, b[sl], iy[sl], ix[sl], xs[sl], ys[sl], nbr, p[sl])
-                oh = EM.apply_to_candidates(self.emitter, self.col, *args)
+                oh = EM.apply_to_candidates(self.emitter, self.col, *args, features=features)
                 r = {k: oh[k].float() for k in ('I', 'L', 'C', 'bg', 'x', 'y', 'lsxy', 'x_det', 'y_det')}
                 outs.append(r)
             oh = {k: torch.cat([q[k] for q in outs]) for k in outs[0]}

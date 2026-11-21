@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 
 @torch.no_grad()
-def select_subpixel(logit, dxy, k, p_min=0.05, radius=0.7, win=3, iters=4, extra=None):
+def select_subpixel(logit, dxy, k, p_min=0.05, radius=0.7, win=3, iters=4, extra=None, *, fixed_iterations=False):
     """Greedy NMS on sub-pixel points (pixel + offset) + top-k per image.
     logit [B,H,W], dxy [B,2,H,W] -> dict b, iy, ix, x, y, logit (each [B*k]; entries below p_min have logit -inf
     and should be dropped by thresholding). extra: dict of [B,(C,)H,W] maps read out at the candidates."""
@@ -36,15 +36,27 @@ def select_subpixel(logit, dxy, k, p_min=0.05, radius=0.7, win=3, iters=4, extra
         higher = (q_s > s) | ((q_s == s) & ((oy, ox) < (0, 0)))
         sup_by.append(higher & ((q_x - X) ** 2 + (q_y - Y) ** 2 < r2) & (q_s > -1e8))
     keep = valid.clone()
-    for _ in range(iters):
-        kP = F.pad(keep, (win, win, win, win), value=False)
-        sup = torch.zeros_like(keep)
-        for (oy, ox), m in zip(shifts, sup_by):
-            sup |= m & kP[:, win + oy: win + oy + H, win + ox: win + ox + W]
-        new = valid & ~sup
-        if torch.equal(new, keep):
-            break
-        keep = new
+    if fixed_iterations:
+        # (2026-11-21) The queued detector uses the same Boolean recurrence for all iterations. Once a fixed point
+        # is reached it cannot change. Reduce the shifted masks together, without a torch.equal host sync per step.
+        side = 2 * win + 1
+        sup_by.insert(len(shifts) // 2, torch.zeros_like(keep))
+        masks = torch.stack(sup_by).view(side, side, B, H, W)
+        del sup_by
+        for _ in range(iters):
+            kP = F.pad(keep, (win, win, win, win), value=False)
+            neighbours = kP.unfold(1, H, 1).unfold(2, W, 1).permute(1, 2, 0, 3, 4)
+            keep = valid & ~(masks & neighbours).flatten(0, 1).any(0)
+    else:
+        for _ in range(iters):
+            kP = F.pad(keep, (win, win, win, win), value=False)
+            sup = torch.zeros_like(keep)
+            for (oy, ox), m in zip(shifts, sup_by):
+                sup |= m & kP[:, win + oy: win + oy + H, win + ox: win + ox + W]
+            new = valid & ~sup
+            if torch.equal(new, keep):
+                break
+            keep = new
     sc = torch.where(keep, s, torch.full_like(s, -float('inf')))
     top = sc.reshape(B, -1).topk(min(k, H * W), dim=1)
     kk = top.indices.shape[1]

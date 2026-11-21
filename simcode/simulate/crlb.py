@@ -30,16 +30,16 @@ dev = 'cuda'; S = 64; P = 11; h = P // 2; R = 15; HR = R // 2
 BOXP, BOXM = 9, 14          # parameter set / expected-image set (Chebyshev px from the target pixel)
 
 
-def pair_emitters(nb, sep, ratio, kin, T, zmax, tau=6.0):
+def pair_emitters(nb, sep, ratio, kin, T, zmax, tau=6.0, grid=None):
     """9 pairs per FOV on an 18 px grid; returns em dict and the pair role (0: A, 1: B) of every emitter."""
     g = lambda *s: torch.rand(*s, device=dev)
-    c = torch.tensor([14.0, 32.0, 50.0], device=dev)
+    c = torch.tensor([14.0, 32.0, 50.0], device=dev) if grid is None else grid
     cy, cx = torch.meshgrid(c, c, indexing='ij')
-    n = nb * 9
+    n = nb * c.numel()**2
     ctr = torch.stack([cx.reshape(-1), cy.reshape(-1)], 1).repeat(nb, 1) + (g(n, 2) - 0.5)
     th = g(n) * 2 * math.pi; dv = torch.stack([torch.cos(th), torch.sin(th)], 1) * sep / 2
     pos = torch.cat([ctr - dv, ctr + dv])                                  # A then B
-    fov = torch.arange(nb, device=dev).repeat_interleave(9).repeat(2)
+    fov = torch.arange(nb, device=dev).repeat_interleave(c.numel()**2).repeat(2)
     BA, BB = (150.0, 150.0) if ratio == '1:1' else (100.0, 300.0)
     bright = torch.cat([torch.full((n,), BA, device=dev), torch.full((n,), BB, device=dev)])
     z = zmax * g(2 * n) ** 1.5
@@ -172,14 +172,15 @@ def crlb_all(G, o, psS, tg, T, focus):
     Ie = Bv[:, None] * a_ * il                                         # true per-frame photons
     # expected image of the whole FOV with the exact PSF: bg + all emitters
     pad = BOXM
-    Sp = S + 2 * pad
+    side = o['frames'].shape[-1]
+    Sp = side + 2 * pad
     canvas = torch.zeros(nb, T, Sp, Sp, device=dev)
     oy, ox = torch.meshgrid(torch.arange(R, device=dev), torch.arange(R, device=dev), indexing='ij')
     lin = (G['fov'][:, None, None] * T * Sp * Sp + torch.arange(T, device=dev)[None, :, None] * Sp * Sp
            + ((pyi[:, None, None] + pad - HR + oy) * Sp + pxi[:, None, None] + pad - HR + ox).reshape(Np, 1, -1))
     canvas.view(-1).index_add_(0, lin.reshape(-1), (Ie[:, :, None] * psS[:, 0].reshape(Np, PT, -1)).reshape(-1))
-    mu_full = canvas[:, :, pad:pad + S, pad:pad + S] + o['bg']
-    rn2_full = (o['rn'] ** 2).expand(nb, 1, S, S)
+    mu_full = canvas[:, :, pad:pad + side, pad:pad + side] + o['bg']
+    rn2_full = (o['rn'] ** 2).expand(nb, 1, side, side)
     n = len(tg)
     tb, tcx, tcy = G['fov'][tg], pxi[tg], pyi[tg]
     mu_m = extract_patches(mu_full, tb, tcy, tcx, R).reshape(n, T, -1)

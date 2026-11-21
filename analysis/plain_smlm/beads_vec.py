@@ -33,7 +33,7 @@ def main(argv=None):
     ap.add_argument('--fit_height', type=int, default=1)
     ap.add_argument('--gain', type=float, default=4.74); ap.add_argument('--offset', type=float, default=400.0)
     ap.add_argument('--readnoise_e', type=float, default=20.7)
-    ap.add_argument('--pixint', default=spsf.PIXEL_INTEGRATION_NAME['exact'])
+    ap.add_argument('--pixint', default='exact')
     a = ap.parse_args(argv)
     from simcode.util.proctitle import set_title; set_title('plain-beads')
     S = tifffile.imread(STACK)[a.p0:a.p1:a.step].astype(np.float32)

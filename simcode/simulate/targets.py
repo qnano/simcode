@@ -73,8 +73,25 @@ def detector_targets(o, up, H, W, **kw):
     return label, ign, tid, off / up                                    # offsets in native px
 
 
-def gt_nn(gt):
+def interior(x, y, side, halo):
+    """Positions in the supervised square, in the enlarged simulator's native coordinates."""
+    return (x >= halo) & (x < side - halo) & (y >= halo) & (y < side - halo)
+
+
+def candidate_count(side, halo, base=640):
+    """Keep the original top-k budget per unit area when the detector sees a context halo."""
+    return base * side**2 // (side - 2*halo)**2
+
+
+def gt_nn(gt, *, per_fov=False):
     """nearest-neighbour distance (px) among the active GT emitters of the same window"""
+    if per_fov:
+        # Large context windows need only within-window distances; avoid a quadratic batch-wide matrix.
+        result = torch.empty_like(gt['x'])
+        for f in gt['fov'].unique():
+            rows = gt['fov'] == f
+            result[rows] = gt_nn({k: gt[k][rows] for k in ('x', 'y', 'fov', 'onf')})
+        return result
     act = gt['onf'].sum(1) > 0
     x, y, f = gt['x'], gt['y'], gt['fov']
     nn_ = torch.full_like(x, 1e3)
@@ -107,7 +124,7 @@ def nn_weights(fov, nnd):
 
 
 # ------------------------------------------------------------------------------------------------ emitter network
-def match_gt(o, c, dev=dev):
+def match_gt(o, c, dev=dev, *, halo=0):
     """one-to-one matching (< 1 px) of detector candidates to the active GT"""
     from scipy.optimize import linear_sum_assignment
     nb = o['frames'].shape[0]
@@ -124,8 +141,24 @@ def match_gt(o, c, dev=dev):
         Dm = (px[ip, None] - gx[None, ig]) ** 2 + (py[ip, None] - gy[None, ig]) ** 2
         Cc = np.where(Dm < 1, Dm, 1e6); r_, c_ = linear_sum_assignment(Cc); ok = Cc[r_, c_] < 1
         mi.append(ip[r_[ok]]); mg.append(ig[c_[ok]])
-    if not mi: return None
+    if not any(len(rows) for rows in mi): return None
     mi = torch.tensor(np.concatenate(mi), device=dev); mg = gi[torch.tensor(np.concatenate(mg), device=dev)]
+    if halo:
+        inside = interior(xx[mi], yy[mi], o['frames'].shape[-1], halo)
+        mi, mg = mi[inside], mg[inside]
+        if not len(mi):
+            return None
+        # Compare only supervised rows, but against every eligible neighbour in the same FOV.
+        # Keep the existing 1e9 sentinel for a target that has no neighbour.
+        pos = torch.stack([G['x'], G['y']], 1)
+        nnd = torch.full_like(xx[mi], 1e9)
+        for f in cb[mi].unique():
+            rows = cb[mi] == f
+            neighbours = gi[G['fov'][gi] == f]
+            dist = torch.cdist(pos[mg[rows]], pos[neighbours])
+            dist.masked_fill_(mg[rows, None] == neighbours, 1e9)
+            nnd[rows] = dist.amin(1)
+        return dict(b=cb[mi], iy=cy_[mi], ix=cx_[mi], x=xx[mi], y=yy[mi], g=mg, nn=nnd)
     tx, ty = G['x'][mg], G['y'][mg]
     Dg = torch.cdist(torch.stack([tx, ty], 1), torch.stack([G['x'][gi], G['y'][gi]], 1))
     Dg = torch.where(G['fov'][mg][:, None] == G['fov'][gi][None], Dg, torch.full_like(Dg, 1e9))
@@ -147,8 +180,11 @@ def emitter_targets(o, m, col=None):
     tx, ty = G['x'][g], G['y'][g]
     bgp = extract_patches(o['bg'], m['b'], m['iy'], m['ix'])
     rn = o['rn'].expand(nb, 1, *o['rn'].shape[-2:])
-    rn2 = (rn ** 2)[G['fov'][g], 0, torch.round(ty).long().clamp(0, 63), torch.round(tx).long().clamp(0, 63)]
-    bgt_px = o['bg'][G['fov'][g], :, torch.round(ty).long().clamp(0, 63), torch.round(tx).long().clamp(0, 63)]
+    height, width = o['frames'].shape[-2:]
+    py = torch.round(ty).long().clamp(0, height-1)
+    px = torch.round(tx).long().clamp(0, width-1)
+    rn2 = (rn ** 2)[G['fov'][g], 0, py, px]
+    bgt_px = o['bg'][G['fov'][g], :, py, px]
     rn2p = extract_patches((rn ** 2).float(), m['b'], m['iy'], m['ix'])
     C = ref_var(G['phot'][g], col(torch.stack([tx - m['ix'].float(), ty - m['iy'].float()], 1)), bgp, rn2p)
     return dict(C=C, Ig=G['phot'][g], tx=tx, ty=ty, pt=o['patt'][G['fov'][g]], t0=G['t0'][g], t1=G['t1'][g], bgp=bgp,

@@ -16,20 +16,21 @@ folder, e.g. python -m simcode.run --model <dest>/m1809 (the folder needs the fi
 """
 import argparse, hashlib, os, shutil, sys, tempfile, urllib.request, zipfile
 
-TAG = 'models-v2'          # 2026-11-17: the emitter networks with the joint prior / intensity covariance (v1: before)
+TAG = 'models-v3'          # 2026-11-20: m1809 retrained on the final in-situ PSF v4 (g13, pretrain = the networks of models-v2; v2: 2026-11-17
+                           # joint prior / intensity covariance; v1: before)
 BASE_URL = f'https://github.com/qnano/simcode/releases/download/{TAG}'
 MIRROR_URL = f'https://github.com/jcnossen/simcode/releases/download/{TAG}'   # the same files (mirror)
 # asset -> sha256 of the zip; members (relative to the models folder) -> sha256 of the file
 ASSETS = {
-    'm1809': ('simcode_model_m1809.zip', 'd0d8da735fa24202f4c5f1e4c8e7cab12f542165e37551f67f78acc992fe2d84'),
-    'g13': ('simcode_model_g13.zip', '66e4abfafbd17af98b2919aed83f64cc2b9f31f9b5dd90ec2a69bbeb78d26d29'),
-    'pretrain': ('simcode_pretrain.zip', 'f22fd0e73dbf926d9fe93a8e36a3c00c26b00fe526c1239e8163df07c97fe7d6'),
+    'm1809': ('simcode_model_m1809.zip', 'af5a4d3634ccf17a6b52d6a031f944df23e0f7da87ae1d404f9754b270dda564'),
+    'g13': ('simcode_model_g13.zip', '1969dd2747a2d7dca883531b30f2d2c84c20166ea710430610d2558ea30de72f'),
+    'pretrain': ('simcode_pretrain.zip', '01b35f3439a16bf7e1f075d8d593b9d99f08b1ba6894e12f38365c618be32aae'),
 }
 MEMBERS = {
-    'm1809': {'m1809/detector_pass1.pt': '18bd16f99613a67b3c73d543833397b57deeb278b5568083d15731231428ca04',
-              'm1809/emitter_pass1.pt': '92ab26c0fd0799cd0c76088fa9763065199dac3ee00d19a7005b53b4f48514d4',
-              'm1809/detector_pass2.pt': '92d4487a7fe8ced56aec492e2972c8a00bd95e4cf43515714517df85bba51a07',
-              'm1809/emitter_pass2.pt': '5329890b80311d0288b9a5e305621fdb0caf7df9297320fe4413a79ce441a1cb'},
+    'm1809': {'m1809/detector_pass1.pt': '39e3c2cf2fcc1930131a92580938df8467548b389a26631d7bf894bbf02205d4',
+              'm1809/emitter_pass1.pt': '2ad2c2a3689c7084026effbeb9493e8dd352f0b9f4b0256fa2d706abaa078899',
+              'm1809/detector_pass2.pt': '957cce5431358c463d9e48eb8758743d7ae327ff393622453d06211c0e5e12b2',
+              'm1809/emitter_pass2.pt': 'eb03017f7fc7d29d6ea81fd6224afa79fd653558684d748c682c5045e7d57fa5'},
     'g13': {'g13/detector_pass1.pt': '7a6130f3d34ca111bd8d79b0be3e7caaf75f4ce41203ac249b43762f5884d30c',
             'g13/emitter_pass1.pt': '17be7aa32028e232598b10f70d3bf7f7ba823c8e5ea77d6d4a9888d4e676b5b6',
             'g13/detector_pass2.pt': 'd1037970932898d304ed7ffbd6867b42928f08e047a96ade0c13d5d52de3e2ea',

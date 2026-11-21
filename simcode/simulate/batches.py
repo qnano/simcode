@@ -71,6 +71,12 @@ EM_PHOTONS = (40.0, 2500.0)                  # per-emitter photons of the per-em
 BRIGHT_TAIL = (0.1, 2000.0, 20000.0)         # (frac, lo, hi) window photons of the bright-tail draw (emitter_batch bright_tail)
 
 
+def heldout_to(batch, device):
+    """Move one held-out batch, including its truth. Large halo sets stay on the host between evaluations."""
+    from torch.utils._pytree import tree_map_only
+    return tree_map_only(torch.Tensor, lambda t: t.to(device), batch)
+
+
 def parse_bnoise(s):
     """'c,c_a' or 'c_lo:c_hi,c_a' (trainer flag --bnoise) -> (c, c_a) with c a number or a range (c_lo, c_hi) (drawn uniformly
     per batch); '' / None -> None (the presets' brightness noise)"""

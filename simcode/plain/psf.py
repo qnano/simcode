@@ -4,10 +4,10 @@ in a torch-psf psf.zip with the camera block, read by simcode.psf.calib_psf / lo
 
 Source format converted here: the knot tables of the earlier bead / in-situ calibrations of the SMLM challenge data
 (a dict {'knots' [nz, n, n], 'S' (knots per px), 'hz' (um per plane), 'z0' (um of plane 0), 'zpad', ...}; the knot
-convention is torch-psf's SplinePSF(kernel='catmull', value='pixel'): the same origin u0 = -(c S + S - 1) / S, plane z0 + k hz).
+convention is torch-psf's SplinePSF(kernel='catmull', integrated=False): the same origin u0 = -(c S + S - 1) / S, plane z0 + k hz).
 z of such a PSF = the nominal stage position (um) relative to the bead focus (astigmatic PSF, z in -0.8 .. 0.8 um).
 
-The zip (torch-psf docs/PSF_FORMAT.md): channel 0 = type 'spline_table' (the knots), camera block = the camera
+The zip (torch-psf docs/PSF_FORMAT.md): channel 0 = type 'spline' (the knots), camera block = the camera
 conversion (EMCCD: gain_e_per_adu = photoelectrons per ADU incl. the EM gain, offset_adu, readnoise_e, excess_noise),
 acquisition block {'pixel_nm', 'z_range_um', 'z_convention', 'plain_smlm': 1}, provenance {'source', 'note'}.
 
@@ -27,7 +27,7 @@ def knots_to_spline(d, roisize=23, device='cuda'):
     zpad = int(d.get('zpad', 2))
     zlo, zhi = z0 + zpad * hz, z0 + (K.shape[0] - 1 - zpad) * hz
     return spsf.SplinePSF(roisize, (zlo, zhi), oversample=S, dz_um=hz, zpad=zpad, knots=K, knot_z0_um=z0,
-                          **spsf.spline_kind('catmull', 'pixel'), device=device)
+                          kernel='catmull', integrated=False, device=device)
 
 
 def convert(src, out, camera, pixel_nm, note='', z_convention='nominal stage z (um) relative to the bead focus', roisize=23):

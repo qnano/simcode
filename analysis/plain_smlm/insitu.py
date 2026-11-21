@@ -163,7 +163,7 @@ def st_fit(a):
     r, p = best
     pt = dict(zcoef=p.zcoef.detach().cpu(), NA=torch.tensor(r['NA']), apod=apod, focus=torch.tensor(r['focus']),
               logrn=torch.tensor(math.log(RN_ADU * G_EFF)), offset=torch.tensor(OFFSET), gain=G_EFF, zmax=a.zmax, optics=optics,
-              pixel_integration=spsf.PIXEL_INTEGRATION_NAME['exact'], **({'extras': dict(blur_px2=[r['blur_px2']])} if r['blur_px2'] is not None else {}))
+              pixel_integration='exact', **({'extras': dict(blur_px2=[r['blur_px2']])} if r['blur_px2'] is not None else {}))
     torch.save(pt, d + f'/{a.name}_psf.pt')
     json.dump(dict(best=r['name'], fits=allres, nsamples=int(len(sel)), zmax=a.zmax, optics=optics, beads=a.beads,
                    fix_zernike=a.fix_zernike, blur=a.blur), open(d + f'/{a.name}_psf.json', 'w'), indent=1)
@@ -186,7 +186,7 @@ def vec_from_pt(pt, R, dev='cuda'):
     S = torch.load(pt, weights_only=False)
     o = dict(S['optics']); o['NA'] = float(S['NA'])
     if isinstance(o.get('pixel_um'), (list, tuple)): o['pixel_um'] = tuple(float(v) for v in o['pixel_um'])
-    m = spsf.VectorialPSF.from_optics(spsf.Optics.from_dict(o), R, npupil=64, oversample=2, device=dev, pixel_integration=spsf.PIXEL_INTEGRATION_NAME['exact'])
+    m = spsf.VectorialPSF.from_optics(spsf.Optics.from_dict(o), R, npupil=64, oversample=2, device=dev, pixel_integration='exact')
     with torch.no_grad():
         m.zcoef.copy_(S['zcoef'].to(dev)); m.apod.copy_(torch.as_tensor(S['apod']).to(dev))
     m.focus_um = float(S['focus'])

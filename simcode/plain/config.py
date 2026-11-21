@@ -14,6 +14,9 @@ Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys o
                loss: 'focal' (default: the SIMCODE detector loss) or 'bce_count' (unweighted BCE + DECODE's count term,
                w_count: per window -log N(n_targets; sum p, sum p (1 - p)) over the non-ignored pixels)
   emitter      training of the emitter network: steps, batch, lr, pct, seed, ch, w_mr, w_slope
+  detector.norm   group (original) | pixel
+  emitter.arch    patch (original) | dense | dense_det; ch defaults to 96 for patch / dense and 16 for dense_det
+  halo         (detector / emitter) context around the supervised size x size square, in pixels (default 0)
   opt          (detector / emitter) optimizer: adamw (default) | lion (simcode/util/optim.py; Lion: lr / 3 of AdamW's, given as lr)
   run          processing: p_min (rows), batch (windows per batch), k (max candidates per frame), crop (x0, x1, y0, y1) or null,
                dedupe_px (same-frame duplicate suppression of the rows: of two rows < dedupe_px px apart the lower p is
@@ -25,9 +28,9 @@ DEFAULTS = dict(
     psf=[], psf_weights=None, pixel_nm=117.6, pixel_nm_y=None, window=3,
     camera=dict(adu_per_e=17.0, offset=400.0, rn_adu=4.5),
     sim={},
-    detector=dict(steps=30000, batch=16, size=64, lr=1e-3, pct=0.05, w_off=1.0, seed=0, min_on=0.5, min_phot=100.0,
+    detector=dict(norm='group', halo=0, steps=30000, batch=16, size=64, lr=1e-3, pct=0.05, w_off=1.0, seed=0, min_on=0.5, min_phot=100.0,
                   ckpt_every=5000, eval_every=2500, loss='focal', w_count=1.0, opt='adamw'),
-    emitter=dict(steps=40000, batch=16, size=64, lr=5e-4, pct=0.05, seed=1, ch=96, w_mr=2.0, w_slope=50.0, ckpt_every=10000,
+    emitter=dict(arch='patch', halo=0, steps=40000, batch=16, size=64, lr=5e-4, pct=0.05, seed=1, ch=None, w_mr=2.0, w_slope=50.0, ckpt_every=10000,
                  eval_every=4000, opt='adamw'),
     run=dict(p_min=0.5, batch=24, k=1024, crop=None, dedupe_px=0.0),
 )

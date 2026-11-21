@@ -19,10 +19,8 @@ import argparse, json, os, time
 import numpy as np, torch
 from simcode.detector import model as dmodel
 from simcode.emitter import model as emodel
-from simcode.emitter.model import NBR_PMIN, nbr_patches
-from simcode.layers.blocks import extract_patches
 from simcode.plain import config as pconf
-from simcode.plain.train import Template, candidates
+from simcode.plain.train import Template, plain_candidates
 
 dev = 'cuda'
 
@@ -53,28 +51,26 @@ def dedupe_rows(b, x, y, p, r):
 def localize(det, head, col, win, f_idx, p_min, chunk=16384, dedupe_px=0.0):
     """win [B,T,H,W] photoelectrons, f_idx [B] frame of each window -> dict of numpy columns"""
     T = win.shape[1]; tc = T // 2
-    cc, nbr, lgm = candidates(det, win)
+    dd = emodel.detector_maps(det, win, return_features=isinstance(head, emodel.EmitterNetDenseDet))
+    cc, nbr, _ = plain_candidates(dd)
     kp = torch.isfinite(cc['logit']) & (torch.sigmoid(cc['logit']) >= p_min)
     b, iy, ix, x, y, lg = (cc[k][kp] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
     p = torch.sigmoid(lg.float())
+    if not len(b): return None
+    features = emodel.shared_features(head, win, nbr, det_features=dd.get('features'))
     R = {}
     for s in range(0, len(b), chunk):
         sl = slice(s, s + chunk)
-        off = torch.stack([x[sl] - ix[sl].float(), y[sl] - iy[sl].float()], 1)
-        pt = extract_patches(win, b[sl], iy[sl], ix[sl])
-        p_own = torch.sigmoid(lgm[b[sl], iy[sl], ix[sl]])
-        nbp = nbr_patches(nbr, b[sl], iy[sl], ix[sl], x[sl], y[sl], p_own)
-        o = head(pt, None, off, col(off), nbp)
+        o = emodel.apply_to_candidates(head, col, win, None, b[sl], iy[sl], ix[sl], x[sl], y[sl], nbr, p[sl], features)
         sx, sy = o['lsxy'][:, 0].exp(), o['lsxy'][:, 1].exp()
         bx, by = o['bz'][:, 0], o['bz'][:, 1]
         SII = o['C'] @ o['C'].transpose(1, 2) + o['L'] @ o['L'].transpose(1, 2)
-        cols = dict(frame=f_idx[b[sl]], x=x[sl] + o['dxy'][:, 0], y=y[sl] + o['dxy'][:, 1], z=o['z'], sx=sx, sy=sy,
+        cols = dict(frame=f_idx[b[sl]], x=o['x'], y=o['y'], z=o['z'], sx=sx, sy=sy,
                     sz=(o['lsz'].exp() ** 2 + (bx * sx) ** 2 + (by * sy) ** 2).sqrt(), cov_xz=bx * sx ** 2, cov_yz=by * sy ** 2,
                     photons=o['I'][:, tc], sphot=SII[:, tc, tc].clamp(min=0).sqrt(), I=o['I'], bg=o['bg'][:, tc], p=p[sl],
                     x_det=x[sl], y_det=y[sl])
         if dedupe_px > 0: cols['_b'] = b[sl]
         for k, v in cols.items(): R.setdefault(k, []).append(v.float().cpu().numpy() if k not in ('frame', '_b') else v.cpu().numpy())
-    if not R: return None
     R = {k: np.concatenate(v) for k, v in R.items()}
     if dedupe_px > 0:
         t = lambda k: torch.from_numpy(R[k])

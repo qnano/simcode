@@ -33,7 +33,8 @@ Run record: <out>/run_config.json (+ run_config.yaml), written at the start (sta
 ('done'): the fully resolved settings, sha256 of the movie / calibration / every model file, code commit, environment,
 pattern and selection outcome (simcode/util/runconfig.py; README "Run record").
   python -m simcode.run --config <run_config.json> --out <new dir>     re-run with exactly the settings of a record
-Code path: queued batching, the exact fast solve, torch.compile of the solve's LM step when available.
+Code path: queued batching, the exact fast solve, torch.compile of the solve's LM step and (--compile_emitter auto, 2026-11-20)
+of the emitter-network path when available.
 Set CUDA_VISIBLE_DEVICES to choose the GPU; several GPUs: the same command once per GPU with --claim 1
 (python -m simcode.io.launch --gpus 1,2 -- python -m simcode.run ... --claim 1): the chunks of pass 1 and pass 2 are
 shared between the copies, the stages in between run in one of them.
@@ -75,6 +76,12 @@ def build_parser():
     ap.add_argument('--intensity_map', type=int, default=1, choices=(0, 1), help='deprecated (2026-11-19): the pattern stage always '
                     'estimates the per-orientation intensity map over the field of view (processing/pattern_estimation.estimate_relmap); '
                     '0 is ignored with a warning')
+    ap.add_argument('--compile_emitter', default='auto', choices=('auto', 'on', 'off'),
+                    help='torch.compile of the emitter-network path (2026-11-20): auto = when torch.compile works here (Linux + '
+                    'Triton), else eager; off = the eager path of the runs before 2026-11-20 (same results up to bf16 round-off)')
+    ap.add_argument('--emitter_precision', default='bf16', choices=('bf16', 'fp16', 'tf32', 'fp32'),
+                    help='precision of the emitter-network trunk: bf16 autocast as trained (default); fp16 autocast, tf32 or '
+                    'fp32 are opt-in (fp32 / tf32: slower)')
     ap.add_argument('--redo', type=int, default=0)
     return ap
 
@@ -107,6 +114,7 @@ def settings_of(a, cal):
                 detector=r(a.detector), emitter=r(a.emitter), cal=r(cal), detector_pass2=r(a.detector_pass2), emitter_pass2=r(a.emitter_pass2),
                 cal_pass2=r(a.cal_pass2),
                 crop=a.crop, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
+                compile_emitter=a.compile_emitter, emitter_precision=a.emitter_precision,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
 
 
@@ -123,7 +131,7 @@ def fixed_values():
                 intensity_map='estimated by the pattern stage, used by every solve (pattern_estimation.estimate_relmap; pattern_est.pt relmap)',
                 kinetic_model=f'posterior average of the non-kinetic and kinetic fits for every row, BIC penalty {SV.KIN_PENALTY:.3f} = 2 ln 6 (solve.model_average)',
                 brightness_noise_rows=PE.BN_NMAX,
-                code_path='fast (queued batching, exact fast solve)', compile=RU.COMPILE, compile_emitter='off',
+                code_path='fast (queued batching, exact fast solve)', compile=RU.COMPILE,
                 margin=d['margin'], nn_min=d['nn_min'], min_phot=d['min_phot'], det_batch=d['det_batch'], emitter_batch=d['emitter_batch'],
                 solve_batch=d['solve_batch'], pattern_pitch_search_px=list(PE.estimate_k.__defaults__[0]),
                 crop_default='the whole frame (square sensors)',
@@ -196,7 +204,7 @@ def _stages(a, N, cal, Units, atomic_json):
     t00 = time.time(); ST = {}
     common = ['--movie', a.movie, '--calib', a.calib, '--out', a.out, '--chunk', str(a.chunk), '--redo', str(a.redo),
               '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--detector', a.detector, '--emitter', a.emitter,
-              '--cal', cal]
+              '--cal', cal, '--compile_emitter', a.compile_emitter, '--emitter_precision', a.emitter_precision]
     if a.crop: common += ['--crop', a.crop]
     if a.chunk_list: common += ['--chunk_list', a.chunk_list]
     if a.nframes: common += ['--nframes', str(a.nframes)]
