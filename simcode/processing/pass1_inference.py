@@ -71,7 +71,8 @@ class Pass1Front:
             t_ = time.time()
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
             with torch.autocast('cuda', dtype=torch.bfloat16):
-                dd = self.detector(x)
+                dd = (self.detector(x, return_features=True) if isinstance(self.emitter, EM.EmitterNetDenseDet)
+                      else self.detector(x))
             lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
             c = select_subpixel(lgm, dd['dxy'].float(), k_cand, p_min=THR0, radius=0.7)
             keep = torch.isfinite(c['logit'])
@@ -85,11 +86,10 @@ class Pass1Front:
             s5 = torch.sigmoid(lg) >= CAND_PMIN                 # stored-candidate cut (processing.common)
             b, iy, ix, xs, ys, lg = (v[s5] for v in (b, iy, ix, xs, ys, lg))
             if len(b) == 0: continue
-            features = None
             if cache is not None:
                 features = self.emitter.fuse_windows(cache.windows(), nbr, None)
-            elif isinstance(self.emitter, EM.EmitterNetDense):
-                features = self.emitter.window_features(x, nbr, None)
+            else:
+                features = EM.shared_features(self.emitter, x, nbr, None, dd.get('features'))
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)

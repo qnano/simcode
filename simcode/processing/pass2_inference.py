@@ -73,7 +73,8 @@ class Pass2Front:
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
             PW = torch.stack([PF[s0:s0 + T] for s0 in st])
             il = IL.illum_maps(PW, S, S)
-            c, nbr, lgm = EM.detect_candidates(self.detector, x, il, k=k_cand)
+            dd = EM.detector_maps(self.detector, x, il, return_features=isinstance(self.emitter, EM.EmitterNetDenseDet))
+            c, nbr, lgm = EM.candidates_from_maps(dd, k_cand)
             sync(); timing['detector'] = timing.get('detector', 0) + time.time() - t_
             t_ = time.time()
             if cache is not None:
@@ -83,11 +84,10 @@ class Pass2Front:
             b, iy, ix, xs, ys, lg = (c[k][s5] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
             if len(b) == 0: continue
             p = torch.sigmoid(lg)
-            features = None
             if cache is not None:
                 features = self.emitter.fuse_windows(cache.windows(), nbr, il)
-            elif isinstance(self.emitter, EM.EmitterNetDense):
-                features = self.emitter.window_features(x, nbr, il)
+            else:
+                features = EM.shared_features(self.emitter, x, nbr, il, dd.get('features'))
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)

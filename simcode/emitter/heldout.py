@@ -13,7 +13,7 @@ import argparse, json, os, time
 import numpy as np, torch
 from simcode import config
 from simcode.layers.blocks import extract_patches
-from simcode.emitter.model import EmitterNetDense, own_stamp, PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
+from simcode.emitter.model import EmitterNetDense, EmitterNetDenseDet, detector_maps, shared_features, own_stamp, PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
 
 dev = 'cuda'
 HOLD = os.path.join('simcode_out', 'emitter_heldout', 'heldout4.pt')      # default file of set 4 (stage 'prep' output; not shipped: 0.2-0.3 GB)
@@ -116,7 +116,7 @@ def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=
     torch.save(H, out)
 
 
-def _heldout_outputs(head, D, chunk):
+def _heldout_outputs(head, D, chunk, detector=None):
     """Evaluate the same stored rows in order. Dense models need the context beyond each stored patch."""
     if isinstance(head, EmitterNetDense):
         if 'windows' not in D:
@@ -124,7 +124,12 @@ def _heldout_outputs(head, D, chunk):
         start = 0
         for group in D['windows']:
             frames = group['frames'].to(dev).float()
-            features = head.window_features(frames, group['nbr'].to(dev).float())
+            nbr = group['nbr'].to(dev).float()
+            # Replay the frozen network on saved windows, keeping the original matched candidate rows.
+            context = None
+            if isinstance(head, EmitterNetDenseDet):
+                context = detector_maps(detector, frames, return_features=True)['features']
+            features = shared_features(head, frames, nbr, det_features=context)
             for pos in range(0, len(group['b']), chunk):
                 stop = min(pos + chunk, len(group['b']))
                 sl = slice(start + pos, start + stop)
@@ -141,13 +146,19 @@ def _heldout_outputs(head, D, chunk):
 
 
 @torch.no_grad()
-def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False):
+def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False, detector=None):
     """metrics per scene x nn bin in the photon band; extra: + 's5|' nn bins at 500-5k and 'ph<lo>-<hi>' photon bins (all nn)"""
+    if isinstance(head, EmitterNetDenseDet) and detector is None:
+        from simcode.detector.model import load as load_detector
+        path = getattr(head, 'detector_checkpoint', None)
+        if not path:
+            raise ValueError('dense_det evaluation requires the paired detector; supply --detector or a detector module')
+        detector, _ = load_detector(path)
     was = head.training; head.eval()
     R = {}
     for sc, D in H.items():
         outs = {k: [] for k in ('I', 'Ilin', 'Sn', 'px', 'py', 'sp', 'nll')}
-        for sl, o in _heldout_outputs(head, D, chunk):
+        for sl, o in _heldout_outputs(head, D, chunk, detector):
             zp = torch.stack([D['tx'][sl].to(dev) - D['x'][sl].to(dev) - o['dxy'][:, 0], D['ty'][sl].to(dev) - D['y'][sl].to(dev) - o['dxy'][:, 1]], 1) / o['lsxy'].exp()
             nll, _ = nll_joint(D['Ig'][sl].to(dev), o['I'].float(), o['L'].float(), o['C'].float(), zp)   # given the prior error
             Lf, Cf = o['L'].float(), o['C'].float()
@@ -194,12 +205,18 @@ if __name__ == '__main__':
     ap.add_argument('--out', default='', help=f'output file (default {HOLD} / {HOLD5}; set 5 must be named {HOLD5_NAME})')
     ap.add_argument('--windows', action='store_true', help='include full window context for dense evaluation (2026-11-21)')
     ap.add_argument('--eval', metavar='CHECKPOINT', help='evaluate this checkpoint on the prepared --out set')
+    ap.add_argument('--detector', help='paired detector for dense_det evaluation (default: training checkpoint path)')
     a = ap.parse_args()
     out = a.out or default_path(a.set, a.windows)
     if a.eval:
         from simcode.emitter.model import load
         data = torch.load(out, weights_only=False, map_location='cpu')
-        print(json.dumps(eval_hold(load(a.eval), data, band=(200, 2000) if a.set == 5 else (500, 5000), extra=a.set == 5), indent=2))
+        detector = None
+        if a.detector:
+            from simcode.detector.model import load as load_detector
+            detector, _ = load_detector(a.detector)
+        print(json.dumps(eval_hold(load(a.eval), data, band=(200, 2000) if a.set == 5 else (500, 5000),
+                                   extra=a.set == 5, detector=detector), indent=2))
     elif a.set == 4:
         prep(out=out, windows=a.windows)
     else:

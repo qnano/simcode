@@ -133,17 +133,17 @@ def out_sc(SC, o, zmax):
     from simcode.solve import solve as SV
     det, head, col, cal = SC
     fr = o['frames']; nb = fr.shape[0]
-    with torch.autocast('cuda', dtype=torch.bfloat16):
-        dd = det(fr)
+    dd = EM.detector_maps(det, fr, return_features=isinstance(head, EM.EmitterNetDenseDet))
     c = select_subpixel(dd['logit'].float(), dd['dxy'].float(), 640, p_min=THR0, radius=0.7)
     keep = torch.isfinite(c['logit'])
     b, iy, ix, x, y, lg = (c[k][keep] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
     if len(b) == 0: return None
     nbr = EM.nbr_map(dd['logit'].float(), b, iy, ix, x, y, lg)
+    features = EM.shared_features(head, fr, nbr, det_features=dd.get('features'))
     outs = []
     for c0 in range(0, len(b), 4096):
         sl = slice(c0, c0 + 4096)
-        oh = EM.apply_to_candidates(head, col, fr, None, b[sl], iy[sl], ix[sl], x[sl], y[sl], nbr=nbr, p=torch.sigmoid(lg[sl]))
+        oh = EM.apply_to_candidates(head, col, fr, None, b[sl], iy[sl], ix[sl], x[sl], y[sl], nbr=nbr, p=torch.sigmoid(lg[sl]), features=features)
         so = SV.solve_emitters(oh, o['patt_est'], b[sl], cal)
         outs.append(dict(x_sc=so['r'][:, 0], y_sc=so['r'][:, 1], s_sc=so['s'], scal_sc=so['s_cal'], q=so['q'],
                          x_prior=oh['x'], y_prior=oh['y'], s_prior=oh['lsxy'].exp(), I_net=oh['I'],

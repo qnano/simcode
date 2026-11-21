@@ -49,6 +49,6 @@ def smoke(out, arch='dense'):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', required=True, type=Path)
-    parser.add_argument('--emitter_arch', choices=('dense', 'dense_frame'), default='dense')
+    parser.add_argument('--emitter_arch', choices=('dense', 'dense_frame', 'dense_det'), default='dense')
     args = parser.parse_args()
     smoke(args.out, args.emitter_arch)

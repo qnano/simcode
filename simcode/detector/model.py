@@ -66,9 +66,10 @@ class Detector(nn.Module):
         own['cin_il.weight'] = torch.zeros_like(own['cin_il.weight'])
         self.load_state_dict(own)
 
-    def forward(self, frames, illum=None):
+    def forward(self, frames, illum=None, *, return_features=False):
         """frames [B,T,H,W] photons, illum [B,2T,H,W] (pass 2 only; pattern.illumination.illum_maps) -> dict logit [B,H,W],
-        dxy [B,2,H,W] (px, rel. to pixel centre), log_sig [B,H,W]"""
+        dxy [B,2,H,W] (px, rel. to pixel centre), log_sig [B,H,W]. Optionally expose the native-grid activations used by the final
+        classifier (2026-11-21)."""
         if self.illum and illum is None: raise ValueError('a pass-2 detector needs the illumination maps')
         B, T, H, W = frames.shape
         ph, pw = (-H) % 4, (-W) % 4
@@ -91,8 +92,15 @@ class Detector(nn.Module):
         x = self.r1(x)
         x = F.interpolate(self.u0(F.gelu(x)), scale_factor=2, mode='bilinear', align_corners=False) + s0
         x = self.r0(x)
-        o = self.head(F.gelu(x))[..., :H, :W]
-        return dict(logit=o[:, 0], dxy=torch.tanh(o[:, 1:3]) * self.dxy_range, log_sig=-5.0 + 6.0 * torch.sigmoid(o[:, 3]))
+        if return_features:
+            features = self.head[1](self.head[0](F.gelu(x)))
+            o = self.head[2](features)[..., :H, :W]
+        else:
+            o = self.head(F.gelu(x))[..., :H, :W]
+        result = dict(logit=o[:, 0], dxy=torch.tanh(o[:, 1:3]) * self.dxy_range, log_sig=-5.0 + 6.0 * torch.sigmoid(o[:, 3]))
+        if return_features:
+            result['features'] = features[..., :H, :W]
+        return result
 
 
 def n_params(m):

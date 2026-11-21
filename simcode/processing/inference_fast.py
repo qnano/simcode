@@ -22,6 +22,8 @@ Queued fixed-size batching (shared by pass 1 and pass 2):
             window. Pass 1 queues gathered candidate crops across detector batches to fill each head call. The detector can
             prepare the next batch while these heads run. For dense_frame the head stream encodes the new physical
             frames into chunk-local slots before fusion. Encoder, window fusion and head can compile separately.
+            dense_det hands the detector's classifier input to this stream, then releases it after the window
+            projection and crop gather. At 64 windows of 128x128 this tap is 96 MiB per in-flight bf16 batch.
   outputs   collected on the GPU, post-processed (time centroid, central / inside / own flags) once per chunk,
             copied to the CPU once per chunk
   options   (QueuedFront arguments; simcode.run / run_uncalibrated --compile_emitter, --emitter_precision; 2026-11-20, speed-tune)
@@ -55,7 +57,7 @@ import torch.nn.functional as F
 from simcode.psf import TiffMovie
 from simcode.layers.blocks import gather_patches
 from simcode.emitter.frame_cache import FrameFeatureCache
-from simcode.emitter.model import EmitterNetDense, EmitterNetDenseFrame, own_stamp, dense_patch_indices, gather_dense_pixels
+from simcode.emitter.model import EmitterNetDense, EmitterNetDenseFrame, EmitterNetDenseDet, own_stamp, dense_patch_indices, gather_dense_pixels
 from simcode.processing.common import region, pattern_frames, CAND_PMIN
 
 T = 6
@@ -278,6 +280,7 @@ class QueuedFront:
         cmode = compile_emitter if self.compiled else 'off'
         self._fwd = {}
         self._window = {nm: h.window_features for nm, h in self.emitters.items() if isinstance(h, EmitterNetDense)}
+        self._det_features = {nm for nm, h in self.emitters.items() if isinstance(h, EmitterNetDenseDet)}
         self._frame = {nm: h.encode_frames for nm, h in self.emitters.items() if isinstance(h, EmitterNetDenseFrame)}
         for nm in self._frame:
             self._window[nm] = self.emitters[nm].fuse_windows
@@ -302,6 +305,9 @@ class QueuedFront:
         self.det_fn = self.detector
         if UC.resolve(compile_detector):
             self.det_fn = UC.maybe_compile(self.detector, compile_detector, **kw)
+            if self._det_features:
+                # The head stream may still be reading the last tap when the detector replays its graph.
+                self.det_fn = cg(self.det_fn, step=True)
 
     def _head_call(self, nm, pt, off, nbp, ilp, psf=None):
         h = self.emitters[nm]
@@ -333,7 +339,7 @@ class QueuedFront:
         return {nm: FrameFeatureCache(frames, starts, det_batch, self.emitters[nm].T, encode)
                 for nm, encode in self._frame.items()}
 
-    def _dense_piece(self, frames, nbr, illum, piece, first, det_batch, batch, possible, outs, fifo=None, frame_caches=None):
+    def _dense_piece(self, frames, nbr, illum, piece, first, det_batch, batch, possible, outs, fifo=None, frame_caches=None, det_features=None):
         """Gather this detector batch before releasing its maps (2026-11-21). Queue pass-1 crops in fifo.
         For pass 2, run the fixed-size heads here to retain the slot within this piece when pruning."""
         if frame_caches:
@@ -363,7 +369,11 @@ class QueuedFront:
             features = {}
             for nm, fn in self._window.items():
                 inputs = frame_caches[nm].windows() if nm in self._frame else frames
-                features[nm] = fn(pad_batch(inputs), pad_batch(nbr), pad_batch(illum) if self.emitters[nm].illum else None)
+                il = pad_batch(illum) if self.emitters[nm].illum else None
+                if nm in self._det_features:
+                    features[nm] = fn(pad_batch(inputs), pad_batch(nbr), il, pad_batch(det_features))
+                else:
+                    features[nm] = fn(pad_batch(inputs), pad_batch(nbr), il)
         pad = (PP // 2,) * 4
         photons = F.pad(frames.contiguous(memory_format=torch.channels_last), pad)
         height, width = photons.shape[-2:]
@@ -492,7 +502,9 @@ class QueuedFront:
                     if self.detector.illum or (self._window and any(h.illum for h in self.emitters.values())):
                         from simcode.pattern import illumination as IL
                         il = IL.illum_maps(PWall[bi:end], S, S)
-                    if self.detector.illum:
+                    if self._det_features:
+                        dd = self.det_fn(x, il if self.detector.illum else None, return_features=True)
+                    elif self.detector.illum:
                         dd = self.det_fn(x, il)
                     else:
                         dd = self.det_fn(x)
@@ -536,9 +548,12 @@ class QueuedFront:
                 with torch.cuda.stream(s_head):
                     s_head.wait_stream(s_det)
                     done = ev.rec('head', s_head)
-                    for v in (x, nb, il, *piece.values()):
+                    det_features = dd.get('features')
+                    del dd
+                    for v in (x, nb, il, det_features, *piece.values()):
                         if v is not None: v.record_stream(s_head)
-                    cols = self._dense_piece(x, nb, il, piece, bi, det_batch, emitter_batch, mask, outs, fifo, frame_caches)
+                    cols = self._dense_piece(x, nb, il, piece, bi, det_batch, emitter_batch, mask, outs, fifo, frame_caches, det_features)
+                    del det_features
                     if fifo is None:
                         for nm, d in cols.items():
                             for k, v in d.items(): res[nm][k].append(v)

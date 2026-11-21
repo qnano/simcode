@@ -2,6 +2,7 @@
 Emitter networks of pass 1 and pass 2, candidate inputs, signed PSF readout and checkpoint reader.
 EmitterNet runs on each patch. EmitterNetDense (2026-11-21, opt-in) shares its four full-resolution residual blocks
 across candidates of a window. EmitterNetDenseFrame also shares frame features across overlapping windows.
+EmitterNetDenseDet reuses the frozen detector classifier's input once per window.
 In each architecture the pass-2 network adds illumination inputs.
 
 Per candidate (detector point, detector/select.py), on a 21 x 21 x T patch at the candidate pixel. NO pixel fit:
@@ -414,12 +415,51 @@ class EmitterNetDenseFrame(EmitterNetDense):
         return self.fuse_windows(encoded.reshape(b, t * self.frame_ch, h, w), nbr, illum)
 
 
+class EmitterNetDenseDet(EmitterNetDense):
+    """Reuse the frozen detector's last full-resolution activation (2026-11-21).
+    A pointwise projection mixes its learned context with the six raw temporal channels in both
+    photon scales, window mean and neighbour maps. One residual block refines the projection.
+    The detector already sees pass-2 illumination; a direct, zero-initialized pointwise input also
+    exposes the frame phases to the emitter without forcing the detector to retain them.
+    At 128x128 with 48 detector channels and width 16, this adds 96.21 M MAC/window in pass 1,
+    plus 6.324 M MAC/candidate. Detector GroupNorm and the downsampling grid affect crop sensitivity.
+    """
+    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, det_ch=48):
+        self.det_ch = det_ch
+        super().__init__(ch=ch, head_ch=head_ch, bf16=bf16, illum=illum)
+
+    def _init_window_layers(self, ch, head_ch):
+        self.cin = nn.Conv2d(self.det_ch + 2 * self.T + 3, ch, 1)
+        self.blk = DenseResBlock(ch, 1)
+        if self.illum:
+            self.cin_il = nn.Conv2d(2 * self.T, ch, 1, bias=False)
+            nn.init.zeros_(self.cin_il.weight)
+        self.project = nn.Conv2d(ch, head_ch, 1)
+
+    def window_features(self, frames, nbr, illum=None, det_features=None):
+        if det_features is None:
+            raise ValueError('dense_det requires the feature map from the detector that processed these windows')
+        photons = torch.cat([norm_photons(frames), norm_photons(frames.mean(1, keepdim=True)),
+                             (frames - local_background(frames)) / 100., nbr], 1)
+        dtype = self.amp_dtype if self.bf16 else self.cin.weight.dtype
+        x = torch.cat([photons.to(dtype), det_features.detach().to(dtype)], 1)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            h = self.cin(x.contiguous(memory_format=torch.channels_last))
+            if self.illum:
+                h = h + self.cin_il(illum.contiguous(memory_format=torch.channels_last))
+            features = self.project(self.blk(F.gelu(h)))
+        store = torch.cat([features, nbr[:, :1].to(features.dtype)], 1).contiguous(memory_format=torch.channels_last)
+        return F.pad(store, (self.P // 2,) * 4)
+
+
 def build_emitter(args, illum):
     arch = args.get('emitter_arch', 'patch')
     ch = args.get('ch')
     if ch is None:
-        ch = 16 if arch == 'dense_frame' else 96
+        ch = 16 if arch in ('dense_frame', 'dense_det') else 96
     kw = dict(ch=ch, bf16=bool(args.get('bf16', 1)), illum=illum)
+    if arch == 'dense_det':
+        return EmitterNetDenseDet(head_ch=args.get('head_ch', 16), det_ch=args.get('det_ch', 48), **kw)
     if arch == 'dense_frame':
         return EmitterNetDenseFrame(head_ch=args.get('head_ch', 16), **kw)
     if arch == 'dense':
@@ -555,12 +595,21 @@ class PSFCol:
 
 
 @torch.no_grad()
+def detector_maps(det, frames, illum=None, *, return_features=False):
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        if return_features:
+            return det(frames, illum if det.illum else None, return_features=True)
+        return det(frames, illum) if det.illum else det(frames)
+
+
 def detect_candidates(det, frames, illum=None, k=640):
     """detector -> kept candidates (p >= NBR_PMIN; dict b, iy, ix, x, y, logit) + neighbour maps [B,2,H,W] + the logit map.
     illum [B,2T,H,W]: the illumination maps, used by a pass-2 detector (det.illum)"""
+    return candidates_from_maps(detector_maps(det, frames, illum), k)
+
+
+def candidates_from_maps(dd, k=640):
     from simcode.detector.select import select_subpixel
-    with torch.autocast('cuda', dtype=torch.bfloat16):
-        dd = det(frames, illum) if det.illum else det(frames)
     lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
     c = select_subpixel(lgm, dd['dxy'].float(), k, p_min=NBR_PMIN, radius=0.7)
     kp = torch.isfinite(c['logit'])
@@ -569,7 +618,15 @@ def detect_candidates(det, frames, illum=None, k=640):
     return cc, nbr, lgm
 
 
-def apply_to_candidates(net, col, frames, illum, b, iy, ix, x, y, nbr, p, features=None):
+def shared_features(net, frames, nbr, illum=None, det_features=None):
+    """Build the window store once before iterating over candidate batches."""
+    if isinstance(net, EmitterNetDenseDet):
+        return net.window_features(frames, nbr, illum, det_features)
+    if isinstance(net, EmitterNetDense):
+        return net.window_features(frames, nbr, illum)
+
+
+def apply_to_candidates(net, col, frames, illum, b, iy, ix, x, y, nbr, p, features=None, *, det_features=None):
     """the emitter network on candidates (b, pixel iy / ix, detector point x / y, detector p) of the windows frames [B,T,H,W]:
     patches, neighbour patches of nbr (nbr_map), the PSF template col(offset) (col None: Gaussian template), and for a pass-2
     network (net.illum) the illumination patches of illum [B,2T,H,W] (ignored by a pass-1 network). -> the network outputs
@@ -579,7 +636,7 @@ def apply_to_candidates(net, col, frames, illum, b, iy, ix, x, y, nbr, p, featur
     psf = col(off) if col is not None else None
     if isinstance(net, EmitterNetDense):
         if features is None:
-            features = net.window_features(frames, nbr, illum)
+            features = shared_features(net, frames, nbr, illum, det_features)
         st = own_stamp(off, p.float(), iy, ix, *frames.shape[-2:])
         o = net(net.gather(features, b, iy, ix), pt, off, st, psf)
     else:
@@ -619,6 +676,8 @@ def load(ck):
     if EMITTER_ARCH_TAGS.get(a.get('arch', ARCH), a.get('arch', ARCH)) != ARCH:
         raise ValueError(f"{ck}: emitter network arch {a.get('arch')!r} is not supported (only the neighbour-aware {ARCH!r} network)")
     net = build_emitter(a, is_pass2(c['model'])).to(dev)
+    if isinstance(net, EmitterNetDenseDet):
+        net.detector_checkpoint = a.get('detector')
     net.z3d = is_3d(c['model'])
     net.load_state_dict(pad_out(c['model'], net)); net.eval()
     return net
