@@ -90,6 +90,30 @@ def front_options(a):
                 compile_detector=a.compile_detector)
 
 
+class _SolveRows:
+    """Columns read by the pass-1 pattern solve; the file also stores phot_t (another copy of I), bg and diagnostics."""
+    def __init__(self, out):
+        self.out = out
+
+    def read(self, f0):
+        with np.load(f'{self.out}/pass1_{f0}.npz') as rows:
+            return {k: rows[k] for k in ('X0', 'Y0', 'out', 'wstart', 'frame', 'p', 'phot', 'I', 'L', 'C', 'x', 'y', 'sx',
+                                         'sy', 'x_det', 'y_det', 'z', 'sz', 'bzx', 'bzy')}
+
+
+def _solve_chunks(units, chunks):
+    """(2026-11-21) Read the next input during the current solve, with the same one-chunk lookahead as the movie."""
+    from simcode.io.movie import Prefetch
+    reader = _SolveRows(units.out)
+    if not units.use_claim:
+        reader = Prefetch(reader, [(k,) for k in chunks if not units.done(k) and not units.failed(k)])
+    try:
+        for f0 in units.todo(chunks):
+            yield f0, reader.read(f0)
+    finally:
+        if not units.use_claim: reader.close()
+
+
 def main(argv=None):
     a = build_parser().parse_args(argv)
     if a.intensity_map == 0:
@@ -193,9 +217,8 @@ def main(argv=None):
             scal1 = pattern_cal(a.cal, Pt)                 # the model's calibration + the run's brightness noise c
             RT.setdefault(f'pass2_{tag}', {})
             U = units(f'pass2_{tag}')
-            for f0 in U.todo(chunks):
-                L = dict(np.load(f'{a.out}/pass1_{f0}.npz'))
-                info = dict(X0=int(L['X0']), Y0=int(L['Y0']), S=int(L['S']), loaded=tuple(int(v) for v in L['loaded']))
+            for f0, L in _solve_chunks(U, chunks):
+                info = dict(X0=int(L['X0']), Y0=int(L['Y0']))
                 tm = {}; t0 = time.time()
                 from simcode.processing.inference_fast import run_chunk_pattern_solve_fast
                 O = run_chunk_pattern_solve_fast(L, info, Pt, scal1, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
@@ -221,9 +244,11 @@ def main(argv=None):
                 mv2 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
             for f0 in U.todo(chunks):
                 tm = {}; t0 = time.time()
-                P1 = dict(np.load(f'{a.out}/pass1_{f0}.npz'))       # z of the pass-2 rows from pass 1 (z_conditioning.pass1_z_columns)
-                O = p2.run_chunk(mv2, cal, f0, min(f0 + a.chunk, nf), Pt, scal2, P1, a.cal, crop=crop, margin=a.margin, timing=tm,
-                                 det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch)
+                # NpzFile loads columns on access: the z link reads only the priors and detector points, after the
+                # GPU solve has been submitted. No pass-1 covariance / intensity arrays on the chunk's read path.
+                with np.load(f'{a.out}/pass1_{f0}.npz') as P1:
+                    O = p2.run_chunk(mv2, cal, f0, min(f0 + a.chunk, nf), Pt, scal2, P1, a.cal, crop=crop, margin=a.margin, timing=tm,
+                                     det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch)
                 tm['total'] = time.time() - t0
                 U.save(f0, **O, pattern=pf)
                 U.record(f0, tm); save_rt(f'pass2_{tag}', U)

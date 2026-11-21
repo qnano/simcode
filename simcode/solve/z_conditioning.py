@@ -77,16 +77,19 @@ def pass1_z_columns(P1, cal1, ws, xd, yd, r, s):
     (pass1_<f0>.npz: wstart, x_det, y_det, x, y, z, sz, bzx, bzy; global px), cal1 = the pass-1 solve calibration (path or
     dict; its prior_off); ws [n2] window starts, xd, yd [n2] detector points, r [n2,2] solved x, y, s [n2,2] calibrated sd
     of the pass-2 rows (global px, tensors). -> dict of Z_COLS + p1_row (index into P1; -1 = no partner, z NaN)"""
+    p1, j = _linked_prior(P1, cal1, ws, xd, yd, r.device)
+    return dict(z_from_pass1(p1, j, r.float(), s.float()), p1_row=j)
+
+
+def _linked_prior(P1, cal1, ws, xd, yd, dev):
     import json, numpy as np
     from simcode.processing.pass1_inference import z_inputs
     cal1 = json.load(open(cal1)) if isinstance(cal1, str) else cal1
     j = link_pass1(P1['wstart'], P1['x_det'], P1['y_det'], ws, xd, yd)
-    tt = lambda v: torch.as_tensor(np.asarray(v), device=r.device, dtype=torch.float32)
-    p1 = z_inputs(P1, np.arange(len(P1['x'])), tt)
+    tt = lambda v: torch.as_tensor(np.ascontiguousarray(v), device=dev, dtype=torch.float32)
+    p1 = z_inputs(P1, slice(None), tt)
     p1['r0'] = torch.stack([tt(P1['x']), tt(P1['y'])], 1) - tt(cal1['prior_off'])[None]
-    Z = z_from_pass1(p1, j, r.float(), s.float())
-    Z['p1_row'] = torch.as_tensor(j, device=r.device)
-    return Z
+    return p1, torch.as_tensor(j, device=dev)
 
 
 def network_columns(P1, cal1, cal2, ws, xd, yd, xp, yp, sp):
@@ -95,8 +98,20 @@ def network_columns(P1, cal1, cal2, ws, xd, yd, xp, yp, sp):
     position block of the joint (x, y, I_1..6) covariance), z_net, sz_net, cov_xz_net, cov_yz_net = the linked pass-1 candidate's
     z prior conditioned on x_net, y_net with that sd (pass1_z_columns; NaN without a pass-1 partner). P1, cal1, ws, xd, yd: as
     pass1_z_columns; cal2 = the pass-2 solve calibration (dict); xp, yp [n2] network x, y (global px), sp [n2,2] = exp(lsxy)."""
+    p1, j = _linked_prior(P1, cal1, ws, xd, yd, xp.device)
+    return _network_columns(p1, j, cal2, xp, yp, sp)
+
+
+def pass2_columns(P1, cal1, cal2, ws, xd, yd, r, s, xp, yp, sp):
+    """(2026-11-21) Both sets of z columns use the same detector points. Link and transfer the pass-1 prior once."""
+    p1, j = _linked_prior(P1, cal1, ws, xd, yd, r.device)
+    z = z_from_pass1(p1, j, r.float(), s.float())
+    return dict(z, p1_row=j, **_network_columns(p1, j, cal2, xp, yp, sp))
+
+
+def _network_columns(p1, j, cal2, xp, yp, sp):
     po = torch.as_tensor(cal2['prior_off'], device=xp.device, dtype=torch.float32)
     r = torch.stack([xp.float(), yp.float()], 1) - po[None]
-    Z = pass1_z_columns(P1, cal1, ws, xd, yd, r, sp.float())
+    Z = z_from_pass1(p1, j, r, sp.float())
     return dict(x_net=r[:, 0], y_net=r[:, 1], sx_net=sp[:, 0].float(), sy_net=sp[:, 1].float(), z_net=Z['z_hy0'], sz_net=Z['sz_cal'],
                 cov_xz_net=Z['cov_xz'], cov_yz_net=Z['cov_yz'])

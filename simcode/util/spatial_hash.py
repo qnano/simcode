@@ -40,14 +40,15 @@ class _Hash:
         self.dims = cell.max(0).values + 3                     # +3 margin: offsets -1..1 never wrap (DME convention)
         cell = cell + 1
         self.mult = torch.stack([torch.ones((), dtype=torch.long, device=dev), self.dims[0]])
-        self.ncell = int(self.dims[0]) * int(self.dims[1])
+        nx, ny = self.dims.tolist()
+        self.ncell = nx * ny
         self.kmin = int(k.min()); kr = int(k.max()) - self.kmin + 1
         assert kr * self.ncell < 2 ** 62, 'spatial hash: key x cell range overflows int64'
         key = (k - self.kmin) * self.ncell + (cell * self.mult).sum(1)
         self.skey, self.order = torch.sort(key)
         self.x, self.y, self.k = x, y, k
         offs = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
-        self.okey = torch.tensor([dx + dy * int(self.dims[0]) for dx, dy in offs], device=dev)
+        self.okey = torch.tensor([dx + dy * nx for dx, dy in offs], device=dev)
 
     def ranges(self, qx, qy, qk):
         """[m, 9] lo / cnt of the neighbour-cell ranges in the sorted order (cnt 0 for queries outside the block)"""
@@ -60,14 +61,14 @@ class _Hash:
         cnt = torch.where(ok[:, None], hi - lo, torch.zeros_like(lo))
         return lo, cnt
 
-    def expand(self, lo, cnt):
+    def expand(self, lo, cnt, tot):
         """candidates of a piece: (query row within the piece, point index within the block)"""
-        m = lo.shape[0]; c = cnt.reshape(-1); tot = int(c.sum())
+        m = lo.shape[0]; c = cnt.reshape(-1)
         dev = lo.device
         if tot == 0:
             return torch.zeros(0, dtype=torch.long, device=dev), torch.zeros(0, dtype=torch.long, device=dev)
-        qi = torch.repeat_interleave(torch.arange(m, device=dev).repeat_interleave(9), c)
-        base = torch.repeat_interleave(lo.reshape(-1) - (c.cumsum(0) - c), c)
+        qi = torch.repeat_interleave(torch.arange(m, device=dev).repeat_interleave(9), c, output_size=tot)
+        base = torch.repeat_interleave(lo.reshape(-1) - (c.cumsum(0) - c), c, output_size=tot)
         pj = self.order[base + torch.arange(tot, device=dev)]
         return qi, pj
 
@@ -81,7 +82,8 @@ def _pieces(cnt, cap):
     while s < m:
         e = int(np.searchsorted(cs, base + cap, side='right'))
         e = max(e, s + 1)
-        out.append((s, e)); base = int(cs[e - 1]); s = e
+        end = int(cs[e - 1])
+        out.append((s, e, end - base)); base = end; s = e
     return out
 
 
@@ -130,8 +132,8 @@ def _run(px, py, pk, qx, qy, qk, r, mode, qself=None, device=None, block_points=
         for c0 in range(0, len(qid), Q_CHUNK):
             c1 = min(c0 + Q_CHUNK, len(qid))
             lo, cnt = H.ranges(Qx[c0:c1], Qy[c0:c1], Qk[c0:c1])
-            for a, b in _pieces(cnt, cand_cap):
-                qi, pj = H.expand(lo[a:b], cnt[a:b])
+            for a, b, total in _pieces(cnt, cand_cap):
+                qi, pj = H.expand(lo[a:b], cnt[a:b], total)
                 m = b - a; A, B = c0 + a, c0 + b
                 if not len(qi): continue
                 ddx = Qx[A:B][qi] - H.x[pj]; ddy = Qy[A:B][qi] - H.y[pj]
@@ -141,13 +143,17 @@ def _run(px, py, pk, qx, qy, qk, r, mode, qself=None, device=None, block_points=
                     C[qid[A:B]] = c.cpu().numpy(); continue
                 keep = d2 < r2
                 if Qs is not None: keep &= pj != Qs[A:B][qi]
-                qi, pj, d2 = qi[keep], pj[keep], d2[keep]
+                # (2026-11-21) Neutral values for amin keep these reductions on the device, including empty
+                # neighbourhoods. Compacting each masked index array required a separate host count.
+                d2 = torch.where(keep, d2, torch.inf)
                 big = torch.full((m,), math.inf, dtype=torch.float64, device=dev)
                 dmin = big.scatter_reduce(0, qi, d2, reduce='amin', include_self=True)
-                at = d2 == dmin[qi]
-                nmin = torch.zeros(m, dtype=torch.long, device=dev).index_add_(0, qi, at.long())
-                ties += int((nmin > 1).sum())
-                jmin = torch.full((m,), n, dtype=torch.long, device=dev).scatter_reduce(0, qi[at], gpid[pj[at]], reduce='amin', include_self=True)
+                at = keep & (d2 == dmin[qi])
+                if stats is not None:
+                    nmin = torch.zeros(m, dtype=torch.long, device=dev).index_add_(0, qi, at.long())
+                    ties += int((nmin > 1).sum())
+                jmin = torch.full((m,), n, dtype=torch.long, device=dev).scatter_reduce(0, qi, torch.where(at, gpid[pj], n),
+                                                                                       reduce='amin', include_self=True)
                 found = torch.isfinite(dmin)
                 D[qid[A:B]] = np.sqrt(dmin.cpu().numpy())                # numpy sqrt: correctly rounded (torch's CPU sqrt is not)
                 J[qid[A:B]] = torch.where(found, jmin, torch.full_like(jmin, n)).cpu().numpy()
