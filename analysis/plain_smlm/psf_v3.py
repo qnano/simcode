@@ -404,12 +404,12 @@ def plane_moments(spl, K, zk, rwin=6.0):
     return torch.stack([mx, my, mxx, myy, mxy], 1), s
 
 
-def base_fit_cached(a, tag, tr, R):
-    """bead-spline track fit (x, y, z shared per sample; multi-start) of the samples tr, cached in <work>/refine"""
+def base_fit_cached(a, tag, tr, R, base='bead'):
+    """track fit of the base PSF (x, y, z shared per sample; multi-start) of the samples tr, cached in <work>/refine"""
     f = a.work + f'/refine/base_{tag}.npz'
     if os.path.exists(f):
         return dict(np.load(f))
-    h = fit_tracks_frozen(tr, IS.ZShift(bead_spline(R), 0.8), 1.6, 300)
+    h = fit_tracks_frozen(tr, load_any(base, R), 1.6, 300)
     h = {k: v for k, v in h.items() if isinstance(v, np.ndarray)}
     np.savez(f, **h)
     return h
@@ -436,6 +436,11 @@ def st_refine(a):
     ap.add_argument('--zwin', type=float, default=0.03)
     ap.add_argument('--lam_ref', type=float, default=3000.0); ap.add_argument('--lam_s', type=float, default=1000.0)
     ap.add_argument('--lam_mom', type=float, default=0.0)
+    ap.add_argument('--base', default='bead', help='start / reference PSF: bead (the Catmull-Rom calibration) or a stage-z psf.zip')
+    ap.add_argument('--lam_score', type=float, default=0.0, help='z-score anchor: lam sum_b dS_b^2 / F_b, dS_b = change (vs the bead spline) of d NLL_b / dz of '
+                    'sample b at its frozen (bead) z, F_b its z Fisher information under the bead spline: ~ lam sum_b F_b dz_b^2, dz_b the '
+                    'first-order shift of the sample z-MLE the refinement causes')
+    ap.add_argument('--lam_bscore', type=float, default=0.0, help='the same per 50-nm bin of bead z: lam sum_k (sum_b S_b)^2 / sum_b F_b')
     ap.add_argument('--n0', type=float, default=0.0, help='knot prior per plane x (1 + n0 / n_k), n_k = training frames '
                     'within +-50 nm of the plane (bead z): holds the data-sparse planes at the bead spline')
     ap.add_argument('--outer', type=int, default=12); ap.add_argument('--inner', type=int, default=8)
@@ -447,8 +452,10 @@ def st_refine(a):
     log('refine', json.dumps(vars(o)))
     D, sel, tr = load_tracks(o.ntrain, 0, 0)                    # cb0, salt 0: the training draw of psf/insitu
     R = tr.rois.shape[-1]
-    h = base_fit_cached(a, f'cb0_{o.ntrain}', tr, R)
-    spl = bead_spline(R)
+    btag = '' if o.base == 'bead' else '_' + os.path.basename(o.base).split('.')[0]
+    h = base_fit_cached(a, f'cb0_{o.ntrain}{btag}', tr, R, o.base)
+    from simcode.plain.psf import load_psf
+    spl = load_psf(BEAD_PT if o.base == 'bead' else o.base, R)
     K0 = spl.knots[0].detach().clone()
     mask = tr.mask
     bi = torch.nonzero(mask)[:, 0]
@@ -491,6 +498,50 @@ def st_refine(a):
         wref = wref * (1 + o.n0 / nk.clamp_min(1.0))[:, None, None]
     log('training frames per knot plane (+-50 nm):', nk.cpu().numpy().astype(int).tolist())
     M0, _ = plane_moments(spl, K0, ZK); M0 = M0.detach()
+    nbs = len(sel)
+    zbin = torch.tensor(np.clip(((h['z'] - 0.8 + 0.8) / 0.05).astype(int), 0, 31), device=dev)       # 50-nm bins of the sample bead z
+
+    def frame_score(Kx, sl, grad):
+        t = th[sl]
+        with torch.set_grad_enabled(grad):
+            val, _, _, gz = spl.render_splines(t[:, :3], grad=True, knots=Kx)
+            mu = t[:, 3, None, None] * val + t[:, 4, None, None]
+            mv = (mu + var).clamp_min(1e-6)
+            sc = ((1 - (rois[sl] + var).clamp_min(0) / mv) * t[:, 3, None, None] * gz).flatten(1).sum(1)
+            fi = ((t[:, 3, None, None] * gz) ** 2 / mv).flatten(1).sum(1)
+        return sc, fi
+
+    def sample_scores(Kx):
+        S_ = torch.zeros(nbs, device=dev, dtype=torch.float64); F_ = torch.zeros(nbs, device=dev, dtype=torch.float64)
+        for s0 in range(0, N, 4000):
+            sl = slice(s0, s0 + 4000)
+            sc, fi = frame_score(Kx, sl, False)
+            S_.index_add_(0, bi[sl], sc.double()); F_.index_add_(0, bi[sl], fi.double())
+        return S_, F_
+    use_score = o.lam_score > 0 or o.lam_bscore > 0
+    if use_score:
+        assert not o.tiles
+        zbt = zb
+        _, Fb = sample_scores(K0)                                 # Fisher information under the bead spline (fixed)
+        Fb = Fb.clamp_min(1e-6)
+        Gk = torch.zeros(32, device=dev, dtype=torch.float64).index_add_(0, zbin, Fb).clamp_min(1e-6)
+        S00, _ = sample_scores(K0)
+        log('score at the bead spline: S/F (nm) q05/50/95', (np.quantile((S00 / Fb).cpu().numpy(), [0.05, 0.5, 0.95]) * 1000).round(2).tolist(),
+            'penalty', float((S00 ** 2 / Fb).sum()), 'sigma_z (nm) median', float(np.median(1000 / np.sqrt(Fb.cpu().numpy()))))
+
+    def score_penalty_backward(Kx):
+        """value of the score penalties; accumulates their gradient into Kx.grad (two passes: sample sums, then the
+        frame chain with constant coefficients)"""
+        S_, _ = sample_scores(Kx.detach())
+        S_ = S_ - sample_scores(K0)[0]                            # the change of each sample's z score vs the bead spline
+        Tk = torch.zeros(32, device=dev, dtype=torch.float64).index_add_(0, zbin, S_)
+        coef = 2 * o.lam_score * S_ / Fb + 2 * o.lam_bscore * (Tk / Gk)[zbin]
+        val = float(o.lam_score * (S_ ** 2 / Fb).sum() + o.lam_bscore * (Tk ** 2 / Gk).sum())
+        for s0 in range(0, N, 4000):
+            sl = slice(s0, s0 + 4000)
+            sc, _ = frame_score(Kx, sl, True)
+            (coef[bi[sl]].float() * sc).sum().backward()
+        return val
     hist = []
     t0 = time.time()
     for it in range(o.outer):
@@ -519,6 +570,8 @@ def st_refine(a):
                     gU += Kt.grad * ks; gT[k] = Kt.grad * ks
                 else:
                     tot += knot_loss(spl, Kb, rois[m], th[m], var=var)
+                    if use_score:
+                        tot += score_penalty_backward(Kb)
             if not o.tiles:
                 gU += Kb.grad * ks
             Kr = (U * ks)
@@ -560,7 +613,16 @@ def st_refine(a):
     log('diag', json.dumps(diag))
     S0 = torch.load(BEAD_PT, map_location='cpu', weights_only=False)
     S = dict(S0); S['knots'] = K.cpu(); S['note'] = f'in-situ refinement of the bead spline ({a.name}: {json.dumps(vars(o))})'
-    torch.save(S, d + f'/{a.name}.pt')
+    if o.base == 'bead':
+        torch.save(S, d + f'/{a.name}.pt')
+    else:                                                      # another spline kind: a psf.zip with the base's blocks
+        from simcode import psf as spsf
+        from simcode.plain.psf import read_meta
+        meta = read_meta(o.base); cam = meta['camera']
+        spl.knots = K
+        q = spl.resized(23)
+        spsf.save_zip(d + f'/{a.name}.psf.zip', q, camera=spsf.Camera(**{k: cam[k] for k in ('gain_e_per_adu', 'offset_adu', 'readnoise_e', 'type', 'excess_noise')}),
+                      provenance=dict(source=o.base, note=S['note']), acquisition=meta['acquisition'])
     if o.tiles:
         Kt = torch.stack([renorm(K + Ut[k].detach() * ks) for k in range(nt)])
         torch.save(dict(S, knots_tiles=Kt.cpu(), tiles=o.tiles, field=FIELD), d + f'/{a.name}_tiles.pt')
@@ -684,6 +746,32 @@ def st_heldout(a):
     json.dump(res, open(d + f'/{a.name}.json', 'w'), indent=1)
     np.savez(d + f'/{a.name}_fits.npz', ok=ok, **{f'{k}_{q}': H[k][q] for k in H for q in ('nll', 'z', 'xy', 'I')},
              **{f'{k}_nllzf': Hf[k]['nll'] for k in Hf})
+
+
+# ------------------------------------------------------------------------------------------------ export
+def st_export(a):
+    """the chosen PSF (a knot .pt of refine, or a psf.zip) as a plain-SMLM psf.zip with the bead spline's camera block,
+    23 px ROI, z = nominal stage z; acquisition pixel 117.0 x 127.0 nm"""
+    ap = argparse.ArgumentParser(); ap.add_argument('--src', required=True); ap.add_argument('--out', required=True)
+    ap.add_argument('--note', default='')
+    o = ap.parse_args(a.rest)
+    from simcode import psf as spsf
+    from simcode.plain.psf import load_psf, read_meta
+    meta = read_meta(a.work + '/../psf/tub3d_bead.psf.zip'); cam = meta['camera']
+    p = load_psf(o.src, 23, 'cpu')
+    acq = dict(meta['acquisition'], pixel_nm=117.0, pixel_nm_y=127.0,
+               pixel_note='117.0 x 127.0 nm (x / y; the participants\' standardized coordinates, bead vectorial aspect fit 1.086)')
+    prov = dict(source=os.path.abspath(o.src), note=o.note)
+    if o.src.endswith('.pt'):
+        S = torch.load(o.src, map_location='cpu', weights_only=False)
+        prov['knot_meta'] = {k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in S.items() if k not in ('knots', 'noise', 'knots_tiles')}
+    spsf.save_zip(o.out, p, camera=spsf.Camera(**{k: cam[k] for k in ('gain_e_per_adu', 'offset_adu', 'readnoise_e', 'type', 'excess_noise')}),
+                  provenance=prov, acquisition=acq)
+    q = load_psf(o.out, 23, 'cpu')
+    z = torch.linspace(-0.75, 0.75, 31)
+    pos = torch.stack([torch.zeros_like(z), torch.zeros_like(z), z], 1)
+    print('written', o.out, 'max |difference| to the source over z -0.75 .. 0.75 at the ROI centre:',
+          float((q.render(pos) - p.render(pos)).abs().max()), 'sum at z = 0:', float(q.render(pos[15:16]).sum()))
 
 
 # ------------------------------------------------------------------------------------------------ main
