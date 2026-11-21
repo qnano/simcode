@@ -6,7 +6,9 @@ simcode/plain/simulate.PlainSim; ONE localization set per frame t (the centre fr
   detector   input [B, T, H, W] photoelectrons; targets = the emitters ON in the centre frame (simulate/targets.assign on
              the centre-frame slice of the ground truth: on-fraction >= min_on and >= min_phot photons in that frame;
              0 < on-fraction < min_on = don't care); the context frames are input only. Loss = the SIMCODE detector loss
-             (focal BCE + offset NLL with the nn-bin weights; detector/train.loss_of).
+             (focal BCE + offset NLL with the nn-bin weights; detector/train.loss_of), or detector.loss 'bce_count'
+             (bce_count_loss: unweighted BCE / n_pos + w_count x DECODE's count term + the same offset NLL), whose p is
+             meant to be a calibrated probability (the focal loss gives under-confident p: gap diagnostics 2026-11-21).
   emitter    candidates of the trained detector (p >= 0.5, matched one-to-one < 1 px to the centre-frame GT); 21 x 21 x T
              patches with the neighbour channels and the PSF template (the first PSF of the config at z = 0); targets:
              the matched emitter's photons in the T frames (0 where it is off), its x, y and z (px of the lateral pixel),
@@ -70,6 +72,27 @@ def det_targets(o, c, T):
     return label, ign, off, pm, w, wmap
 
 
+def bce_count_loss(pr, label, ign, off, pm, w, w_off, w_count):
+    """unweighted BCE (sum over the non-ignored pixels / n positives) + w_count x the count term of DECODE's GMM loss (per
+    window -log N(n_pos; sum p, sum p (1 - p)), mean over the windows) + w_off x the offset NLL of detector/train.loss_of
+    (nn weights w) -> loss, l_det, l_off, e, logits (loss_of's outputs)"""
+    lg = pr['logit'].float(); dxy = pr['dxy'].float(); ls = pr['log_sig'].float()
+    keep = (~ign).float()
+    bce = (F.binary_cross_entropy_with_logits(lg, label, reduction='none') * keep).sum() / label.sum().clamp(min=1)
+    p = torch.sigmoid(lg) * keep
+    mu = p.sum((1, 2)); var = (p * (1 - p)).sum((1, 2)).clamp(min=1e-3); n = (label * keep).sum((1, 2))
+    cnt = (0.5 * (n - mu) ** 2 / var + 0.5 * torch.log(2 * torch.pi * var)).mean()
+    l_det = bce + w_count * cnt
+    e = None
+    if pm.any():
+        e = (dxy - off).permute(0, 2, 3, 1)[pm]
+        s_ = ls[pm][:, None]
+        l_off = ((0.5 * (e / s_.exp()) ** 2 + s_).sum(1) * w).sum() / w.sum().clamp(min=1e-6)
+    else:
+        l_off = torch.zeros((), device=dev)
+    return l_det + w_off * l_off, l_det, l_off, e, lg
+
+
 def hold_batches(sim, n, nb, seed):
     H = []
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
@@ -131,7 +154,10 @@ def train_detector(c, out, init=''):
             label, ign, off, pm, w, wmap = det_targets(o, c, T)
         with torch.autocast('cuda', dtype=torch.bfloat16):
             pr = net(o['frames'])
-        loss, l_det, l_off, e, lg = loss_of(pr, label, ign, off, pm, w, wmap, d['w_off'])
+        if d.get('loss', 'focal') == 'bce_count':
+            loss, l_det, l_off, e, lg = bce_count_loss(pr, label, ign, off, pm, w, d['w_off'], d['w_count'])
+        else:
+            loss, l_det, l_off, e, lg = loss_of(pr, label, ign, off, pm, w, wmap, d['w_off'])
         opt.zero_grad(set_to_none=True)
         if torch.isfinite(loss):
             loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step()
