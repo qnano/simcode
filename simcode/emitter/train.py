@@ -30,6 +30,7 @@ import argparse, json, os, time
 import numpy as np, torch
 import torch.nn as nn
 import torch.nn.functional as F
+from simcode.util.optim import make_optimizer
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
 from simcode.layers.blocks import extract_patches
@@ -176,6 +177,8 @@ def parser():
     # values; simulate/batches.TrainingBatches bnoise);
     # '' = the presets' (pass 1) / pass-2 defaults
     ap.add_argument('--bnoise', default='')
+    # optimizer (simcode/util/optim.py): adamw (default, wd 1e-4) | lion (wd 1e-3, betas 0.9 / 0.99; pass a smaller --lr, e.g. / 3-10)
+    ap.add_argument('--opt', default='adamw', choices=('adamw', 'lion'))
     # training ranges 'lo,hi': ON-emitter density (/px^2) and mean on-time (frames); pass 2 '' = the batch defaults (g13: 3,80)
     ap.add_argument('--dens', default=None)
     ap.add_argument('--tau', default=None)
@@ -235,7 +238,7 @@ def train_pass1(a):
     sc5 = bool(a.hold) and os.path.basename(a.hold) == HOLD5_NAME
     tau_r = tuple(float(v) for v in a.tau.split(','))
     dens = tuple(float(v) for v in a.dens.split(',')); med = tuple(float(v) for v in a.med.split(','))
-    opt = torch.optim.AdamW(head.parameters(), lr=a.lr, weight_decay=1e-4)
+    opt = make_optimizer(head.parameters(), a.opt, a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
     t0 = time.time(); acc = {}; IS, GS = [], []
@@ -334,7 +337,7 @@ def train_pass2(a):
     if Hv1: ref['init_v1'] = eval_pattern_hold(det, head, col, Hv1, ilon)
     del det1
     json.dump(ref, open(a.out + '/eval_ref.json', 'w'), indent=1)
-    opt = torch.optim.AdamW(head.parameters(), lr=a.lr, weight_decay=1e-4)
+    opt = make_optimizer(head.parameters(), a.opt, a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
     t0 = time.time(); acc = {}; IS, GS = [], []

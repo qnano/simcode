@@ -26,6 +26,7 @@ usage: CUDA_VISIBLE_DEVICES=1 python -m simcode.detector.train --out runs/det --
 import argparse, json, os, time
 import numpy as np, torch
 import torch.nn.functional as F
+from simcode.util.optim import make_optimizer
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
 from simcode.detector.model import ARCH, Detector, build, is_pass2, n_params
@@ -132,6 +133,8 @@ def parser():
     # values; simulate/batches.TrainingBatches bnoise);
     # '' = the presets' (pass 1) / pass-2 defaults
     ap.add_argument('--bnoise', default='')
+    # optimizer (simcode/util/optim.py): adamw (default, wd 1e-4) | lion (wd 1e-3, betas 0.9 / 0.99; pass a smaller --lr, e.g. / 3-10)
+    ap.add_argument('--opt', default='adamw', choices=('adamw', 'lion'))
     # ('' = the batch defaults) training ranges 'lo,hi': ON-emitter density (/px^2); pass 2 also the mean on-time (frames)
     ap.add_argument('--dens', default='')
     ap.add_argument('--tau', default='')
@@ -193,7 +196,7 @@ def train_pass1(a):
     if a.init:
         net.load_state_dict(torch.load(config.resolve(a.init), map_location=dev, weights_only=False)['model'])
     print('params', n_params(net), flush=True)
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
+    opt = make_optimizer(net.parameters(), a.opt, a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
     log = open(a.out + '/log.jsonl', 'a')
     t0 = time.time(); S = a.size
@@ -249,7 +252,7 @@ def train_pass2(a):
     ev0 = eval_pattern_hold(net, Hd)
     json.dump(dict(pass1_ref=ref, pass2_init=ev0), open(a.out + '/eval_ref.json', 'w'), indent=1)
     print('REF pass-1 detector', json.dumps(ref), '\nINIT pass 2', json.dumps(ev0), flush=True)
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
+    opt = make_optimizer(net.parameters(), a.opt, a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
     t0 = time.time(); S = a.size
