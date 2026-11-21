@@ -94,7 +94,8 @@ def table(out):
                     f"{ru['W_u_nm']:.1f} / {ru['W_z_nm']:.1f} | {ru['W_ratio_z_u']:.2f} | {zt} |")
     # photon-binned pair precision (3 frames apart) of the sigma <= 20 nm rows / the matched DL rows
     rows += ['', 'Pair precision 3 frames apart in photon bins, x / z (nm) (z-score x / z):', '']
-    keys = [k for k in R if k.endswith('(sigma <= 20 nm)') or '(matched to' in k and not k.startswith('SIMCODE')]
+    ref = C.get('ref', 'v2')
+    keys = [k for k in R if k.endswith('(sigma <= 20 nm)') or f'(matched to {ref} sigma <= 20 nm count)' in k]
     bins = [tuple(v['bin']) for v in R[keys[0]]['pair_lag3_bins']] if keys else []
     rows += ['| method | ' + ' | '.join(f'{int(b0)}-{int(b1)}' if b1 is not None else f'>= {int(b0)}' for b0, b1 in bins) + ' |', '|---|' + '---|' * len(bins)]
     for k in keys:
