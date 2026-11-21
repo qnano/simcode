@@ -1,7 +1,7 @@
 """
-Trainer of the pass-1 and pass-2 emitter networks (see --illum). With --emitter_arch dense (2026-11-21), the
-whole simulated window supplies shared features for its matched candidates. Targets and losses are common to both
-architectures. Supply a dense pass-1 --init to warm-start a dense pass-2 model with zero illumination weights.
+Trainer of the pass-1 and pass-2 emitter networks (see --illum). With --emitter_arch dense or dense_frame (2026-11-21), the
+whole simulated window supplies shared features for its matched candidates. All architectures share targets and losses.
+For pass 2, a pass-1 --init of the same architecture warm-starts the model with zero illumination weights.
 
 Common: candidates of a given detector (--detector) on simulated batches (simulate/batches.TrainingBatches), matched one-to-one to
 the ground truth (simulate/targets.match_gt, < 1 px, detector p >= 0.5); losses with the nn-bin weights
@@ -67,7 +67,7 @@ def z_metrics(out, tx, ty, tz, ph):
     return r
 
 
-def load_for_training(ck, illum, ch=96, bf16=True, emitter_arch="patch", head_ch=16):
+def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_ch=16):
     """network to train from checkpoint ck (2D checkpoints get the zero z rows). illum: a pass-2 network; from a pass-1
     checkpoint its illumination weights are zero (it starts exactly at that network), from a pass-2 one it continues"""
     from simcode.config import resolve
@@ -174,9 +174,9 @@ def parser():
     ap.add_argument('--ckpt_every', type=int, default=None)
     ap.add_argument('--w_mr', type=float, default=2.0)
     ap.add_argument('--w_slope', type=float, default=50.0)
-    ap.add_argument('--emitter_arch', choices=('patch', 'dense'), default='patch')
+    ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_frame'), default='patch')
     ap.add_argument('--head_ch', type=int, default=16, help='dense projection and candidate width')
-    ap.add_argument('--ch', type=int, default=96)
+    ap.add_argument('--ch', type=int, help='trunk width (patch/dense: 96, dense_frame encoder: 16)')
     ap.add_argument('--bf16', type=int, default=1)
     # the PSF of the simulator (in-situ calibration json; a comma list = a mixture, simulate/batches.TrainingBatches calib; the
     # PSF-template column follows the batch's calib)
@@ -215,7 +215,8 @@ def main(argv=None):
     if a.check: return check()
     if not a.out or not a.calib: raise SystemExit('--out and --calib are required')
     if a.illum is None: a.illum = infer_illum(a)
-    if a.emitter_arch == "dense" and a.init is None:
+    if a.ch is None: a.ch = 16 if a.emitter_arch == 'dense_frame' else 96
+    if a.emitter_arch != 'patch' and a.init is None:
         a.init = ""  # the shipped patch weights have different convolution shapes
     for k, v in DEFAULTS[a.illum].items():
         if getattr(a, k) is None: setattr(a, k, v)
@@ -229,7 +230,7 @@ def train_pass1(a):
     from simcode.emitter.heldout import default_path, HOLD5_NAME, eval_hold
     from simcode.detector.model import load as load_det
     from simcode.detector.select import select_subpixel
-    hold = default_path(4, a.emitter_arch == 'dense')
+    hold = default_path(4, a.emitter_arch != 'patch')
     if a.hold is None and os.path.isfile(hold): a.hold = hold
     args = dict(vars(a), arch=ARCH, paper=1, bright_tail=','.join(f'{v:g}' for v in BRIGHT_TAIL))
     args.update(z3d=1, z_range_um=list(Z_RANGE_UM), z_unif=Z_UNIF)

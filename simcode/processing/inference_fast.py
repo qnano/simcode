@@ -20,7 +20,8 @@ Queued fixed-size batching (shared by pass 1 and pass 2):
             Pass 1 stores every candidate, including the ones with out=False.
   dense     (2026-11-21) drain one detector batch at a time. The head stream builds and pads one projected feature map per
             window. Pass 1 queues gathered candidate crops across detector batches to fill each head call. The detector can
-            prepare the next batch while these heads run. Compiled trunk and head have separate static input shapes.
+            prepare the next batch while these heads run. For dense_frame the head stream encodes the new physical
+            frames into chunk-local slots before fusion. Encoder, window fusion and head can compile separately.
   outputs   collected on the GPU, post-processed (time centroid, central / inside / own flags) once per chunk,
             copied to the CPU once per chunk
   options   (QueuedFront arguments; simcode.run / run_uncalibrated --compile_emitter, --emitter_precision; 2026-11-20, speed-tune)
@@ -53,7 +54,8 @@ import numpy as np, torch
 import torch.nn.functional as F
 from simcode.psf import TiffMovie
 from simcode.layers.blocks import gather_patches
-from simcode.emitter.model import EmitterNetDense, own_stamp, dense_patch_indices, gather_dense_pixels
+from simcode.emitter.frame_cache import FrameFeatureCache
+from simcode.emitter.model import EmitterNetDense, EmitterNetDenseFrame, own_stamp, dense_patch_indices, gather_dense_pixels
 from simcode.processing.common import region, pattern_frames, CAND_PMIN
 
 T = 6
@@ -276,6 +278,9 @@ class QueuedFront:
         cmode = compile_emitter if self.compiled else 'off'
         self._fwd = {}
         self._window = {nm: h.window_features for nm, h in self.emitters.items() if isinstance(h, EmitterNetDense)}
+        self._frame = {nm: h.encode_frames for nm, h in self.emitters.items() if isinstance(h, EmitterNetDenseFrame)}
+        for nm in self._frame:
+            self._window[nm] = self.emitters[nm].fuse_windows
         # CUDA-graph modes (reduce-overhead, max-autotune): the graphs' output buffers are reused by the next replay -> clone
         cg = _cloned if compile_mode in ('reduce-overhead', 'max-autotune') else (lambda f, step=False: f)
         self._inputs = _batch_inputs
@@ -283,7 +288,10 @@ class QueuedFront:
             for nm, h in self.emitters.items():
                 h._diag_idx(next(h.parameters()).device)   # the device index cache exists before tracing (key = the tensors' device)
                 if nm in self._window:
-                    self._window[nm] = cg(UC.maybe_compile(h.window_features, cmode, **kw), step=True)
+                    if nm in self._frame:
+                        encoder = cg(UC.maybe_compile(h.encode_batch, cmode, **kw), step=True)
+                        self._frame[nm] = functools.partial(h.encode_frames, batch_fn=encoder)
+                    self._window[nm] = cg(UC.maybe_compile(self._window[nm], cmode, **kw), step=True)
                     self._fwd[nm] = cg(UC.maybe_compile(h.forward, cmode, **kw), step=True)
                     continue
                 parts = [cg(UC.maybe_compile(f, cmode, **kw)) for f in (h.inputs, h.trunk, h.readout)]
@@ -321,9 +329,17 @@ class QueuedFront:
                     columns[nm][k].append(o[k][:take].float())
         return _DenseFIFO(batch, emit)
 
-    def _dense_piece(self, frames, nbr, illum, piece, first, det_batch, batch, possible, outs, fifo=None):
+    def _frame_caches(self, frames, starts, det_batch):
+        return {nm: FrameFeatureCache(frames, starts, det_batch, self.emitters[nm].T, encode)
+                for nm, encode in self._frame.items()}
+
+    def _dense_piece(self, frames, nbr, illum, piece, first, det_batch, batch, possible, outs, fifo=None, frame_caches=None):
         """Gather this detector batch before releasing its maps (2026-11-21). Queue pass-1 crops in fifo.
         For pass 2, run the fixed-size heads here to retain the slot within this piece when pruning."""
+        if frame_caches:
+            with _precision_ctx(self.precision):
+                for cache in frame_caches.values():
+                    cache.advance()
         n = len(piece['w'])
         if possible is None:
             batches = range(0, n, batch)
@@ -344,8 +360,10 @@ class QueuedFront:
             return v
 
         with _precision_ctx(self.precision):
-            features = {nm: fn(pad_batch(frames), pad_batch(nbr), pad_batch(illum) if self.emitters[nm].illum else None)
-                        for nm, fn in self._window.items()}
+            features = {}
+            for nm, fn in self._window.items():
+                inputs = frame_caches[nm].windows() if nm in self._frame else frames
+                features[nm] = fn(pad_batch(inputs), pad_batch(nbr), pad_batch(illum) if self.emitters[nm].illum else None)
         pad = (PP // 2,) * 4
         photons = F.pad(frames.contiguous(memory_format=torch.channels_last), pad)
         height, width = photons.shape[-2:]
@@ -457,6 +475,7 @@ class QueuedFront:
             pend.clear()
             npend = 0
 
+        frame_caches = self._frame_caches(frames, starts, det_batch)
         dense_masks = []
         previous_head = None
         # Pass 2 keeps the per-piece slot assignment used by its pruning oracle. Pass 1 stores all rows.
@@ -519,7 +538,7 @@ class QueuedFront:
                     done = ev.rec('head', s_head)
                     for v in (x, nb, il, *piece.values()):
                         if v is not None: v.record_stream(s_head)
-                    cols = self._dense_piece(x, nb, il, piece, bi, det_batch, emitter_batch, mask, outs, fifo)
+                    cols = self._dense_piece(x, nb, il, piece, bi, det_batch, emitter_batch, mask, outs, fifo, frame_caches)
                     if fifo is None:
                         for nm, d in cols.items():
                             for k, v in d.items(): res[nm][k].append(v)

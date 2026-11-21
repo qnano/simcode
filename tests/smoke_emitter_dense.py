@@ -19,7 +19,7 @@ from simcode.emitter import train
 from simcode.simulate.batches import TrainingBatches
 
 
-def smoke(out):
+def smoke(out, arch='dense'):
     out.mkdir(parents=True, exist_ok=True)
     args = dict(ch=[8, 16, 24], stem_ch=4)
     detector = build(args)
@@ -36,7 +36,7 @@ def smoke(out):
     torch.save(dict(model=detector.state_dict(), args=args), path)
     calib = config.resolve('g13/calib_gauss1.3.psf.zip')
     train.main(['--out', str(out), '--calib', calib, '--detector', str(path), '--illum', '0',
-                '--emitter_arch', 'dense', '--steps', '60', '--batch', '2', '--dens', '0.004,0.018',
+                '--emitter_arch', arch, '--steps', '60', '--batch', '2', '--dens', '0.004,0.018',
                 '--lr', '0.0005', '--seed', '8', '--hold', '', '--log_every', '10'])
 
     torch.manual_seed(97)
@@ -49,4 +49,6 @@ def smoke(out):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', required=True, type=Path)
-    smoke(parser.parse_args().out)
+    parser.add_argument('--emitter_arch', choices=('dense', 'dense_frame'), default='dense')
+    args = parser.parse_args()
+    smoke(args.out, args.emitter_arch)

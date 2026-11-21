@@ -69,8 +69,14 @@ class TestDense(unittest.TestCase):
                 for k, v in self.call_dense(loaded).items():
                     self.assertTrue(torch.equal(v, out[k]), k)
 
-    @torch.no_grad()
     def test_interior_is_invariant_to_window_size(self):
+        self.check_window_invariance(EM.EmitterNetDense, 32)
+
+    def test_frame_interior_is_invariant_to_window_size(self):
+        self.check_window_invariance(EM.EmitterNetDenseFrame, 16)
+
+    @torch.no_grad()
+    def check_window_invariance(self, model, ch):
         # Asymmetric embedding, a large background jump and structure outside the crop expose spatial
         # normalization, size-dependent interpolation and strided background-grid phase errors.
         top, left = 23, 37
@@ -98,7 +104,7 @@ class TestDense(unittest.TestCase):
         try:
             torch.backends.cudnn.allow_tf32 = False
             for bf16, illum in product((False, True), repeat=2):
-                net = EM.EmitterNetDense(ch=32, illum=illum, bf16=bf16).cuda().eval()
+                net = model(ch=ch, illum=illum, bf16=bf16).cuda().eval()
                 for layer in [net.out, net.dmap[-1], net.wmap[-1]] + ([net.cin_il] if illum else []):
                     layer.weight.normal_(0, 0.015)
                 small = net.window_features(fs, ns, il_s)
@@ -118,6 +124,58 @@ class TestDense(unittest.TestCase):
                         torch.testing.assert_close(a[k], c[k], atol=0.016 if bf16 else 3e-5, rtol=rtol, msg=k)
         finally:
             torch.backends.cudnn.allow_tf32 = tf32
+
+    @torch.no_grad()
+    def test_cached_frames_match_independent_encoding(self):
+        from simcode.emitter.frame_cache import FrameFeatureCache
+        # Revisit frames after skipping forward; the last batch contains a single repeated window.
+        starts = [0, 3, 6, 18, 9, 3, 6]
+        movie = torch.rand(24, 32, 32, device='cuda') * 100
+        for bf16 in (True, False):
+            net = EM.EmitterNetDenseFrame(bf16=bf16, illum=True).cuda().eval()
+            net.cin_il.weight.normal_(0, 0.02)
+            cache = FrameFeatureCache(movie, starts, 2, 6, net.encode_frames)
+            for i in range(0, len(starts), 2):
+                cache.advance()
+                x = torch.stack([movie[s:s+6] for s in starts[i:i+2]])
+                expected = torch.stack([net.encode_frames(win) for win in x]).flatten(1, 2)
+                self.assertTrue(torch.equal(cache.windows(), expected))
+                il = torch.rand_like(x).repeat(1, 2, 1, 1)
+                nbr = torch.rand_like(x[:, :2])
+                self.assertTrue(torch.equal(net.fuse_windows(cache.windows(), nbr, il), net.window_features(x, nbr, il)))
+        for t, stride in [(6, 3), (3, 1)]:
+            starts = list(range(0, 15, stride))
+            cache = FrameFeatureCache(movie, starts, 3, t, lambda fr: fr[:, None])
+            self.assertEqual(cache.capacity, 2 * stride + t)
+            for i in range(0, len(starts), 3):
+                cache.advance()
+                self.assertTrue(torch.equal(cache.windows(), torch.stack([movie[s:s+t] for s in starts[i:i+3]])))
+
+    def test_frame_training_and_checkpoint(self):
+        from simcode.emitter.train import load_for_training
+        args = dict(emitter_arch='dense_frame', head_ch=16)
+        net = EM.build_emitter(args, False).cuda()
+        with torch.no_grad():
+            net.out.weight.normal_(0, 0.02)
+        calls = []
+        hook = net.frame_in.register_forward_pre_hook(lambda _, args: calls.append(len(args[0])))
+        out = self.call_dense(net)
+        hook.remove()
+        self.assertEqual(calls, [12])  # two independent windows, all B*T frames in a single training call
+        out['lsxy'].mean().backward()
+        for layer in (net.frame_in, net.frame_blocks[-1].c2, net.frame_out, net.fuse, net.fusion_block.c2, net.condition):
+            self.assertGreater(layer.weight.grad.abs().sum().item(), 0)
+        with tempfile.TemporaryDirectory(dir='.') as tmp, torch.no_grad():
+            path = Path(tmp) / 'frame.pt'
+            torch.save(dict(model=net.state_dict(), args=args), path)
+            expected = self.call_dense(net.eval())
+            loaded = EM.load(path)
+            self.assertIs(type(loaded), EM.EmitterNetDenseFrame)
+            for other in (loaded, load_for_training(path, True, **args).eval()):
+                actual = self.call_dense(other)
+                self.assertEqual(expected.keys(), actual.keys())
+                for k in expected:
+                    self.assertTrue(torch.equal(expected[k], actual[k]), k)
 
     @torch.no_grad()
     def test_compact_signed_readout(self):
@@ -183,6 +241,16 @@ class TestDense(unittest.TestCase):
             self.assertTrue(torch.equal(v, expected[k]), k)
 
     @torch.no_grad()
+    def test_frame_static_graphs(self):
+        net = EM.EmitterNetDenseFrame(illum=True).cuda().eval()
+        enc = torch.compile(net.encode_batch, backend='eager', dynamic=False, fullgraph=True)
+        fusion = torch.compile(net.fuse_windows, backend='eager', dynamic=False, fullgraph=True)
+        frames = self.frames.flatten(0, 1)
+        ordered = net.encode_frames(frames, batch_fn=enc).reshape(2, -1, *frames.shape[-2:])
+        il = self.frames.repeat(1, 2, 1, 1)
+        self.assertTrue(torch.equal(fusion(ordered, self.nbr, il), net.window_features(self.frames, self.nbr, il)))
+
+    @torch.no_grad()
     def test_heldout_and_pass2_init(self):
         from simcode.emitter.heldout import _heldout_outputs
         from simcode.emitter.train import load_for_training
@@ -208,9 +276,15 @@ class TestDense(unittest.TestCase):
             for k, value in out.items():
                 torch.testing.assert_close(value, ref[k], rtol=2e-4, atol=2e-4)
 
-    @torch.no_grad()
     def test_pass1_crops_fill_fixed_heads_across_windows(self):
-        net = EM.EmitterNetDense(ch=16, head_ch=8, bf16=False).cuda().eval()
+        self.check_pass1_heads(EM.EmitterNetDense)
+
+    def test_frame_pass1_crops_fill_fixed_heads_across_windows(self):
+        self.check_pass1_heads(EM.EmitterNetDenseFrame)
+
+    @torch.no_grad()
+    def check_pass1_heads(self, model):
+        net = model(ch=16, head_ch=8, bf16=False).cuda().eval()
         net.out.weight.normal_(0, 0.01)
         net.dmap[-1].weight.normal_(0, 0.01)
         front = QueuedFront(PlainPeaks(), {'h': net}, None)
@@ -228,9 +302,15 @@ class TestDense(unittest.TestCase):
         for k, v in r['emitters']['h'].items():
             torch.testing.assert_close(v, ref[k], atol=3e-3, rtol=1e-4)
 
-    @torch.no_grad()
     def test_queue(self):
-        net = EM.EmitterNetDense(ch=16, head_ch=8, illum=True, bf16=False).cuda().eval()
+        self.check_queue(EM.EmitterNetDense)
+
+    def test_frame_queue(self):
+        self.check_queue(EM.EmitterNetDenseFrame)
+
+    @torch.no_grad()
+    def check_queue(self, model):
+        net = model(ch=16, head_ch=8, illum=True, bf16=False).cuda().eval()
         for layer in (net.out, net.dmap[-1], net.cin_il):
             layer.weight.normal_(0, 0.01)
         q = QueuedFront(Peaks(), {'h': net}, None)
@@ -238,10 +318,20 @@ class TestDense(unittest.TestCase):
         frames = torch.rand(18, 24, 24, device='cuda') * 50
         pw = torch.rand(5, 6, 5, device='cuda')
         calls = []
-        hook = net.cin.register_forward_pre_hook(lambda _, args: calls.append(len(args[0])))
+        if model is EM.EmitterNetDenseFrame:
+            frames[:, 0, 0] = torch.arange(len(frames), device=frames.device)
+            def encode(fr):
+                calls.extend(fr[:, 0, 0].tolist())
+                return net.encode_frames(fr)
+            q._frame['h'] = encode
+        else:
+            hook = net.cin.register_forward_pre_hook(lambda _, args: calls.append(len(args[0])))
         r = q.run(frames, starts, 8, pw, det_batch=2, emitter_batch=4)
-        self.assertEqual(calls, [2, 2, 1])
-        hook.remove()
+        if model is EM.EmitterNetDenseFrame:
+            self.assertEqual(calls, list(range(len(frames))))
+        else:
+            self.assertEqual(calls, [2, 2, 1])
+            hook.remove()
         x = torch.stack([frames[s:s+6] for s in starts])
         il = illum_maps(pw, 24, 24)
         c, nbr, _ = EM.detect_candidates(q.detector, x, il, k=8)
@@ -249,7 +339,10 @@ class TestDense(unittest.TestCase):
         for k, v in r['emitters']['h'].items():
             torch.testing.assert_close(v, ref[k], atol=3e-3, rtol=1e-4)
         for pred in (lambda w,x,y: x > 5, lambda w,x,y: x < 0):
+            calls.clear()
             pr = q.run(frames, starts, 8, pw, det_batch=2, emitter_batch=4, possible=pred)
+            if model is EM.EmitterNetDenseFrame:
+                self.assertEqual(calls, list(range(len(frames))))
             ok = pred(r['w'], r['x'], r['y'])
             self.assertTrue(torch.equal(ok, pr['possible']))
             for k, v in r['emitters']['h'].items():

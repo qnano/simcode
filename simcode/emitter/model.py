@@ -1,7 +1,8 @@
 """
 Emitter networks of pass 1 and pass 2, candidate inputs, signed PSF readout and checkpoint reader.
 EmitterNet runs on each patch. EmitterNetDense (2026-11-21, opt-in) shares its four full-resolution residual blocks
-across candidates of a window. In either architecture the pass-2 network adds illumination inputs.
+across candidates of a window. EmitterNetDenseFrame also shares frame features across overlapping windows.
+In each architecture the pass-2 network adds illumination inputs.
 
 Per candidate (detector point, detector/select.py), on a 21 x 21 x T patch at the candidate pixel. NO pixel fit:
   inputs   the T frames (normalised and linear), the window mean, the offset of the detector point (coordinate maps), and two
@@ -267,13 +268,16 @@ class EmitterNetDense(EmitterNet):
     def __init__(self, ch=96, head_ch=16, bf16=True, illum=False):
         super().__init__(ch=head_ch, nblk=0, bf16=bf16)
         self.illum = bool(illum)
+        self._init_window_layers(ch, head_ch)
+        self.condition = nn.Conv2d(head_ch + 1 + self.T + 3, head_ch, 3, padding=1)
+
+    def _init_window_layers(self, ch, head_ch):
         self.cin = nn.Conv2d(2 * self.T + 3, ch, 3, padding=1)
         self.blk = nn.Sequential(*[DenseResBlock(ch, dil) for dil in (1, 2, 1, 2)])
         if self.illum:
             self.cin_il = nn.Conv2d(2 * self.T, ch, 3, padding=1, bias=False)
             nn.init.zeros_(self.cin_il.weight)
         self.project = nn.Conv2d(ch, head_ch, 1)
-        self.condition = nn.Conv2d(head_ch + 1 + self.T + 3, head_ch, 3, padding=1)
 
     def window_features(self, frames, nbr, illum=None):
         """[B,T,H,W] photons -> zero-padded [B,head_ch+1,H+20,W+20] projection and full splat."""
@@ -345,9 +349,79 @@ class EmitterNetDense(EmitterNet):
         return out
 
 
+class EmitterNetDenseFrame(EmitterNetDense):
+    """Encode individual frames once, then mix the ordered six-frame context (2026-11-21).
+    Frame features see photons only. Detector splats, probabilities and optional illumination belong
+    to the window and enter fusion. Both stages use stride one and pixelwise channel normalization.
+    At the default width, the encoder projects 16 channels to eight cached channels (19x19 convolution
+    support, 27x27 including local background). A 1x1 convolution mixes the six ordered feature vectors
+    and detector channels into 32 channels; a residual block expands the spatial support to 31x31.
+    The 16-channel projection and candidate head have the same interface as EmitterNetDense.
+    At 128x128: 233.31 M encoder MAC/frame, 336.59 M fusion MAC/window (342.88 M with illumination)
+    and 6.32 M MAC/candidate. Stride three adds three new frames per window after the first.
+    """
+    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False):
+        super().__init__(ch=ch, head_ch=head_ch, bf16=bf16, illum=illum)
+
+    def _init_window_layers(self, ch, head_ch):
+        self.frame_ch = max(1, ch // 2)
+        fusion_ch = 2 * ch
+        self.frame_in = nn.Conv2d(2, ch, 3, padding=1)
+        self.frame_blocks = nn.Sequential(*[DenseResBlock(ch, dil) for dil in (1, 2, 2)])
+        self.frame_out = nn.Conv2d(ch, self.frame_ch, 1)
+        self.fuse = nn.Conv2d(self.T * self.frame_ch + 2, fusion_ch, 1)
+        if self.illum:
+            self.cin_il = nn.Conv2d(2 * self.T, fusion_ch, 1, bias=False)
+            nn.init.zeros_(self.cin_il.weight)
+        self.fusion_block = DenseResBlock(fusion_ch, 1)
+        self.project = nn.Conv2d(fusion_ch, head_ch, 1)
+
+    def encode_frames(self, frames, batch_fn=None):
+        """[F,H,W] -> [F,K,H,W]. Fixed inference kernel shapes give identical features whether a
+        frame is encoded for one window or for a detector batch. Tail slots contain zeros."""
+        if self.training:
+            return self.encode_batch(frames)
+        encode = batch_fn or self.encode_batch
+        block = 24  # divides the 48/192 new frames of stride-three detector batches of 16/64
+        parts = []
+        for fr in frames.split(block):
+            x = F.pad(fr, (0, 0, 0, 0, 0, block - len(fr))) if len(fr) < block else fr
+            parts.append(encode(x)[:len(fr)])
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    def encode_batch(self, frames):
+        photons = frames[:, None]
+        x = torch.cat([norm_photons(photons), (photons - local_background(photons)) / 100.], 1)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            h = self.frame_in(x.contiguous(memory_format=torch.channels_last))
+            return self.frame_out(self.frame_blocks(F.gelu(h)))
+
+    def fuse_windows(self, ordered, nbr, illum=None):
+        """[B,T*K,H,W], chronological frame-major channels -> padded candidate feature store."""
+        x = torch.cat([ordered, nbr.to(ordered.dtype)], 1).contiguous(memory_format=torch.channels_last)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            h = self.fuse(x)
+            if self.illum:
+                h = h + self.cin_il(illum.contiguous(memory_format=torch.channels_last))
+            features = self.project(self.fusion_block(F.gelu(h)))
+        store = torch.cat([features, nbr[:, :1].to(features.dtype)], 1).contiguous(memory_format=torch.channels_last)
+        return F.pad(store, (self.P // 2,) * 4)
+
+    def window_features(self, frames, nbr, illum=None):
+        """Independent simulated windows: a single batched encoder call shares weights over all B*T frames."""
+        b, t, h, w = frames.shape
+        encoded = self.encode_frames(frames.reshape(b * t, h, w))
+        return self.fuse_windows(encoded.reshape(b, t * self.frame_ch, h, w), nbr, illum)
+
+
 def build_emitter(args, illum):
     arch = args.get('emitter_arch', 'patch')
-    kw = dict(ch=args.get('ch', 96), bf16=bool(args.get('bf16', 1)), illum=illum)
+    ch = args.get('ch')
+    if ch is None:
+        ch = 16 if arch == 'dense_frame' else 96
+    kw = dict(ch=ch, bf16=bool(args.get('bf16', 1)), illum=illum)
+    if arch == 'dense_frame':
+        return EmitterNetDenseFrame(head_ch=args.get('head_ch', 16), **kw)
     if arch == 'dense':
         return EmitterNetDense(head_ch=args.get('head_ch', 16), **kw)
     if arch == 'patch':

@@ -63,6 +63,9 @@ class Pass2Front:
         PF = pattern_frames(pattern, np.arange(l0, l1), X0, Y0, dev)             # [F,5] region coordinates
         k_cand = int(640 * S * S / 64 ** 2)
         x0c, y0c, szc = crop
+        from simcode.emitter.frame_cache import FrameFeatureCache
+        cache = (FrameFeatureCache(frames, starts, batch, T, self.emitter.encode_frames)
+                 if isinstance(self.emitter, EM.EmitterNetDenseFrame) else None)
         rows = []
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]
@@ -72,14 +75,19 @@ class Pass2Front:
             il = IL.illum_maps(PW, S, S)
             c, nbr, lgm = EM.detect_candidates(self.detector, x, il, k=k_cand)
             sync(); timing['detector'] = timing.get('detector', 0) + time.time() - t_
-            if len(c['b']) == 0: continue
             t_ = time.time()
+            if cache is not None:
+                cache.advance()
+            if len(c['b']) == 0: continue
             s5 = torch.sigmoid(c['logit']) >= CAND_PMIN
             b, iy, ix, xs, ys, lg = (c[k][s5] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
             if len(b) == 0: continue
             p = torch.sigmoid(lg)
-            features = (self.emitter.window_features(x, nbr, il)
-                        if isinstance(self.emitter, EM.EmitterNetDense) else None)
+            features = None
+            if cache is not None:
+                features = self.emitter.fuse_windows(cache.windows(), nbr, il)
+            elif isinstance(self.emitter, EM.EmitterNetDense):
+                features = self.emitter.window_features(x, nbr, il)
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)

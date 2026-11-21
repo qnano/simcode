@@ -2,7 +2,8 @@
 
 CUDA event times include window preparation, gathers, the network, output assembly and real queue-tail
 padding. Both pass-1 queues pack candidates across detector batches and return the same pipeline columns.
-Dense window maps live for one detector batch. Detection, calibrated PSF rendering, I/O and transfers are outside the timer.
+Dense window maps live for one detector batch. The frame encoder sees each stride-three chunk once through its cache.
+Detection, calibrated PSF rendering and movie I/O are outside the timer.
 The profile is a separate instrumented replay so event hooks do not affect end-to-end timings.
 """
 import argparse
@@ -12,17 +13,18 @@ from collections import defaultdict
 import torch
 import torch.nn.functional as F
 
-from simcode.emitter.model import EmitterNet, EmitterNetDense, PP
+from simcode.emitter.model import EmitterNet, EmitterNetDense, EmitterNetDenseFrame, PP
 from simcode.processing.inference_fast import QueuedFront
 
 
 OUTPUTS = ('I', 'L', 'C', 'bg', 'lsxy', 'x', 'y', 'z', 'lsz', 'bz')
 
 
-def replay(front, frames, starts, nbr, candidates, density, windows, batch):
+def replay(front, frames, starts, host_starts, nbr, candidates, density, windows, batch):
     n = len(candidates['w'])
     columns = {k: [] for k in OUTPUTS}
     if front._window:
+        caches = front._frame_caches(frames, host_starts, windows)
         fifo = front._dense_fifo(batch, OUTPUTS, {'h': columns})
         dt = torch.arange(6, device=frames.device)
         for first in range(0, len(starts), windows):
@@ -30,7 +32,7 @@ def replay(front, frames, starts, nbr, candidates, density, windows, batch):
             rows = slice(first * density, (first + windows) * density)
             piece = {k: v[rows] for k, v in candidates.items()}
             x = frames[starts[sl, None] + dt]
-            front._dense_piece(x, nbr[sl], None, piece, first, windows, batch, None, OUTPUTS, fifo)
+            front._dense_piece(x, nbr[sl], None, piece, first, windows, batch, None, OUTPUTS, fifo, caches)
         fifo.finish()
     else:
         pad = (PP // 2,) * 4
@@ -65,11 +67,19 @@ def profile(front, run):
 
     before(net, 'gather/setup')
     if front._window:
+        if front._frame:
+            encoder = front._frame['h']
+            def timed_encoder(frames):
+                mark('gather/setup')
+                result = encoder(frames)
+                mark('frame encoder')
+                return result
+            front._frame['h'] = timed_encoder
         trunk = front._window['h']
         def timed_trunk(*args):
             mark('gather/setup')
             result = trunk(*args)
-            mark('window trunk')
+            mark('window fusion' if front._frame else 'window trunk')
             return result
         front._window['h'] = timed_trunk
         before(net.condition, 'condition inputs')
@@ -91,6 +101,8 @@ def profile(front, run):
             handle.remove()
         if front._window:
             front._window['h'] = trunk
+        if front._frame:
+            front._frame['h'] = encoder
     ms = defaultdict(float)
     for (_, a), (name, b) in zip(events, events[1:]):
         ms[name] += a.elapsed_time(b)
@@ -101,24 +113,27 @@ def profile(front, run):
 def benchmark(a):
     torch.manual_seed(215)
     fronts = {name: QueuedFront(None, {'h': net.cuda().eval()}, None) for name, net in
-              [('patch', EmitterNet()), ('dense', EmitterNetDense())]}
+              [('patch', EmitterNet()), ('dense', EmitterNetDense()), ('dense_frame', EmitterNetDenseFrame())]}
     count = a.windows * a.det_batches
-    starts = torch.arange(count, device='cuda') * 3
+    host_starts = range(0, 3 * count, 3)
+    starts = torch.tensor(host_starts, device='cuda')
     frames = torch.rand(3 * count + 3, a.size, a.size, device='cuda') * 100
     nbr = torch.rand(count, 2, a.size, a.size, device='cuda')
     print(torch.cuda.get_device_name(), f'eager bf16, {a.size}x{a.size}, {a.det_batches} batches of {a.windows} windows,'
           f' head batch {a.head_batch}, median of {a.repeats}', flush=True)
-    print('candidates/window  patch_ms/window  dense_ms/window')
+    print('candidates/window  patch_ms/window  dense_ms/window  dense_frame_ms/window')
     for density in a.densities:
         w = torch.arange(count, device='cuda').repeat_interleave(density)
         iy, ix = torch.randint(a.size, (2, len(w)), device='cuda')
         xy = torch.rand(2, len(w), device='cuda') - 0.5
         piece = dict(w=w, iy=iy, ix=ix, x=ix + xy[0], y=iy + xy[1], lg=torch.rand_like(xy[0]))
         def run(front):
-            return replay(front, frames, starts, nbr, piece, density, a.windows, a.head_batch)
+            return replay(front, frames, starts, host_starts, nbr, piece, density, a.windows, a.head_batch)
         times = defaultdict(list)
         for rep in range(1 + a.repeats):
-            for name in (('patch', 'dense') if rep % 2 == 0 else ('dense', 'patch')):
+            names = list(fronts)
+            shift = rep % len(names)
+            for name in names[shift:] + names[:shift]:
                 begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 begin.record()
                 run(fronts[name])
@@ -126,7 +141,7 @@ def benchmark(a):
                 end.synchronize()
                 if rep:
                     times[name].append(begin.elapsed_time(end) / count)
-        print(f"{density:17d} {statistics.median(times['patch']):16.3f} {statistics.median(times['dense']):16.3f}", flush=True)
+        print(f'{density:17d}', *(f'{statistics.median(times[name]):16.3f}' for name in fronts), flush=True)
         if density == a.profile_density:
             for name, front in fronts.items():
                 pieces = profile(front, run)
