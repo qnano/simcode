@@ -3,15 +3,17 @@ Held-out set of the pass-1 emitter-network trainer (critic 29 #6): gate-type sce
 seed 401; heldout5: + rs05p / rs25p, >= 150 photons, the pass-1 detector's candidates), multi-emitter cov_or (crlb_all) per
 target -> projected efficiency (median of (w.e)^2 / w C_or w over chi2_1 median) and Sigma_net calibration along the
 B-profiled phase-gradient directions, nll_I, slope, I_lin / I_gt and |I - I_lin| / I_gt, prior z, per nn bin; prepared once
-(prep), evaluated during training from the stored patches (eval_hold).
+(prep), evaluated during training from the stored patches (eval_hold). For dense networks, --windows also keeps the source
+frames and full neighbour maps for each matched window (2026-11-21), under windows/ by default.
+--eval CHECKPOINT scores a prepared set with the same metrics and photon bands as the trainer.
 usage: python -m simcode.emitter.heldout [--out <file>]           -> simcode_out/emitter_heldout/heldout4.pt
        python -m simcode.emitter.heldout --set 5 [--out <file>]   -> simcode_out/emitter_heldout/heldout5.pt (the set of the model recipe)
 """
-import argparse, os, time
+import argparse, json, os, time
 import numpy as np, torch
 from simcode import config
 from simcode.layers.blocks import extract_patches
-from simcode.emitter.model import PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
+from simcode.emitter.model import EmitterNetDense, own_stamp, PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
 
 dev = 'cuda'
 HOLD = os.path.join('simcode_out', 'emitter_heldout', 'heldout4.pt')      # default file of set 4 (stage 'prep' output; not shipped: 0.2-0.3 GB)
@@ -21,7 +23,12 @@ SC5_SCEN = (('iso', 13000), ('pair2', 5000), ('rs25x', 5000), ('rs05p', 6000), (
 PHB = ((200, 400), (400, 700), (700, 1200), (1200, 2000), (2000, 1e9))
 
 
-def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=HOLD, minph=300):
+def default_path(set_number, windows):
+    path = HOLD5 if set_number == 5 else HOLD
+    return os.path.join(os.path.dirname(path), 'windows', os.path.basename(path)) if windows else path
+
+
+def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=HOLD, minph=300, windows=False):
     """gate-type scenes (own seed), det candidates (p >= 0.2 splat; score >= 0.5 matched to targets on x_det, 1 px),
     stored per matched target: frame patch, offset, PSF column, neighbour patch, GT I, cov_or I-block, the B-profiled
     phase-gradient projection vectors (cov_or metric) and their reference variances, nn, photons, kinetics."""
@@ -39,6 +46,7 @@ def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=
     col = PSFCol(sim)
     H = {}
     for sc, ntarget in scen:
+        context = []
         rec = []; need = ntarget; it = 0; t0 = time.time()
         while need > 0 and it < 400:
             it += 1
@@ -93,12 +101,43 @@ def prep(scen=(('iso', 13000), ('pair2', 5000), ('rs25x', 5000)), seed=401, out=
                                 Ig=G['phot'][gi].cpu(), tx=Gx[gi].cpu(), ty=Gy[gi].cpu(), W=Wv.float().cpu(), vo=vo.float().cpu(),
                                 CI=CI.float().cpu(), nn=nnd[tj].cpu(), ph=ph[gi].cpu(),
                                 on=((G['t0'][gi] < 0) & (G['t1'][gi] > T)).cpu(), sfm=sfm[tj].cpu(), fov=(G['fov'][gi] + 1000 * it).cpu()))
+                if windows:
+                    # Store each matched window once, in simulator-batch groups. Old patch-only sets stay readable.
+                    rows, local = torch.unique(b[cj], return_inverse=True)
+                    context.append(dict(frames=fr[rows].half().cpu(), nbr=nbr[rows].half().cpu(), b=local.cpu(),
+                                        iy=iy[cj].cpu(), ix=ix[cj].cpu(), p=lg[cj].sigmoid().cpu()))
                 need -= len(gi)
             torch.cuda.empty_cache()
         H[sc] = {k: torch.cat([r[k] for r in rec]) for k in rec[0]}
+        if windows:
+            H[sc]['windows'] = context
         print(f'heldout {sc}: {len(H[sc]["Ig"])} matched targets ({time.time() - t0:.0f}s)', flush=True)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     torch.save(H, out)
+
+
+def _heldout_outputs(head, D, chunk):
+    """Evaluate the same stored rows in order. Dense models need the context beyond each stored patch."""
+    if isinstance(head, EmitterNetDense):
+        if 'windows' not in D:
+            raise ValueError('Dense evaluation needs source windows. Prepare this set again with --windows.')
+        start = 0
+        for group in D['windows']:
+            frames = group['frames'].to(dev).float()
+            features = head.window_features(frames, group['nbr'].to(dev).float())
+            for pos in range(0, len(group['b']), chunk):
+                stop = min(pos + chunk, len(group['b']))
+                sl = slice(start + pos, start + stop)
+                b, iy, ix, p = (group[k][pos:stop].to(dev) for k in ('b', 'iy', 'ix', 'p'))
+                off = D['off'][sl].to(dev)
+                st = own_stamp(off, p, iy, ix, *frames.shape[-2:])
+                yield sl, head(head.gather(features, b, iy, ix), D['pt'][sl].to(dev).float(), off, st, D['psf'][sl].to(dev))
+            start += len(group['b'])
+    else:
+        for pos in range(0, len(D['Ig']), chunk):
+            sl = slice(pos, pos + chunk)
+            yield sl, head(D['pt'][sl].to(dev).float(), None, D['off'][sl].to(dev),
+                           D['psf'][sl].to(dev), D['nbr'][sl].to(dev).float())
 
 
 @torch.no_grad()
@@ -108,11 +147,7 @@ def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False):
     R = {}
     for sc, D in H.items():
         outs = {k: [] for k in ('I', 'Ilin', 'Sn', 'px', 'py', 'sp', 'nll')}
-        n = len(D['Ig'])
-        for c0 in range(0, n, chunk):
-            sl = slice(c0, c0 + chunk)
-            pt = D['pt'][sl].to(dev).float(); off = D['off'][sl].to(dev); psf = D['psf'][sl].to(dev)
-            o = head(pt, None, off, psf, D['nbr'][sl].to(dev).float())
+        for sl, o in _heldout_outputs(head, D, chunk):
             zp = torch.stack([D['tx'][sl].to(dev) - D['x'][sl].to(dev) - o['dxy'][:, 0], D['ty'][sl].to(dev) - D['y'][sl].to(dev) - o['dxy'][:, 1]], 1) / o['lsxy'].exp()
             nll, _ = nll_joint(D['Ig'][sl].to(dev), o['I'].float(), o['L'].float(), o['C'].float(), zp)   # given the prior error
             Lf, Cf = o['L'].float(), o['C'].float()
@@ -157,7 +192,15 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--set', type=int, default=4, choices=[4, 5])
     ap.add_argument('--out', default='', help=f'output file (default {HOLD} / {HOLD5}; set 5 must be named {HOLD5_NAME})')
+    ap.add_argument('--windows', action='store_true', help='include full window context for dense evaluation (2026-11-21)')
+    ap.add_argument('--eval', metavar='CHECKPOINT', help='evaluate this checkpoint on the prepared --out set')
     a = ap.parse_args()
-    out = a.out or (HOLD if a.set == 4 else HOLD5)
-    if a.set == 4: prep(out=out)
-    else: prep(SC5_SCEN, out=out, minph=150)
+    out = a.out or default_path(a.set, a.windows)
+    if a.eval:
+        from simcode.emitter.model import load
+        data = torch.load(out, weights_only=False, map_location='cpu')
+        print(json.dumps(eval_hold(load(a.eval), data, band=(200, 2000) if a.set == 5 else (500, 5000), extra=a.set == 5), indent=2))
+    elif a.set == 4:
+        prep(out=out, windows=a.windows)
+    else:
+        prep(SC5_SCEN, out=out, minph=150, windows=a.windows)

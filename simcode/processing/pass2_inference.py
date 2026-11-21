@@ -78,11 +78,13 @@ class Pass2Front:
             b, iy, ix, xs, ys, lg = (c[k][s5] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
             if len(b) == 0: continue
             p = torch.sigmoid(lg)
+            features = (self.emitter.window_features(x, nbr, il)
+                        if isinstance(self.emitter, EM.EmitterNetDense) else None)
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)
                 args = (x, il, b[sl], iy[sl], ix[sl], xs[sl], ys[sl], nbr, p[sl])
-                oh = EM.apply_to_candidates(self.emitter, self.col, *args)
+                oh = EM.apply_to_candidates(self.emitter, self.col, *args, features=features)
                 r = {k: oh[k].float() for k in ('I', 'L', 'C', 'bg', 'x', 'y', 'lsxy', 'x_det', 'y_det')}
                 outs.append(r)
             oh = {k: torch.cat([q[k] for q in outs]) for k in outs[0]}

@@ -29,3 +29,15 @@ def extract_patches(x, b, iy, ix, P=21):
     yy = (iy[:, None] + o[None])[:, :, None].expand(-1, P, P)
     xx = (ix[:, None] + o[None])[:, None, :].expand(-1, P, P)
     return xp[b[:, None, None], :, yy, xx].permute(0, 3, 1, 2)
+
+
+def gather_patches(bufP, rows, iy, ix, P=21):
+    """bufP [N0, C, H + P - 1, W + P - 1] zero-padded by P // 2; rows [n] (index into N0) or [n, C'] (per-channel rows,
+    e.g. frames s0 + t) -> [n, C', P, P]; = layers.blocks.extract_patches on the unpadded buffer"""
+    o = torch.arange(P, device=bufP.device)
+    yy = (iy[:, None] + o[None])[:, None, :, None]
+    xx = (ix[:, None] + o[None])[:, None, None, :]
+    if rows.dim() == 1:
+        C = bufP.shape[1]
+        return bufP[rows[:, None, None, None], torch.arange(C, device=bufP.device)[None, :, None, None], yy, xx]
+    return bufP[rows[:, :, None, None], 0, yy, xx]

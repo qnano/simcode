@@ -1,6 +1,7 @@
 """
-The emitter network of pass 1 and pass 2 (one class, `EmitterNet`; the pass-2 network is the same network with illumination
-inputs), the pieces that feed it on detector candidates, and its checkpoint reader.
+Emitter networks of pass 1 and pass 2, candidate inputs, signed PSF readout and checkpoint reader.
+EmitterNet runs on each patch. EmitterNetDense (2026-11-21, opt-in) shares its four full-resolution residual blocks
+across candidates of a window. In either architecture the pass-2 network adds illumination inputs.
 
 Per candidate (detector point, detector/select.py), on a 21 x 21 x T patch at the candidate pixel. NO pixel fit:
   inputs   the T frames (normalised and linear), the window mean, the offset of the detector point (coordinate maps), and two
@@ -188,22 +189,170 @@ class EmitterNet(nn.Module):
         k = T + nt + 4
         bg = b0 + q[:, k:k + T] * (b0.abs() + 1).sqrt()
         Ilin = (wt.reshape(n, T, -1) * (flat - bg[..., None])).sum(-1)
-        c = (Ilin.clamp(min=0).sum(1, keepdim=True) / T + bg.clamp(min=0).mean(1, keepdim=True) * 9).sqrt().clamp(min=3.0)
-        dI = q[:, :T]
-        ld = q[:, T:2 * T]; od = q[:, 2 * T:T + nt]
-        L = torch.zeros(n, T, T, device=pt.device)
-        ar, t0, t1 = self._diag_idx(pt.device)
-        L[:, ar, ar] = c * torch.exp(ld.clamp(-4, 4)) * 1.5
-        L[:, t0, t1] = c * od
-        I = Ilin + c * dI
-        dxy = 0.5 * torch.tanh(q[:, T + nt:T + nt + 2])
-        lsxy = -4.5 + 5.0 * torch.sigmoid(q[:, T + nt + 2:T + nt + 4])
-        qz = q[:, k + T:k + T + self.NZ]
-        z = qz[:, 0]                                                    # px, relative to the calibration's focal plane
-        lsz = -4.0 + 5.5 * torch.sigmoid(qz[:, 1])                      # log sd of z | x, y (px): 0.018 .. 4.5 px
-        bz = qz[:, 2:4].clamp(-5.0, 5.0)                                # dz / dx, dz / dy of z | x, y
-        Cj = c[:, :, None] * q[:, k + T + self.NZ:k + T + self.NZ + self.NC].reshape(n, T, 2)      # joint covariance block C
-        return dict(I=I, L=L, C=Cj, dxy=dxy, lsxy=lsxy, bg=bg, I_lin=Ilin, w=w, wt=wt, dI=dI, z=z, lsz=lsz, bz=bz)
+        return _emitter_outputs(self, pt, q, bg, Ilin, w, wt)
+
+
+def _emitter_outputs(net, pt, q, bg, Ilin, w, wt):
+    """Common fp32 output parameterization after photon integration (patch and dense emitters)."""
+    n, T = pt.shape[:2]
+    nt = T * (T + 1) // 2
+    k = T + nt + 4
+    c = (Ilin.clamp(min=0).sum(1, keepdim=True) / T + bg.clamp(min=0).mean(1, keepdim=True) * 9).sqrt().clamp(min=3.0)
+    dI = q[:, :T]
+    ld = q[:, T:2 * T]; od = q[:, 2 * T:T + nt]
+    L = torch.zeros(n, T, T, device=pt.device)
+    ar, t0, t1 = net._diag_idx(pt.device)
+    L[:, ar, ar] = c * torch.exp(ld.clamp(-4, 4)) * 1.5
+    L[:, t0, t1] = c * od
+    I = Ilin + c * dI
+    dxy = 0.5 * torch.tanh(q[:, T + nt:T + nt + 2])
+    lsxy = -4.5 + 5.0 * torch.sigmoid(q[:, T + nt + 2:T + nt + 4])
+    qz = q[:, k + T:k + T + net.NZ]
+    z = qz[:, 0]                                                    # px, relative to the calibration's focal plane
+    lsz = -4.0 + 5.5 * torch.sigmoid(qz[:, 1])                      # log sd of z | x, y (px): 0.018 .. 4.5 px
+    bz = qz[:, 2:4].clamp(-5.0, 5.0)                                # dz / dx, dz / dy of z | x, y
+    Cj = c[:, :, None] * q[:, k + T + net.NZ:k + T + net.NZ + net.NC].reshape(n, T, 2)      # joint covariance block C
+    return dict(I=I, L=L, C=Cj, dxy=dxy, lsxy=lsxy, bg=bg, I_lin=Ilin, w=w, wt=wt, dI=dI, z=z, lsz=lsz, bz=bz)
+
+
+class DenseResBlock(nn.Module):
+    """LayerNorm over the channels of each pixel. A wider crop cannot change an interior activation."""
+    def __init__(self, ch, dilation):
+        super().__init__()
+        self.c1 = nn.Conv2d(ch, ch, 3, padding=dilation, dilation=dilation)
+        self.channel_norm = nn.LayerNorm(ch)
+        self.c2 = nn.Conv2d(ch, ch, 3, padding=1)
+
+    def forward(self, x):
+        h = self.c1(F.gelu(x)).permute(0, 2, 3, 1)
+        # Native LayerNorm accumulates in fp32 for bf16 inputs. Avoid autocast promoting the entire window.
+        with torch.autocast('cuda', enabled=False):
+            norm = self.channel_norm
+            h = F.layer_norm(h, norm.normalized_shape, norm.weight.to(h.dtype), norm.bias.to(h.dtype), norm.eps)
+        h = h.permute(0, 3, 1, 2)
+        return x + self.c2(F.gelu(h))
+
+
+def local_background(frames):
+    """Stride-one, per-frame background with radius four (2026-11-21). A 3x3 mean damps single-pixel
+    noise before a 5x5 minimum rejects bright cores. A second 3x3 mean smooths the lower envelope.
+    Pools use only in-frame pixels at the border, so a constant frame stays constant at every edge."""
+    smooth = F.avg_pool2d(frames, 3, stride=1, padding=1, count_include_pad=False)
+    floor = -F.max_pool2d(-smooth, 5, stride=1, padding=2)
+    return F.avg_pool2d(floor, 3, stride=1, padding=1, count_include_pad=False)
+
+
+def dense_patch_indices(b, iy, ix, padded_height, padded_width, offsets):
+    """One index per patch pixel into an NHWC window store, reused across all channels and stores."""
+    start = (b * padded_height + iy) * padded_width + ix
+    return start[:, None, None] + offsets
+
+
+def gather_dense_pixels(store, indices):
+    """NCHW axes, channels-last storage. Select contiguous pixel vectors without replicating window maps."""
+    pixels = store.permute(0, 2, 3, 1).view(-1, store.shape[1])
+    return pixels.index_select(0, indices.flatten()).view(*indices.shape, store.shape[1]).permute(0, 3, 1, 2)
+
+
+class EmitterNetDense(EmitterNet):
+    """Shared full-resolution window CNN (2026-11-21). Local background and pixelwise channel LayerNorm
+    make training on 64x64 windows applicable to interior candidates of arbitrary inference crops.
+    The convolution radius is 11, the background adds 4, and gathering the whole 21x21 patch adds 10.
+    Convolutions use zero padding, as does the patch gather outside the feature map.
+    A 1x1 projection reduces gather bandwidth. The full splat bypasses the CNN so the head sees it
+    and its own stamp in the same coordinates. The candidate keeps its border background and PSF.
+    With ch=96, head_ch=16 the convolutions and linear layers cost 2.78 G MAC/window (64x64, pass 1)
+    plus 6.32 M MAC/candidate, versus 337.47 M/candidate for the patch emitter.
+    """
+    def __init__(self, ch=96, head_ch=16, bf16=True, illum=False):
+        super().__init__(ch=head_ch, nblk=0, bf16=bf16)
+        self.illum = bool(illum)
+        self.cin = nn.Conv2d(2 * self.T + 3, ch, 3, padding=1)
+        self.blk = nn.Sequential(*[DenseResBlock(ch, dil) for dil in (1, 2, 1, 2)])
+        if self.illum:
+            self.cin_il = nn.Conv2d(2 * self.T, ch, 3, padding=1, bias=False)
+            nn.init.zeros_(self.cin_il.weight)
+        self.project = nn.Conv2d(ch, head_ch, 1)
+        self.condition = nn.Conv2d(head_ch + 1 + self.T + 3, head_ch, 3, padding=1)
+
+    def window_features(self, frames, nbr, illum=None):
+        """[B,T,H,W] photons -> zero-padded [B,head_ch+1,H+20,W+20] projection and full splat."""
+        level = local_background(frames)
+        x = torch.cat([norm_photons(frames), norm_photons(frames.mean(1, keepdim=True)),
+                       (frames - level) / 100., nbr], 1)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            h = self.cin(x.contiguous(memory_format=torch.channels_last))
+            if self.illum:
+                h = h + self.cin_il(illum.contiguous(memory_format=torch.channels_last))
+            features = self.project(self.blk(F.gelu(h)))
+        store = torch.cat([features, nbr[:, :1].to(features.dtype)], 1).contiguous(memory_format=torch.channels_last)
+        return F.pad(store, (self.P // 2,) * 4)
+
+    def gather(self, features, b, iy, ix):
+        height, width = features.shape[-2:]
+        axis = torch.arange(self.P, device=b.device)
+        idx = dense_patch_indices(b, iy, ix, height, width, axis[:, None] * width + axis)
+        return gather_dense_pixels(features, idx)
+
+    def forward(self, features, pt, off, stamp, psf=None, *, compact=False):
+        n, _, P, _ = pt.shape
+        border = torch.cat([pt[:, :, 0], pt[:, :, -1], pt[:, :, 1:-1, 0], pt[:, :, 1:-1, -1]], -1)
+        b0 = border.median(-1).values
+        lin = (pt - b0.mean(1)[:, None, None, None]) / 100.
+        dx, dy = self._dxy(off, P, pt.device)
+        cx = (dx / (P // 2)).to(features.dtype).expand(n, P, P)
+        cy = (dy / (P // 2)).to(features.dtype).expand(n, P, P)
+        # Assemble directly in the layout cuDNN consumes. No expanded fp32 coordinate image or second concat.
+        x = torch.cat([features.permute(0, 2, 3, 1), lin.permute(0, 2, 3, 1).to(features.dtype),
+                       cx[..., None], cy[..., None], stamp[..., None].to(features.dtype)], -1).permute(0, 3, 1, 2)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            h = F.gelu(self.condition(x))
+            m1, d1 = F.gelu(self.wmap[0](h)), F.gelu(self.dmap[0](h))
+            sc = torch.cat([norm_photons(b0), off, torch.zeros_like(b0)], 1)
+            hm = self.mlp(torch.cat([self.down(h).flatten(1), sc], 1))
+        if compact:
+            return self.compact_readout(pt, off, psf, b0, m1, d1, hm)
+        return self.readout(pt, off, psf, b0, m1, d1, hm)
+
+    def compact_readout(self, pt, off, psf, b0, m1, d1, hm):
+        """Inference needs integrated photons, so contract maps directly in fp32 (2026-11-21).
+        One small matrix contains the dot products with g and the background-subtracted frames.
+        Its diagonal supplies each frame's own residual. This applies the same PSF projection as readout
+        without materializing D, wt, or the pixelwise weighted-photon product."""
+        n, T, P, _ = pt.shape
+        q = self.out(hm.float())
+        bg_start = T + T * (T + 1) // 2 + 4
+        bg = b0 + q[:, bg_start:bg_start + T] * (b0.abs() + 1).sqrt()
+        if psf is None:
+            dx, dy = self._dxy(off, P, pt.device)
+            g = torch.exp(-0.5 * (dx.square() + dy.square()) / 1.3 ** 2)
+            g = 0.7 * g / g.sum((1, 2), keepdim=True)
+        else:
+            g = psf
+        g = g.flatten(1)[:, None]
+        m = self.wmap[2](m1.float()).flatten(2)
+        d = self.dmap[2](d1.float()).flatten(2)
+        seed = g * m.clamp(-5, 5).exp()
+        left = torch.cat([g, seed, d], 1)
+        right = torch.cat([g, pt.flatten(2) - bg[:, :, None]], 1)
+        dots = torch.bmm(left, right.transpose(1, 2))
+        gg = dots[:, 0, :1]
+        base = dots[:, 1, 1:] / dots[:, 1, :1]
+        residual = dots[:, 2:, 1:].diagonal(dim1=1, dim2=2) - dots[:, 2:, 0] * (dots[:, 0, 1:] / gg)
+        Ilin = base + (g.amax(2) / gg) * residual
+        out = _emitter_outputs(self, pt, q, bg, Ilin, None, None)
+        del out['w'], out['wt']
+        return out
+
+
+def build_emitter(args, illum):
+    arch = args.get('emitter_arch', 'patch')
+    kw = dict(ch=args.get('ch', 96), bf16=bool(args.get('bf16', 1)), illum=illum)
+    if arch == 'dense':
+        return EmitterNetDense(head_ch=args.get('head_ch', 16), **kw)
+    if arch == 'patch':
+        return EmitterNet(**kw)
+    raise ValueError(f'Unknown emitter_arch {arch!r}')
 
 
 def pad_out(sd, head):
@@ -346,19 +495,25 @@ def detect_candidates(det, frames, illum=None, k=640):
     return cc, nbr, lgm
 
 
-def apply_to_candidates(net, col, frames, illum, b, iy, ix, x, y, nbr, p):
+def apply_to_candidates(net, col, frames, illum, b, iy, ix, x, y, nbr, p, features=None):
     """the emitter network on candidates (b, pixel iy / ix, detector point x / y, detector p) of the windows frames [B,T,H,W]:
     patches, neighbour patches of nbr (nbr_map), the PSF template col(offset) (col None: Gaussian template), and for a pass-2
     network (net.illum) the illumination patches of illum [B,2T,H,W] (ignored by a pass-1 network). -> the network outputs
     + x, y (prior position, px), x_det, y_det (the detector point)"""
     off = torch.stack([x - ix.float(), y - iy.float()], 1)
     pt = extract_patches(frames, b, iy, ix)
-    nbp = nbr_patches(nbr, b, iy, ix, x, y, p)
     psf = col(off) if col is not None else None
-    if net.illum:
-        o = net(pt, None, off, psf, nbp, extract_patches(illum, b, iy, ix))
+    if isinstance(net, EmitterNetDense):
+        if features is None:
+            features = net.window_features(frames, nbr, illum)
+        st = own_stamp(off, p.float(), iy, ix, *frames.shape[-2:])
+        o = net(net.gather(features, b, iy, ix), pt, off, st, psf)
     else:
-        o = net(pt, None, off, psf, nbp)
+        nbp = nbr_patches(nbr, b, iy, ix, x, y, p)
+        if net.illum:
+            o = net(pt, None, off, psf, nbp, extract_patches(illum, b, iy, ix))
+        else:
+            o = net(pt, None, off, psf, nbp)
     o['x'] = x + o['dxy'][:, 0]; o['y'] = y + o['dxy'][:, 1]
     o['x_det'] = x; o['y_det'] = y          # detector point
     return o
@@ -379,7 +534,7 @@ def is_pass2(sd):
 
 
 def load(ck):
-    """emitter-network checkpoint (path; relative paths resolved in the models directory) -> EmitterNet in eval mode
+    """emitter-network checkpoint (path; relative paths resolved in the models directory) -> patch or dense emitter in eval mode
     (net.illum: pass 2; net.z3d: False for a 2D checkpoint, whose z outputs are not estimates)"""
     from simcode.config import resolve
     c = torch.load(resolve(ck), map_location=dev, weights_only=False)
@@ -389,7 +544,7 @@ def load(ck):
         return fourpi.load(resolve(ck))[0]
     if EMITTER_ARCH_TAGS.get(a.get('arch', ARCH), a.get('arch', ARCH)) != ARCH:
         raise ValueError(f"{ck}: emitter network arch {a.get('arch')!r} is not supported (only the neighbour-aware {ARCH!r} network)")
-    net = EmitterNet(6, a.get('ch', 96), P=PP, bf16=bool(a.get('bf16', 1)), illum=is_pass2(c['model'])).to(dev)
+    net = build_emitter(a, is_pass2(c['model'])).to(dev)
     net.z3d = is_3d(c['model'])
     net.load_state_dict(pad_out(c['model'], net)); net.eval()
     return net

@@ -80,10 +80,12 @@ class Pass1Front:
             s5 = torch.sigmoid(lg) >= CAND_PMIN                 # stored-candidate cut (processing.common)
             b, iy, ix, xs, ys, lg = (v[s5] for v in (b, iy, ix, xs, ys, lg))
             if len(b) == 0: continue
+            features = (self.emitter.window_features(x, nbr, None)
+                        if isinstance(self.emitter, EM.EmitterNetDense) else None)
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)
-                oh = EM.apply_to_candidates(self.emitter, self.col, x, None, b[sl], iy[sl], ix[sl], xs[sl], ys[sl], nbr=nbr, p=torch.sigmoid(lg[sl]))
+                oh = EM.apply_to_candidates(self.emitter, self.col, x, None, b[sl], iy[sl], ix[sl], xs[sl], ys[sl], nbr=nbr, p=torch.sigmoid(lg[sl]), features=features)
                 outs.append(dict({k: oh[k].float() for k in ('I', 'L', 'C', 'bg', 'x', 'y', 'lsxy')}, **EM.emitter_z(self.emitter, oh)))
             oh = {k: torch.cat([q[k] for q in outs]) for k in outs[0]}
             sync(); timing['head'] = timing.get('head', 0) + time.time() - t_

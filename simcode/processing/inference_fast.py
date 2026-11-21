@@ -18,6 +18,9 @@ Queued fixed-size batching (shared by pass 1 and pass 2):
             its original slot modulo emitter_batch: even at fixed batch shape some GPU kernels round differently in
             different slots. Fill each slot from successive windows and restore row order before the chunk-wide flags.
             Pass 1 stores every candidate, including the ones with out=False.
+  dense     (2026-11-21) drain one detector batch at a time. The head stream builds and pads one projected feature map per
+            window. Pass 1 queues gathered candidate crops across detector batches to fill each head call. The detector can
+            prepare the next batch while these heads run. Compiled trunk and head have separate static input shapes.
   outputs   collected on the GPU, post-processed (time centroid, central / inside / own flags) once per chunk,
             copied to the CPU once per chunk
   options   (QueuedFront arguments; simcode.run / run_uncalibrated --compile_emitter, --emitter_precision; 2026-11-20, speed-tune)
@@ -49,11 +52,14 @@ import contextlib, functools, json, time
 import numpy as np, torch
 import torch.nn.functional as F
 from simcode.psf import TiffMovie
+from simcode.layers.blocks import gather_patches
+from simcode.emitter.model import EmitterNetDense, own_stamp, dense_patch_indices, gather_dense_pixels
 from simcode.processing.common import region, pattern_frames, CAND_PMIN
 
 T = 6
 PP = 21
 THR0 = 0.2
+_HEAD_SHAPES = dict(I=(T,), L=(T, T), C=(T, 2), bg=(T,), lsxy=(2,), bz=(2,))
 from simcode import config as _cfg
 DETECTOR = _cfg.model(_cfg.DETECTOR)
 DETECTOR_PASS2 = _cfg.model(_cfg.DETECTOR_PASS2)
@@ -78,18 +84,6 @@ def nbr_map_padded(logit, b, iy, ix, x, y, lg):
     sp = torch.zeros(B * H * W, device=logit.device)
     sp.index_put_((idx.reshape(-1),), v.reshape(-1), accumulate=True)
     return torch.stack([sp.reshape(B, H, W), torch.sigmoid(logit.float())], 1)
-
-
-def gather_patches(bufP, rows, iy, ix, P=PP):
-    """bufP [N0, C, H + P - 1, W + P - 1] zero-padded by P // 2; rows [n] (index into N0) or [n, C'] (per-channel rows,
-    e.g. frames s0 + t) -> [n, C', P, P]; = layers.blocks.extract_patches on the unpadded buffer"""
-    o = torch.arange(P, device=bufP.device)
-    yy = (iy[:, None] + o[None])[:, None, :, None]
-    xx = (ix[:, None] + o[None])[:, None, None, :]
-    if rows.dim() == 1:
-        C = bufP.shape[1]
-        return bufP[rows[:, None, None, None], torch.arange(C, device=bufP.device)[None, :, None, None], yy, xx]
-    return bufP[rows[:, :, None, None], 0, yy, xx]
 
 
 def illum_patches(PWc, iy, ix, H, W, P=PP):
@@ -222,6 +216,43 @@ def _pass2_possible(starts, l0, own0, own1, crop, X0, Y0, dev):
     return possible
 
 
+class _DenseFIFO:
+    """Carry at most one head batch of candidate crops across detector batches. Allocations and copies
+    stay on the head stream. A full batch arriving at an empty FIFO bypasses its storage."""
+    def __init__(self, batch, emit):
+        self.batch, self.emit = batch, emit
+        self.storage = {}
+        self.count = 0
+
+    def append(self, data):
+        n = len(data['off'])
+        if self.count == 0 and n == self.batch:
+            self.emit(data, n)
+            return
+        if not self.storage:
+            for k, v in data.items():
+                layout = torch.channels_last if v.ndim == 4 else torch.contiguous_format
+                self.storage[k] = torch.empty((self.batch, *v.shape[1:]), device=v.device, dtype=v.dtype,
+                                              memory_format=layout)
+        start = 0
+        while start < n:
+            take = min(self.batch - self.count, n - start)
+            for k, v in data.items():
+                self.storage[k][self.count:self.count + take].copy_(v[start:start + take])
+            self.count += take
+            start += take
+            if self.count == self.batch:
+                self.emit(self.storage, self.count)
+                self.count = 0
+
+    def finish(self):
+        if self.count:
+            for v in self.storage.values():
+                v[self.count:].copy_(v[self.count - 1:self.count])
+            self.emit(self.storage, self.count)
+            self.count = 0
+
+
 class QueuedFront:
     """detector -> GPU queue -> fixed-size emitter-network batches (see the module doc); emitters: dict name -> EmitterNet (a
     pass-2 network, net.illum, also gets the illumination patches; a pass-2 detector, det.illum, the illumination maps).
@@ -244,17 +275,22 @@ class QueuedFront:
         kw = dict(dynamic=False, torch_mode=compile_mode)
         cmode = compile_emitter if self.compiled else 'off'
         self._fwd = {}
+        self._window = {nm: h.window_features for nm, h in self.emitters.items() if isinstance(h, EmitterNetDense)}
         # CUDA-graph modes (reduce-overhead, max-autotune): the graphs' output buffers are reused by the next replay -> clone
         cg = _cloned if compile_mode in ('reduce-overhead', 'max-autotune') else (lambda f, step=False: f)
+        self._inputs = _batch_inputs
         if self.compiled:
             for nm, h in self.emitters.items():
                 h._diag_idx(next(h.parameters()).device)   # the device index cache exists before tracing (key = the tensors' device)
+                if nm in self._window:
+                    self._window[nm] = cg(UC.maybe_compile(h.window_features, cmode, **kw), step=True)
+                    self._fwd[nm] = cg(UC.maybe_compile(h.forward, cmode, **kw), step=True)
+                    continue
                 parts = [cg(UC.maybe_compile(f, cmode, **kw)) for f in (h.inputs, h.trunk, h.readout)]
                 self._fwd[nm] = functools.partial(_forward3, *parts)
-            tm = col.fixed_z() if col is not None else None
-            self._inputs = cg(UC.maybe_compile(functools.partial(_batch_inputs, tmpl=tm or col), cmode, **kw), step=True)
-        else:
-            self._inputs = _batch_inputs
+            if not self._window:
+                tm = col.fixed_z() if col is not None else None
+                self._inputs = cg(UC.maybe_compile(functools.partial(_batch_inputs, tmpl=tm or col), cmode, **kw), step=True)
         self.det_fn = self.detector
         if UC.resolve(compile_detector):
             self.det_fn = UC.maybe_compile(self.detector, compile_detector, **kw)
@@ -269,6 +305,99 @@ class QueuedFront:
                 return fwd(pt, None, off, psf, nbp, ilp)
             return fwd(pt, None, off, psf, nbp)
 
+    def _dense_call(self, nm, features, pt, off, stamp, psf, outs):
+        with _precision_ctx(self.precision):
+            compact = 'wt' not in outs and 'w' not in outs and not torch.backends.cuda.matmul.allow_tf32
+            return self._fwd.get(nm, self.emitters[nm])(features, pt, off, stamp, psf, compact=compact)
+
+    def _dense_fifo(self, batch, outs, columns):
+        def emit(data, take):
+            off = data['off']
+            psf = self.col(off) if self.col is not None else None
+            for nm in self.emitters:
+                o = self._dense_call(nm, data['features', nm], data['pt'], off, data['stamp'], psf, outs)
+                o['x'], o['y'] = data['x'] + o['dxy'][:, 0], data['y'] + o['dxy'][:, 1]
+                for k in outs:
+                    columns[nm][k].append(o[k][:take].float())
+        return _DenseFIFO(batch, emit)
+
+    def _dense_piece(self, frames, nbr, illum, piece, first, det_batch, batch, possible, outs, fifo=None):
+        """Gather this detector batch before releasing its maps (2026-11-21). Queue pass-1 crops in fifo.
+        For pass 2, run the fixed-size heads here to retain the slot within this piece when pruning."""
+        n = len(piece['w'])
+        if possible is None:
+            batches = range(0, n, batch)
+        else:
+            slots = _EmitterSlots(n, batch)
+            slots.append(possible)
+            packed = slots.ready(final=True)
+            batches = torch.from_numpy(packed).to(frames.device, non_blocking=True).unbind()
+        columns = {nm: {k: [] for k in outs} for nm in self.emitters}
+        if not len(batches):
+            if fifo is not None:
+                return
+            return {nm: {k: frames.new_zeros((n, *_HEAD_SHAPES.get(k, ()))) for k in outs} for nm in self.emitters}
+
+        def pad_batch(v):
+            if self.compiled and len(v) < det_batch:
+                return torch.cat([v, v[-1:].expand(det_batch - len(v), *v.shape[1:])])
+            return v
+
+        with _precision_ctx(self.precision):
+            features = {nm: fn(pad_batch(frames), pad_batch(nbr), pad_batch(illum) if self.emitters[nm].illum else None)
+                        for nm, fn in self._window.items()}
+        pad = (PP // 2,) * 4
+        photons = F.pad(frames.contiguous(memory_format=torch.channels_last), pad)
+        height, width = photons.shape[-2:]
+        axis = torch.arange(PP, device=frames.device)
+        offsets = axis[:, None] * width + axis
+        mixed = len(features) < len(self.emitters)
+        neighbors = F.pad(nbr, pad) if mixed else None
+        il_pad = F.pad(illum, pad) if any(h.illum for nm, h in self.emitters.items() if nm not in features) else None
+        for group in batches:
+            if possible is None:
+                take = min(batch, n - group)
+                idx = slice(group, group + batch) if fifo is not None or take == batch else torch.arange(
+                    group, group + batch, device=frames.device).clamp_max(n - 1)
+            else:
+                idx = group
+                take = batch
+            b, iy, ix, x, y, lg = (piece[k][idx] for k in ('w', 'iy', 'ix', 'x', 'y', 'lg'))
+            b = b - first
+            off = torch.stack([x - ix.float(), y - iy.float()], 1)
+            st = own_stamp(off, lg.sigmoid(), iy, ix, *frames.shape[-2:])
+            pixels = dense_patch_indices(b, iy, ix, height, width, offsets)
+            pt = gather_dense_pixels(photons, pixels)
+            if fifo is not None:
+                data = dict(pt=pt, off=off, stamp=st, x=x, y=y)
+                for nm, store in features.items():
+                    data['features', nm] = gather_dense_pixels(store, pixels)
+                fifo.append(data)
+                continue
+            psf = self.col(off) if self.col is not None else None
+            for nm, net in self.emitters.items():
+                if nm in features:
+                    fp = gather_dense_pixels(features[nm], pixels)
+                    o = self._dense_call(nm, fp, pt, off, st, psf, outs)
+                else:
+                    nbp = gather_patches(neighbors, b, iy, ix)
+                    nbp[:, 0] = (nbp[:, 0] - st).clamp_min(0)
+                    ilp = gather_patches(il_pad, b, iy, ix) if net.illum else None
+                    o = self._head_call(nm, pt, off, nbp, ilp, psf)
+                o['x'], o['y'] = x + o['dxy'][:, 0], y + o['dxy'][:, 1]
+                for k in outs:
+                    columns[nm][k].append(o[k][:take].float())
+        if fifo is not None:
+            return
+        inv = None
+        if possible is not None:
+            inv = torch.from_numpy(slots.inverse[0]).to(frames.device, non_blocking=True).clamp_min(0)
+        for d in columns.values():
+            for k, parts in d.items():
+                v = torch.cat(parts)
+                d[k] = v if inv is None else v[inv]
+        return columns
+
     @torch.no_grad()
     def run(self, frames, starts, k_cand, PWall=None, det_batch=64, emitter_batch=1024, streams=True, outs=('I', 'L', 'C', 'bg', 'x', 'y', 'lsxy', 'z', 'lsz', 'bz'),
             ev=None, *, possible=None):
@@ -282,8 +411,8 @@ class QueuedFront:
         nW = len(starts)
         st_t = torch.tensor(starts, device=dev, dtype=torch.long)
         dt = torch.arange(T, device=dev)
-        framesP = F.pad(frames, (h, h, h, h))[:, None]                          # [F,1,S+20,S+20]
-        nbrP = torch.zeros(nW, 2, S + 2 * h, S + 2 * h, device=dev)
+        framesP = None if self._window else F.pad(frames, (h, h, h, h))[:, None]                          # [F,1,S+20,S+20]
+        nbrP = None if self._window else torch.zeros(nW, 2, S + 2 * h, S + 2 * h, device=dev)
         s_det = torch.cuda.Stream() if streams else torch.cuda.current_stream()
         s_head = torch.cuda.Stream() if streams else torch.cuda.current_stream()
         main = torch.cuda.current_stream()
@@ -291,7 +420,7 @@ class QueuedFront:
         Q = {k: [] for k in ('w', 'iy', 'ix', 'x', 'y', 'lg')}
         res = {nm: {k: [] for k in outs} for nm in self.emitters}
         capacity = nW * min(k_cand, S * S)
-        slots = _EmitterSlots(capacity, emitter_batch) if possible is not None and nW else None
+        slots = _EmitterSlots(capacity, emitter_batch) if possible is not None and nW and not self._window else None
         storage = {}                   # pass 2: compact detector metadata, addressed by the slots across detector batches
         allocated = 0
         pend = []
@@ -328,21 +457,31 @@ class QueuedFront:
             pend.clear()
             npend = 0
 
+        dense_masks = []
+        previous_head = None
+        # Pass 2 keeps the per-piece slot assignment used by its pruning oracle. Pass 1 stores all rows.
+        fifo = None
+        if self._window and len(self._window) == len(self.emitters) and PWall is None and possible is None:
+            fifo = self._dense_fifo(emitter_batch, outs, res)
         for bi in range(0, nW, det_batch):
             end = min(bi + det_batch, nW)
             with torch.cuda.stream(s_det):
                 done = ev.rec('detector', s_det)
                 x = frames[st_t[bi:end, None] + dt]
+                il = None
                 with torch.autocast('cuda', dtype=torch.bfloat16):
-                    if self.detector.illum:
+                    if self.detector.illum or (self._window and any(h.illum for h in self.emitters.values())):
                         from simcode.pattern import illumination as IL
-                        dd = self.det_fn(x, IL.illum_maps(PWall[bi:end], S, S))
+                        il = IL.illum_maps(PWall[bi:end], S, S)
+                    if self.detector.illum:
+                        dd = self.det_fn(x, il)
                     else:
                         dd = self.det_fn(x)
                 lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
                 c = select_subpixel(lgm, dd['dxy'].float(), k_cand, p_min=THR0, radius=0.7, fixed_iterations=True)
                 nb = nbr_map_padded(lgm, c['b'], c['iy'], c['ix'], c['x'], c['y'], c['logit'])
-                nbrP[bi:end, :, h:h + S, h:h + S] = nb
+                if nbrP is not None:
+                    nbrP[bi:end, :, h:h + S, h:h + S] = nb
                 valid = torch.isfinite(c['logit']) & (torch.sigmoid(c['logit']) >= CAND_PMIN)
                 if slots is None:
                     sel = torch.nonzero(valid)[:, 0]     # count sync, on the detector stream
@@ -368,8 +507,28 @@ class QueuedFront:
                             storage[k] = buf
                     for k, v in piece.items():
                         storage[k][start:slots.size] = v
+                mask = None
+                if self._window and possible is not None:
+                    ok = possible(piece['w'], piece['x'], piece['y'])
+                    dense_masks.append(ok)
+                    mask = ok.cpu().numpy()
                 done()
-            if slots is not None:
+            if self._window:
+                with torch.cuda.stream(s_head):
+                    s_head.wait_stream(s_det)
+                    done = ev.rec('head', s_head)
+                    for v in (x, nb, il, *piece.values()):
+                        if v is not None: v.record_stream(s_head)
+                    cols = self._dense_piece(x, nb, il, piece, bi, det_batch, emitter_batch, mask, outs, fifo)
+                    if fifo is None:
+                        for nm, d in cols.items():
+                            for k, v in d.items(): res[nm][k].append(v)
+                    for k in Q: Q[k].append(piece[k])
+                    done()
+                    # Two batches in flight: the next detector overlaps this head, but cannot outrun it by a chunk.
+                    if previous_head is not None: s_det.wait_event(previous_head)
+                    previous_head = s_head.record_event()
+            elif slots is not None:
                 drain_slots()
             else:
                 for k in Q: Q[k].append(piece[k])
@@ -385,10 +544,16 @@ class QueuedFront:
             drain_slots(final=True)
         elif npend:
             drain_fifo()
+        if fifo is not None and fifo.count:
+            with torch.cuda.stream(s_head):
+                done = ev.rec('head', s_head)
+                fifo.finish()
+                done()
         main.wait_stream(s_head); main.wait_stream(s_det)
         if slots is None:
             out = {k: torch.cat(v) if v else torch.zeros(0, device=dev) for k, v in Q.items()}
-            if possible is not None: out['possible'] = torch.empty(0, dtype=torch.bool, device=dev)
+            if possible is not None:
+                out['possible'] = torch.cat(dense_masks) if dense_masks else torch.empty(0, dtype=torch.bool, device=dev)
         else:
             out = {k: v[:slots.size] for k, v in storage.items()}
             inv = torch.from_numpy(np.concatenate(slots.inverse)).to(dev, non_blocking=True)
@@ -396,7 +561,6 @@ class QueuedFront:
             inv = inv.clamp_min(0)
         # Preserve the full chunk shape for the reductions and flags. Values at rejected indices are private to pass 2
         # and excluded by 'possible'. No dummy network call is needed when every candidate was ruled out.
-        shapes = dict(I=(T,), L=(T, T), C=(T, 2), bg=(T,), lsxy=(2,), bz=(2,))
         heads = {}
         for nm, columns in res.items():
             heads[nm] = {}
@@ -405,7 +569,7 @@ class QueuedFront:
                     v = torch.cat(parts)
                     heads[nm][k] = v if slots is None else v[inv]
                 else:
-                    heads[nm][k] = torch.zeros((len(out['w']), *shapes.get(k, ())), device=dev)
+                    heads[nm][k] = torch.zeros((len(out['w']), *_HEAD_SHAPES.get(k, ())), device=dev)
         out['emitters'] = heads
         # Q and res own allocations on the worker streams. Their final copies on main must finish before reuse there.
         s_head.wait_stream(main); s_det.wait_stream(main)
