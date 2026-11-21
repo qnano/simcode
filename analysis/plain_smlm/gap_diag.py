@@ -513,9 +513,32 @@ def dedupe(a):
     print('written', a.out, len(T['x']), 'rows')
 
 
+def calib(a):
+    """p calibration on the bench_v2 movies: rows of each table (name=pattern{mv}@p_min, column p) in p bins; precision =
+    the fraction of the bin's rows that are Hungarian TPs (bench matching on all rows >= p_min, no duplicate suppression)"""
+    B = f'{PS}/bench_v2'
+    edges = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.97, 1.01]
+    R = {}
+    for nm, pat, pm in parse_tables(a.tables):
+        cnt = np.zeros(len(edges) - 1); tp = np.zeros(len(edges) - 1)
+        for mv in ['d1_p2500', 'd3_p2500', 'd8_p2500', 'd3_p800', 'd3_p6000']:
+            z = np.load(f'{B}/{mv}.npz'); gt = z['gt']
+            T = sel(load_any(pat.format(mv=mv)), pm)
+            tp_g, fp, pos = match_movie(gt, T, 128)
+            ist = np.zeros(len(T['x']), bool); ist[tp_g[tp_g >= 0]] = True
+            ins = (T['x'] >= 3) & (T['x'] < 125) & (T['y'] >= 3) & (T['y'] < 125)
+            dc = ins.copy(); dc[fp] = False; dc[ist] = False          # rows near don't-care GT: excluded
+            ok = ins & ~dc
+            ix = np.clip(np.digitize(T['p'], edges) - 1, 0, len(edges) - 2)
+            np.add.at(cnt, ix[ok], 1); np.add.at(tp, ix[ok & ist], 1)
+        R[nm] = {f'{edges[i]:.2f}-{edges[i + 1]:.2f}': dict(n=int(cnt[i]), precision=float(tp[i] / cnt[i]) if cnt[i] else None) for i in range(len(cnt))}
+        print(nm, ' '.join(f"{k}:{v['precision']:.2f}({v['n']})" for k, v in R[nm].items() if v['n']), flush=True)
+    json.dump(R, open(a.out, 'w'), indent=1)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=('make', 'iso', 'pairs', 'bench', 'trainstats', 'run_pint', 'dedupe'))
+    ap.add_argument('cmd', choices=('make', 'iso', 'pairs', 'bench', 'trainstats', 'run_pint', 'dedupe', 'calib'))
     ap.add_argument('--r_int', type=float, default=1.0); ap.add_argument('--r_dup', type=float, default=0.0); ap.add_argument('--th', type=float, default=0.4)
     ap.add_argument('--kind', default='iso1'); ap.add_argument('--reps', type=int, default=400); ap.add_argument('--seed', type=int, default=11)
     ap.add_argument('--movie'); ap.add_argument('--tables', nargs='*', default=[]); ap.add_argument('--out')
@@ -523,7 +546,7 @@ def main():
     ap.add_argument('--p_op', default='{}', help='json name -> operating p threshold of the error classes (default: the table p_min)')
     a = ap.parse_args()
     a.p_op = json.loads(a.p_op)
-    dict(make=make, iso=iso, pairs=pairs, bench=bench, trainstats=trainstats, run_pint=run_pint, dedupe=dedupe)[a.cmd](a)
+    dict(make=make, iso=iso, pairs=pairs, bench=bench, trainstats=trainstats, run_pint=run_pint, dedupe=dedupe, calib=calib)[a.cmd](a)
 
 
 if __name__ == '__main__':
