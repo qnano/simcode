@@ -129,7 +129,8 @@ def ruler(Lc, maxframe=40000, lag=3, r_pair=0.7):
 
 def st_real(a):
     ap = argparse.ArgumentParser()
-    ap.add_argument('--tags', default='v3,v2L,v2', help='our models: real_<tag>/locs_plain.hdf5 (missing ones skipped)')
+    ap.add_argument('--tags', default='v3,v2L,v2', help='our models: tag[@p_min] -> real_<tag>/locs_plain.hdf5, rows p >= p_min (default 0.5; '
+                    'the post-processing config tables real_<tag>pp: @0.4); missing ones skipped')
     ap.add_argument('--ref', default='v2', help='reference count = this model\'s sigma <= 20 nm rows (v2: the count of DL_TABLE.md)')
     ap.add_argument('--decode', default=f'{PS}/dl_compare/real/dec_tub3d.npz'); ap.add_argument('--liteloc', default=f'{PS}/dl_compare/real/ll_tub3d.npz')
     o = ap.parse_args(a.rest)
@@ -139,9 +140,10 @@ def st_real(a):
         s = ' '.join(str(x) for x in v); print(s, flush=True); logf.write(s + '\n'); logf.flush()
     nfr = CP.F1 - CP.F0
     full, infos = {}, {}
-    tags = [t for t in o.tags.split(',') if os.path.exists(f'{PS}/real_{t}/locs_plain.hdf5')]
+    spec = dict((t.partition('@')[0], float(t.partition('@')[2] or 0.5)) for t in o.tags.split(','))
+    tags = [t for t in spec if os.path.exists(f'{PS}/real_{t}/locs_plain.hdf5')]
     for tag in tags:
-        O = RE.load_ours(f'{PS}/real_{tag}/locs_plain.hdf5'); O = {k: v[O['p'] >= 0.5] for k, v in O.items()}
+        O = RE.load_ours(f'{PS}/real_{tag}/locs_plain.hdf5'); O = {k: v[O['p'] >= spec[tag]] for k, v in O.items()}
         s20 = CP.sig_nm(O) <= 20.0; s30 = CP.sig_nm(O) <= 30.0
         log(f'{tag}: sigma <= 20 nm {s20.sum()} rows, <= 30 nm {s30.sum()}, all p >= 0.5 {len(O["x"])}')
         full[f'SIMCODE plain {tag} (sigma <= 20 nm)'], dr = RE.drift_correct({k: v[s20] for k, v in O.items()}, RE.NFR, log)
@@ -210,8 +212,9 @@ def table(out):
 
 def _train_h(tag):
     """training wall time (h) of model_<tag> from the last log lines of its detector / emitter runs"""
-    T = f'{PS}/train'; det = {'v2L': 'detector_v2'}.get(tag, f'detector_{tag}'); tot, parts = 0.0, []
-    for nm in (det, f'emitter_{tag}'):
+    T = f'{PS}/train'; base = tag[:-2] if tag.endswith('pp') else tag
+    det = f'detector_{base}' if os.path.exists(f'{T}/detector_{base}/log.jsonl') else 'detector_v2'; tot, parts = 0.0, []
+    for nm in (det, f'emitter_{base}'):
         f = f'{T}/{nm}/log.jsonl'
         if not os.path.exists(f): continue
         last = json.loads(open(f).read().strip().split('\n')[-1]); tot += last['t']; parts.append(f"{last['step'] // 1000}k {nm.split('_')[0]} {last['t']} s")
