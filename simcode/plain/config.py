@@ -12,7 +12,9 @@ Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys o
   sim          overrides of the simulator ranges (simcode/plain/simulate.RANGES)
   detector     training of the detector: steps, batch, size, lr, pct, w_off, seed, min_on, min_phot (centre-frame targets)
   emitter      training of the emitter network: steps, batch, lr, pct, seed, ch, w_mr, w_slope
-  run          processing: p_min (rows), batch (windows per batch), k (max candidates per frame), crop (x0, x1, y0, y1) or null
+  run          processing: p_min (rows), batch (windows per batch), k (max candidates per frame), crop (x0, x1, y0, y1) or null,
+               dedupe_px (same-frame duplicate suppression of the rows: of two rows < dedupe_px px apart the lower p is
+               dropped; 0 = off, the default; the post-processing of analysis/plain_smlm/gap_diag.py: p_min 0.4 + dedupe_px 1.0)
 """
 import copy, json, os
 
@@ -24,7 +26,7 @@ DEFAULTS = dict(
                   ckpt_every=5000, eval_every=2500),
     emitter=dict(steps=40000, batch=16, size=64, lr=5e-4, pct=0.05, seed=1, ch=96, w_mr=2.0, w_slope=50.0, ckpt_every=10000,
                  eval_every=4000),
-    run=dict(p_min=0.5, batch=24, k=1024, crop=None),
+    run=dict(p_min=0.5, batch=24, k=1024, crop=None, dedupe_px=0.0),
 )
 
 

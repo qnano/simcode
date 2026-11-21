@@ -2,7 +2,10 @@
 Processing of a movie with the plain-SMLM networks (simcode/plain/train.py): windows of T = 3 frames [t-1, t, t+1] at every
 frame t (stride 1; at the first / last frame the missing neighbour is the frame itself), detector -> candidates (p >= 0.2
 for the neighbour map) -> emitter network -> ONE row per candidate of frame t with p >= run.p_min. No pattern, no solve:
-the position is the emitter network's position prior (x, y, z | x, y) with its covariance.
+the position is the emitter network's position prior (x, y, z | x, y) with its covariance. run.dedupe_px > 0: same-frame
+duplicate suppression of those rows (dedupe_rows: of two rows < dedupe_px px apart, final x, y, the one with the lower p is
+dropped; one pass); the detector's 0.7 px point-NMS leaves duplicate rows of one emitter at p 0.2 .. 0.5, so a lower p_min
+only pays with it (gap diagnostics 2026-11-21: p_min 0.4 + dedupe_px 1.0 raised the bench Jaccard by 0.01 .. 0.07).
 
 Columns (Dataset.from_columns, n_frames = 1): frame, x, y (px, pixel-centre convention: x = column index), z (px of the
 lateral pixel, the PSF's z: nominal stage z relative to the bead focus for the astigmatic challenge PSF; z_um = z *
@@ -31,7 +34,23 @@ def load_model(d):
 
 
 @torch.no_grad()
-def localize(det, head, col, win, f_idx, p_min, chunk=16384):
+def dedupe_rows(b, x, y, p, r):
+    """keep mask [N] of rows (window b, position x, y px, probability p): a row is dropped if a row of the same window with
+    a higher p (ties: the later index) lies < r px from it (one pass: a dropped row still suppresses); r <= 0: all kept"""
+    keep = torch.ones(len(b), dtype=torch.bool, device=b.device)
+    if r <= 0 or len(b) < 2: return keep
+    pp = p.float() + 1e-7 * torch.arange(len(b), device=b.device, dtype=torch.float32) / max(len(b), 1)
+    for bi in torch.unique(b):
+        ii = torch.nonzero(b == bi)[:, 0]
+        if len(ii) < 2: continue
+        q = torch.stack([x[ii].float(), y[ii].float()], 1)
+        close = torch.cdist(q, q) < r
+        keep[ii[(close & (pp[ii][None, :] > pp[ii][:, None])).any(1)]] = False
+    return keep
+
+
+@torch.no_grad()
+def localize(det, head, col, win, f_idx, p_min, chunk=16384, dedupe_px=0.0):
     """win [B,T,H,W] photoelectrons, f_idx [B] frame of each window -> dict of numpy columns"""
     T = win.shape[1]; tc = T // 2
     cc, nbr, lgm = candidates(det, win)
@@ -53,8 +72,15 @@ def localize(det, head, col, win, f_idx, p_min, chunk=16384):
                     sz=(o['lsz'].exp() ** 2 + (bx * sx) ** 2 + (by * sy) ** 2).sqrt(), cov_xz=bx * sx ** 2, cov_yz=by * sy ** 2,
                     photons=o['I'][:, tc], sphot=SII[:, tc, tc].clamp(min=0).sqrt(), I=o['I'], bg=o['bg'][:, tc], p=p[sl],
                     x_det=x[sl], y_det=y[sl])
-        for k, v in cols.items(): R.setdefault(k, []).append(v.float().cpu().numpy() if k != 'frame' else v.cpu().numpy())
-    return {k: np.concatenate(v) for k, v in R.items()} if R else None
+        if dedupe_px > 0: cols['_b'] = b[sl]
+        for k, v in cols.items(): R.setdefault(k, []).append(v.float().cpu().numpy() if k not in ('frame', '_b') else v.cpu().numpy())
+    if not R: return None
+    R = {k: np.concatenate(v) for k, v in R.items()}
+    if dedupe_px > 0:
+        t = lambda k: torch.from_numpy(R[k])
+        kp = dedupe_rows(t('_b'), t('x'), t('y'), t('p'), dedupe_px).numpy()
+        R = {k: v[kp] for k, v in R.items() if k != '_b'}
+    return R
 
 
 def windows(fr, T):
@@ -79,14 +105,14 @@ def process(c, model, reader, out, frames=None, to_e=None, log=print):
         a0, a1 = int(idx.min()), int(idx.max()) + 1
         raw = reader.read(a0, a1)[idx - a0]
         fr = torch.from_numpy(to_e(raw.astype(np.float32))).to(dev)
-        q = localize(det, head, col, windows(fr, T), torch.arange(s, e, device=dev), r['p_min'])
+        q = localize(det, head, col, windows(fr, T), torch.arange(s, e, device=dev), r['p_min'], dedupe_px=float(r.get('dedupe_px') or 0.0))
         if q is not None: R.append(q)
         if (s - f0) // B % 200 == 0:
             n = sum(len(v['x']) for v in R)
             log(f'frames {s}-{e} / {f1}: {n} rows, {time.time() - t0:.0f} s')
     C = {k: np.concatenate([q[k] for q in R]) for k in R[0]}
     meta = dict(px_nm=c['pixel_nm'], **({'pixel_nm_y': c['pixel_nm_y']} if c.get('pixel_nm_y') else {}), tag='plain_smlm', kind='plain', window_context=T, model=os.path.abspath(model),
-                psf=c['psf'][0], z_unit='px of the lateral pixel; z_um = z * pixel_nm / 1000 (PSF z: nominal stage z)',
+                psf=c['psf'][0], p_min=r['p_min'], dedupe_px=float(r.get('dedupe_px') or 0.0), z_unit='px of the lateral pixel; z_um = z * pixel_nm / 1000 (PSF z: nominal stage z)',
                 image_size=list(reader.shape), frames=[int(f0), int(f1)])
     ds = Dataset.from_columns(C, meta, window=1)
     path = os.path.join(out, 'locs_plain.hdf5')
