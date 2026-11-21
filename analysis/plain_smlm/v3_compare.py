@@ -1,0 +1,199 @@
+"""SIMCODE plain v3 (psf/tub3d_v3.psf.zip) vs v2 vs DECODE / LiteLoc (and the MLE / SMLM baselines) on Tubulin-A647-3D.
+
+  bench   the five bench_v2 movies (bead-spline PSF, the movies of dl_compare/bench/BENCH_DL.md): bench.py evaluate rows of
+          v3 (bench_v3/<movie>_eval.json), v2 (bench_v2), DECODE / LiteLoc (dl_compare/bench) and the MLE, plus the median
+          match offsets (dl_compare/scripts/bench_dl.offsets) -> <out>/BENCH_V3.md
+  real    the real movie with the protocol of dl_compare/scripts/compare.py (its functions, unchanged): frames 10 .. 91923, field
+          2-322 x 2-269 px, DME v2 per method, FRC (500-frame blocks, 5 nm), FRC / pair precision at matched counts (each
+          method's rows by its own predicted lateral sigma to the reference count), pair precision 3 frames apart (also in
+          fixed photon bins), z vs v3 on matched spots, renders with the zoom boxes of eval_v2_sel20; plus the microtubule
+          z ruler on the tables (ruler()) -> <out>/compare_v3.json, V3_TABLE.md, renders_*.png
+usage: python v3_compare.py bench|real --out <dir>"""
+import argparse, json, os, sys, time
+import numpy as np
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
+PS = '/home/jc/simcode2/out/plain_smlm'
+sys.path.insert(0, PS + '/dl_compare/scripts')
+import realeval as RE
+import compare as CP                     # dl_compare/scripts/compare.py (read only)
+import dl_common as L
+
+MOVIES = ['d1_p2500', 'd3_p2500', 'd8_p2500', 'd3_p800', 'd3_p6000']
+LABEL = {'d1_p2500': '0.001 /px, 2500 e- (data-like)', 'd3_p2500': '0.003 /px, 2500 e-', 'd8_p2500': '0.008 /px, 2500 e-',
+         'd3_p800': '0.003 /px, 800 e-', 'd3_p6000': '0.003 /px, 6000 e-'}
+MT_SEGMENTS = '/mnt/data/SMLM_challenge/Tubulin-A647-3D/insitu/mt_main.json'
+
+
+def our_table(path):
+    """our hdf5 table as the dict of bench_dl.offsets (x, y px; z px of the table's pixel_nm = 117.0)"""
+    from simcode.dataset import Dataset
+    F = Dataset.load(path).numpy()
+    return dict(frame=F['frame'].astype(np.int64), x=F['pos'][:, 0], y=F['pos'][:, 1], z=F['pos'][:, 2])
+
+
+def st_bench(a):
+    import bench_dl as BD
+    os.makedirs(a.out, exist_ok=True)
+    rows = ['| movie | method | Jaccard | recall | precision | robust sd x / z (nm) | RMSE lat / ax (nm) | > 60 nm | z-score rms x / z | offset x / y / z (nm) |',
+            '|---|---|---|---|---|---|---|---|---|---|']
+    for mv in MOVIES:
+        gt = np.load(f'{PS}/bench_v2/{mv}.npz')['gt']
+        ent = []
+        for meth, f, locs in (('SIMCODE plain v3', f'{PS}/bench_v3/{mv}_eval.json', f'{PS}/bench_v3/{mv}/locs_plain.hdf5'),
+                              ('SIMCODE plain v2', f'{PS}/bench_v2/{mv}_eval.json', f'{PS}/bench_v2/{mv}/locs_plain.hdf5'),
+                              ('DECODE', f'{PS}/dl_compare/bench/{mv}_decode_eval.json', None),
+                              ('LiteLoc', f'{PS}/dl_compare/bench/{mv}_liteloc_eval.json', None),
+                              ('MLE', f'{PS}/bench_v2/{mv}_mle_eval.json', None)):
+            if not os.path.exists(f): continue
+            r = json.load(open(f))
+            if locs and os.path.exists(locs) and 'dx_nm' not in r:
+                r.update(BD.offsets(gt, our_table(locs)))
+            ent.append((meth, r))
+        for i, (meth, r) in enumerate(ent):
+            off = f"{r['dx_nm']:+.1f} / {r['dy_nm']:+.1f} / {r['dz_nm']:+.1f}" if 'dx_nm' in r else ''
+            rows.append(f"| {LABEL[mv] if i == 0 else ''} | {meth} | {r['jaccard']:.3f} | {r['recall']:.3f} | {r['precision']:.3f} | "
+                        f"{r['rsd_x_nm']:.1f} / {r['rsd_z_nm']:.1f} | {r['rmse_lat_nm']:.1f} / {r['rmse_ax_nm']:.1f} | {100 * r['frac_lat_gt_60nm']:.1f} % | "
+                        f"{r.get('zrms_x', float('nan')):.2f} / {r.get('zrms_z', float('nan')):.2f} | {off} |")
+    open(f'{a.out}/BENCH_V3.md', 'w').write('\n'.join(rows) + '\n')
+    print('\n'.join(rows))
+
+
+def ruler(Lc, maxframe=40000, lag=3, r_pair=0.7):
+    """microtubule z ruler on a localization table (the 33 kept straight segments of the earlier in-situ study, as
+    insitu.py ruler, which fits spots with a PSF): rows of frames < maxframe within 2.5 px of a segment; per segment the
+    perpendicular offset u and z (nm) with the median per 4000-frame block removed; robust sd over the bright half (own
+    photons); repeat precision from the same emitter lag frames later (< r_pair px; lag 3 = independent estimates for the
+    3-frame context windows); W = sqrt(sd^2 - prec^2); medians over the segments and of W_z / W_u"""
+    S = [s for s in json.load(open(MT_SEGMENTS))['segments'] if s['kept']]
+    m0 = Lc['frame'] < maxframe
+    X, Y, Z, F, I = Lc['x'][m0], Lc['y'][m0], Lc['z'][m0] * RE.PX_NM, Lc['frame'][m0], Lc['photons'][m0]
+    PXY = np.array([RE.PX_X, RE.PX_Y])
+    seg = np.full(len(X), -1); U = np.zeros(len(X))
+    for i, s in enumerate(S):
+        c = np.array(s['centre_px']); e = np.array(s['direction']); n = np.array([-e[1], e[0]])
+        r = np.stack([X, Y], 1) - c
+        m = (np.abs(r @ e) < s['length_px'] / 2) & (np.abs(r @ n) < 2.5) & (seg < 0)
+        seg[m] = i
+    k = seg >= 0
+    X, Y, Z, F, I, seg = X[k], Y[k], Z[k], F[k], I[k], seg[k]
+    bright = I > np.quantile(I, 0.5)
+    blk = F // 4000
+    su, sz, pu, pz = [], [], [], []
+    for i, s in enumerate(S):
+        mi = seg == i
+        c = np.array(s['centre_px']) * PXY; e = np.array(s['direction']) * PXY; e = e / np.linalg.norm(e); n = np.array([-e[1], e[0]])
+        u = (np.stack([X, Y], 1) * PXY - c) @ n
+        uu, zz = u.copy(), Z.copy()
+        for b in np.unique(blk[mi]):
+            mb = mi & (blk == b)
+            if mb.sum() >= 5: uu[mb] -= np.median(u[mb]); zz[mb] -= np.median(Z[mb])
+            else: uu[mb] = np.nan
+        mm = mi & bright & np.isfinite(uu) & (np.abs(uu) < 150)
+        if mm.sum() < 30: continue
+        su.append(RE.mad(uu[mm])); sz.append(RE.mad(zz[mm]))
+        ii = np.nonzero(mi & bright & np.isfinite(uu))[0]
+        du, dz = [], []
+        if len(ii):
+            fr = F[ii]; o = np.argsort(fr); ii, fr = ii[o], fr[o]
+            pos = {}
+            for j, f in zip(ii, fr): pos.setdefault(int(f), []).append(j)
+            for j, f in zip(ii, fr):
+                cand = pos.get(int(f) + lag, [])
+                if not cand: continue
+                cand = np.array(cand); dd = np.hypot(X[cand] - X[j], Y[cand] - Y[j]); m_ = dd < r_pair
+                if m_.sum() == 1: q = cand[m_][0]; du.append(u[q] - u[j]); dz.append(Z[q] - Z[j])
+        pu.append(RE.mad(np.array(du)) / np.sqrt(2) if len(du) >= 10 else np.nan)
+        pz.append(RE.mad(np.array(dz)) / np.sqrt(2) if len(dz) >= 10 else np.nan)
+    su, sz, pu, pz = (np.array(v) for v in (su, sz, pu, pz))
+    Wu = np.sqrt(np.clip(su ** 2 - pu ** 2, 0, None)); Wz = np.sqrt(np.clip(sz ** 2 - pz ** 2, 0, None))
+    ok = np.isfinite(Wu) & np.isfinite(Wz) & (Wu > 0)
+    return dict(n_segments=int(len(su)), n_rows=int(len(X)), sd_u_nm=float(np.median(su)), sd_z_nm=float(np.median(sz)),
+                prec_u_nm=float(np.nanmedian(pu)), prec_z_nm=float(np.nanmedian(pz)), W_u_nm=float(np.median(Wu[ok])),
+                W_z_nm=float(np.median(Wz[ok])), W_ratio_z_u=float(np.median(Wz[ok] / Wu[ok])), n_W=int(ok.sum()))
+
+
+def st_real(a):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--v3', default=f'{PS}/real_v3/locs_plain.hdf5'); ap.add_argument('--v2', default=f'{PS}/real_v2/locs_plain.hdf5')
+    ap.add_argument('--decode', default=f'{PS}/dl_compare/real/dec_tub3d.npz'); ap.add_argument('--liteloc', default=f'{PS}/dl_compare/real/ll_tub3d.npz')
+    o = ap.parse_args(a.rest)
+    os.makedirs(a.out, exist_ok=True)
+    logf = open(a.out + '/compare_v3.log', 'a')
+    def log(*v):
+        s = ' '.join(str(x) for x in v); print(s, flush=True); logf.write(s + '\n'); logf.flush()
+    nfr = CP.F1 - CP.F0
+    full, infos = {}, {}
+    for tag, path in (('v3', o.v3), ('v2', o.v2)):
+        O = RE.load_ours(path); O = {k: v[O['p'] >= 0.5] for k, v in O.items()}
+        s20 = CP.sig_nm(O) <= 20.0; s30 = CP.sig_nm(O) <= 30.0
+        log(f'{tag}: sigma <= 20 nm {s20.sum()} rows, <= 30 nm {s30.sum()}, all p >= 0.5 {len(O["x"])}')
+        full[f'SIMCODE plain {tag} (sigma <= 20 nm)'], dr = RE.drift_correct({k: v[s20] for k, v in O.items()}, RE.NFR, log)
+        Oa = dict(O); f = Oa['frame']                       # all rows: the drift of the sigma <= 20 nm rows (as compare.py)
+        Oa['x'] = Oa['x'] - dr[f, 0]; Oa['y'] = Oa['y'] - dr[f, 1]; Oa['z'] = Oa['z'] - dr[f, 2]
+        full[f'SIMCODE plain {tag} (all)'] = Oa
+        full[f'SIMCODE plain {tag} (sigma <= 30 nm)'] = {k: v[s30] for k, v in Oa.items()}
+    for nm, path in (('DECODE', o.decode), ('LiteLoc', o.liteloc)):
+        D, infos[nm] = CP.load_dl(path)
+        log(f'{nm}: {len(D["x"])} rows'); full[nm], _ = RE.drift_correct(D, RE.NFR, log)
+    S = RE.load_smlm(); log(f'SMLM: {len(S["x"])} rows'); full['SMLM (MLE spline)'], _ = RE.drift_correct(S, RE.NFR, log)
+    M = {nm: CP.crop(v) for nm, v in full.items()}
+    ref = 'SIMCODE plain v3 (sigma <= 20 nm)'; n_ref = len(M[ref]['x'])
+    sel = {}
+    for nm in ('DECODE', 'LiteLoc', 'SIMCODE plain v2 (all)'):
+        lab = nm.replace(' (all)', '')
+        if len(M[nm]['x']) > n_ref:
+            sel[f'{lab} (matched to v3 sigma <= 20 nm)'], th = CP.select_count(M[nm], n_ref); log(f'{lab} matched to v3 sigma <= 20 nm: own sigma <= {th:.1f} nm')
+    for nm in ('DECODE', 'LiteLoc'):
+        sel[f'SIMCODE plain v3 (matched to {nm} count)'], th = CP.select_count(M['SIMCODE plain v3 (all)'], len(M[nm]['x']))
+        log(f'v3 matched to {nm} count: sigma <= {th:.1f} nm')
+    M.update(sel)
+    R = {}
+    for nm, Lc in M.items():
+        t0 = time.time(); R[nm] = CP.metrics(Lc, nfr); R[nm]['ruler'] = ruler(Lc)
+        p3 = R[nm]['pair_lag3']; ru = R[nm]['ruler']
+        log(nm, json.dumps(dict(per_frame=round(R[nm]['per_frame'], 1), frc=round(R[nm]['frc_nm'], 1), pair3_x=round(p3['x_nm'], 1), pair3_z=round(p3['z_nm'], 1),
+                                ruler_W=round(ru['W_ratio_z_u'], 2), ruler_prec_z=round(ru['prec_z_nm'], 1), t=round(time.time() - t0))))
+        json.dump(dict(frames=[CP.F0, CP.F1], field_px=CP.FIELD, infos=infos, results=R), open(a.out + '/compare_v3.json', 'w'), indent=1, default=float)
+    zc = {nm: CP.z_vs(M[nm], M['SIMCODE plain v3 (all)']) for nm in ('SIMCODE plain v2 (all)', 'DECODE', 'LiteLoc', 'SMLM (MLE spline)')}
+    log('z vs v3', json.dumps(zc))
+    json.dump(dict(frames=[CP.F0, CP.F1], field_px=CP.FIELD, infos=infos, results=R, z_vs_v3=zc), open(a.out + '/compare_v3.json', 'w'), indent=1, default=float)
+    table(a.out)
+    boxes = json.load(open(CP.BOXES))
+    import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
+    names = [n for n in ['SIMCODE plain v3 (sigma <= 20 nm)', 'SIMCODE plain v2 (sigma <= 20 nm)', 'DECODE (matched to v3 sigma <= 20 nm)',
+                         'LiteLoc (matched to v3 sigma <= 20 nm)', 'DECODE', 'SMLM (MLE spline)'] if n in M]
+    fig, ax = plt.subplots(len(boxes), len(names), figsize=(2.6 * len(names), 2.7 * len(boxes)), squeeze=False)
+    for i, b in enumerate(boxes):
+        for k, nm in enumerate(names):
+            A = ax[i, k]; A.imshow(RE.render(M[nm], b, px_nm=8.0)); A.axis('off')
+            if i == 0: A.set_title(nm.replace(' (', '\n('), fontsize=7)
+    fig.tight_layout(); fig.savefig(a.out + '/renders_zoom.png', dpi=170); plt.close(fig)
+    log('written', a.out)
+
+
+def table(out):
+    C = json.load(open(out + '/compare_v3.json')); R = C['results']
+    rows = ['| method | rows / frame | FRC (nm) | pair 3 frames apart x / z (nm) | z-score x / z (pairs, 1500-2500 ph) | ruler prec_z (nm) | ruler W_u / W_z (nm) | ruler W_z / W_u | z vs v3: slope / offset / sd (nm) |',
+            '|---|---|---|---|---|---|---|---|---|']
+    zc = C.get('z_vs_v3', {})
+    for nm, r in R.items():
+        p3 = r['pair_lag3']; ru = r['ruler']
+        b = [v for v in r['pair_lag3_bins'] if v['bin'][0] == 1500]
+        zs = f"{b[0]['zscore_x']:.2f} / {b[0]['zscore_z']:.2f}" if b and 'zscore_x' in b[0] else ''
+        zv = zc.get(nm)
+        zt = f"{zv['slope_vs_ours']:.3f} / {zv['median_offset_nm']:+.0f} / {zv['robust_sd_nm']:.0f}" if zv else ''
+        rows.append(f"| {nm} | {r['per_frame']:.1f} | {r['frc_nm']:.1f} | {p3['x_nm']:.1f} / {p3['z_nm']:.1f} | {zs} | {ru['prec_z_nm']:.1f} | "
+                    f"{ru['W_u_nm']:.1f} / {ru['W_z_nm']:.1f} | {ru['W_ratio_z_u']:.2f} | {zt} |")
+    open(out + '/V3_TABLE.md', 'w').write('\n'.join(rows) + '\n')
+    print('\n'.join(rows))
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument('step'); ap.add_argument('--out', required=True)
+    a, rest = ap.parse_known_args(); a.rest = rest
+    from simcode.util.proctitle import set_title; set_title('plain-v3cmp')
+    globals()['st_' + a.step](a)
+
+
+if __name__ == '__main__':
+    main()
