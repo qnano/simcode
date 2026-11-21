@@ -286,6 +286,7 @@ def train_emitter(c, out, detector, init=''):
     os.makedirs(out, exist_ok=True)
     halo = e.get('halo', 0)
     args = dict(arch=EM_ARCH, emitter_arch=e.get('arch', 'patch'), halo=halo, T=T, ch=e['ch'], bf16=1,
+                head_ch=e.get('head_ch', 16), head_blocks=e.get('head_blocks', 0),
                 z3d=1, plain=1, config=c, detector=os.path.abspath(detector), init=init)
     torch.manual_seed(e['seed'])
     sim = make_sim(c, e['size'], halo)
@@ -347,14 +348,17 @@ def main(argv=None):
     ap.add_argument('--halo', type=int, help='simulated context on each side of the supervised square')
     ap.add_argument('--size', type=int, help='side of the supervised square')
     ap.add_argument('--ch', type=int, help='emitter trunk width')
+    ap.add_argument('--head_ch', type=int, help='dense projection and candidate width')
+    ap.add_argument('--head_blocks', type=int, help='candidate residual blocks after the dense conditioning conv')
     ap.add_argument('--steps', type=int, default=None, help='override of the config steps (smoke runs)')
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
-    if a.net == 'detector' and (a.emitter_arch is not None or a.ch is not None):
-        ap.error('--emitter_arch and --ch apply to the emitter')
+    if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks)):
+        ap.error('--emitter_arch, --ch, --head_ch and --head_blocks apply to the emitter')
     if a.net == 'emitter' and a.norm is not None:
         ap.error('--norm applies to the detector')
-    for key, val in dict(arch=a.emitter_arch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt, ch=a.ch).items():
+    for key, val in dict(arch=a.emitter_arch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
+                         ch=a.ch, head_ch=a.head_ch, head_blocks=a.head_blocks).items():
         if val is not None:
             c[a.net][key] = val
     if a.steps is not None:

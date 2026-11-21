@@ -55,7 +55,7 @@ def detector_profile(det, frames):
 
 @torch.no_grad()
 def benchmark(batches, densities, windows, repeats, calib, streams=True, norms=('group',),
-              architectures=('patch', 'dense', 'dense_frame', 'dense_det')):
+              architectures=('patch', 'dense', 'dense_frame', 'dense_det'), head_ch=16, head_blocks=0):
     torch.manual_seed(307)
     detectors = {}
     for norm in norms:
@@ -66,11 +66,13 @@ def benchmark(batches, densities, windows, repeats, calib, streams=True, norms=(
     frames = torch.rand(windows * 3 + 3, 128, 128, device='cuda') * 100
     starts = list(range(0, 3 * windows, 3))
     col = PSFCol(Simulator(calib, H=32, W=32, T=6, device='cuda'))
-    heads = {a: build_emitter({'emitter_arch': a}, False).cuda().eval() for a in architectures}
+    heads = {a: build_emitter(dict(emitter_arch=a, head_ch=head_ch, head_blocks=head_blocks), False).cuda().eval()
+             for a in architectures}
     fronts = {(norm, arch): QueuedFront(det, {'h': head}, col)
               for norm, det in detectors.items() for arch, head in heads.items()}
     print(torch.cuda.get_device_name(), f'eager bf16, {windows} windows, 128x128, head batch 4096, '
-          f'{repeats} timed replays after warm-up, norms={norms}, streams={streams}, PSF={calib}', flush=True)
+          f'{repeats} timed replays after warm-up, norms={norms}, streams={streams}, PSF={calib}, '
+          f'head_ch={head_ch}, head_blocks={head_blocks}', flush=True)
     for batch in batches:
         x = torch.stack([frames[s:s+6] for s in starts[:batch]])
         for norm, det in detectors.items():
@@ -110,6 +112,8 @@ if __name__ == '__main__':
     ap.add_argument('--det-batches', nargs='+', type=int, default=[16, 64])
     ap.add_argument('--densities', nargs='+', type=int, default=[100, 300, 500])
     ap.add_argument('--windows', type=int, default=128)
+    ap.add_argument('--head_ch', type=int, default=16)
+    ap.add_argument('--head_blocks', type=int, default=0)
     ap.add_argument('--repeats', type=int, default=2)
     ap.add_argument('--calib', default='models/m1809/calib_1809_2_psf_v4_axis.psf.zip')
     ap.add_argument('--serial', action='store_true', help='measure detector/head service times without stream contention')
@@ -120,4 +124,4 @@ if __name__ == '__main__':
     if min(*a.det_batches, *a.densities, a.repeats) < 1 or a.windows < max(a.det_batches):
         ap.error('positive counts and at least one full detector batch are required')
     benchmark(a.det_batches, a.densities, a.windows, a.repeats, a.calib, streams=not a.serial,
-              norms=a.norm, architectures=a.architectures)
+              norms=a.norm, architectures=a.architectures, head_ch=a.head_ch, head_blocks=a.head_blocks)

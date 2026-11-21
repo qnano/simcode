@@ -1,5 +1,7 @@
 """Dense sharing, checkpoint compatibility and queue boundaries (2026-11-21)."""
+import subprocess
 import tempfile
+import types
 import unittest
 from itertools import product
 from pathlib import Path
@@ -45,10 +47,36 @@ class TestDense(unittest.TestCase):
         self.assertTrue(torch.equal(crop, explicit))
         return net(crop, self.pt, self.off, self.pt[:, 0] / 50)
 
+    @torch.no_grad()
+    def test_default_head_matches_committed_dense(self):
+        root = Path(__file__).resolve().parents[1]
+        path = 'simcode/emitter/model.py'
+        src = subprocess.check_output(['git', '-c', f'safe.directory={root.as_posix()}', '-C', str(root),
+                                       'show', f'2439b66:{path}'])
+        legacy = types.ModuleType('legacy_dense')
+        exec(compile(src, path, 'exec'), legacy.__dict__)
+        torch.manual_seed(123)
+        ref = legacy.EmitterNetDense().cuda().eval()
+        for depth in ({}, {'head_blocks': 0}):
+            torch.manual_seed(123)
+            net = EM.EmitterNetDense(**depth).cuda().eval()
+            self.assertEqual(ref.state_dict().keys(), net.state_dict().keys())
+            for key, value in ref.state_dict().items():
+                self.assertTrue(torch.equal(value, net.state_dict()[key]), key)
+        # Exercise feature-dependent outputs with a populated legacy checkpoint.
+        for layer in (ref.out, ref.wmap[-1], ref.dmap[-1]):
+            layer.weight.normal_(0, 0.02)
+        with tempfile.TemporaryDirectory(dir='.') as tmp:
+            ck = Path(tmp) / 'legacy.pt'
+            torch.save(dict(model=ref.state_dict(), args=dict(emitter_arch='dense')), ck)
+            actual = self.call_dense(EM.load(ck))
+        for key, value in self.call_dense(ref).items():
+            self.assertTrue(torch.equal(actual[key], value), key)
+
     def test_shapes_gradients_and_checkpoint(self):
         ref = EM.EmitterNet(ch=16).cuda()(self.pt, None, self.off, None, self.pt[:, :2])
-        for illum in (False, True):
-            args = dict(emitter_arch='dense', ch=24, head_ch=8)
+        for illum, depth in product((False, True), (0, 2)):
+            args = dict(emitter_arch='dense', ch=24, head_ch=8, head_blocks=depth)
             net = EM.build_emitter(args, illum).cuda()
             with torch.no_grad():
                 net.out.weight.normal_(0, 0.02)  # zero-init readout initially blocks feature gradients
@@ -59,7 +87,10 @@ class TestDense(unittest.TestCase):
                 self.assertEqual(out[k].shape, ref[k].shape)
                 self.assertEqual(out[k].dtype, ref[k].dtype)
             (out['lsxy'].mean() + out['wt'].mean()).backward()
-            for layer in [net.cin, net.blk[-1].c2, net.project, net.condition, net.out] + ([net.cin_il] if illum else []):
+            layers = [net.cin, net.blk[-1].c2, net.project, net.condition, net.out]
+            layers.extend(block.c2 for block in net.head_blocks)
+            self.assertEqual(len(net.head_blocks), depth)
+            for layer in layers + ([net.cin_il] if illum else []):
                 self.assertGreater(layer.weight.grad.abs().sum().item(), 0)
             with tempfile.TemporaryDirectory(dir='.') as tmp:
                 path = Path(tmp) / 'dense.pt'

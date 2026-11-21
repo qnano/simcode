@@ -267,11 +267,15 @@ class EmitterNetDense(EmitterNet):
     With ch=96, head_ch=16 the convolutions and linear layers cost 2.78 G MAC/window (64x64, pass 1)
     plus 6.32 M MAC/candidate, versus 337.47 M/candidate for the patch emitter.
     """
-    def __init__(self, ch=96, head_ch=16, bf16=True, illum=False, T=6):
+    def __init__(self, ch=96, head_ch=16, bf16=True, illum=False, T=6, head_blocks=0):
+        if head_ch < 1 or head_blocks < 0:
+            raise ValueError('head_ch must be positive and head_blocks must be nonnegative')
         super().__init__(T=T, ch=head_ch, nblk=0, bf16=bf16)
         self.illum = bool(illum)
         self._init_window_layers(ch, head_ch)
         self.condition = nn.Conv2d(head_ch + 1 + self.T + 3, head_ch, 3, padding=1)
+        # Zero blocks gives the original conditioning-only head and checkpoint layout.
+        self.head_blocks = nn.Sequential(*[DenseResBlock(head_ch, 1 + i % 2) for i in range(head_blocks)])
 
     def _init_window_layers(self, ch, head_ch):
         self.cin = nn.Conv2d(2 * self.T + 3, ch, 3, padding=1)
@@ -312,7 +316,7 @@ class EmitterNetDense(EmitterNet):
         x = torch.cat([features.permute(0, 2, 3, 1), lin.permute(0, 2, 3, 1).to(features.dtype),
                        cx[..., None], cy[..., None], stamp[..., None].to(features.dtype)], -1).permute(0, 3, 1, 2)
         with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
-            h = F.gelu(self.condition(x))
+            h = self.head_blocks(F.gelu(self.condition(x)))
             m1, d1 = F.gelu(self.wmap[0](h)), F.gelu(self.dmap[0](h))
             sc = torch.cat([norm_photons(b0), off, torch.zeros_like(b0)], 1)
             hm = self.mlp(torch.cat([self.down(h).flatten(1), sc], 1))
@@ -362,8 +366,8 @@ class EmitterNetDenseFrame(EmitterNetDense):
     At 128x128: 233.31 M encoder MAC/frame, 336.59 M fusion MAC/window (342.88 M with illumination)
     and 6.32 M MAC/candidate. Stride three adds three new frames per window after the first.
     """
-    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, T=6):
-        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum)
+    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, T=6, head_blocks=0):
+        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum, head_blocks=head_blocks)
 
     def _init_window_layers(self, ch, head_ch):
         self.frame_ch = max(1, ch // 2)
@@ -425,9 +429,9 @@ class EmitterNetDenseDet(EmitterNetDense):
     At 128x128 with 48 detector channels and width 16, this adds 96.21 M MAC/window in pass 1,
     plus 6.324 M MAC/candidate. Detector GroupNorm and the downsampling grid affect crop sensitivity.
     """
-    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, det_ch=48, T=6):
+    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, det_ch=48, T=6, head_blocks=0):
         self.det_ch = det_ch
-        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum)
+        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum, head_blocks=head_blocks)
 
     def _init_window_layers(self, ch, head_ch):
         self.cin = nn.Conv2d(self.det_ch + 2 * self.T + 3, ch, 1)
@@ -459,14 +463,15 @@ def build_emitter(args, illum):
     if ch is None:
         ch = 16 if arch in ('dense_frame', 'dense_det') else 96
     kw = dict(T=int(args.get('T', 6)), ch=ch, bf16=bool(args.get('bf16', 1)), illum=illum)
-    if arch == 'dense_det':
-        return EmitterNetDenseDet(head_ch=args.get('head_ch', 16), det_ch=args.get('det_ch', 48), **kw)
-    if arch == 'dense_frame':
-        return EmitterNetDenseFrame(head_ch=args.get('head_ch', 16), **kw)
-    if arch == 'dense':
-        return EmitterNetDense(head_ch=args.get('head_ch', 16), **kw)
     if arch == 'patch':
         return EmitterNet(**kw)
+    kw.update(head_ch=args.get('head_ch', 16), head_blocks=args.get('head_blocks', 0))
+    if arch == 'dense_det':
+        return EmitterNetDenseDet(det_ch=args.get('det_ch', 48), **kw)
+    if arch == 'dense_frame':
+        return EmitterNetDenseFrame(**kw)
+    if arch == 'dense':
+        return EmitterNetDense(**kw)
     raise ValueError(f'Unknown emitter_arch {arch!r}')
 
 
