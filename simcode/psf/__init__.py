@@ -334,7 +334,11 @@ def fourpi_psf(state, device=None, roisize=None, zmode=None):
     if 'bot' in arms:          # SIMCODE in-situ state: {'top' | 'bot': {NA, n_med, apod, saf, pupil_phase, pupil_amp}}
         s = dict(state)
         s['arms'] = {nm: {k: v for k, v in (arms.get(src) or {}).items() if k != 'n_med'} for nm, src in (('top', 'top'), ('bottom', 'bot'))}
-    p = FourPiPSF.from_state(s, device=device, roisize=roisize)
+    if s.get('polarization') is not None:     # private detection polarisation model (simcode/psf/fourpi_polarization.py)
+        from simcode.psf.fourpi_polarization import PolarizedFourPiPSF
+        p = PolarizedFourPiPSF.from_state(s, device=device, roisize=roisize)
+    else:
+        p = FourPiPSF.from_state(s, device=device, roisize=roisize)
     if zmode is not None:
         p = ZMode(p, zmode)
     if 'bot' in arms:
