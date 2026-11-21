@@ -208,6 +208,56 @@ def table(out):
     print('\n'.join(rows))
 
 
+def _train_h(tag):
+    """training wall time (h) of model_<tag> from the last log lines of its detector / emitter runs"""
+    T = f'{PS}/train'; det = {'v2L': 'detector_v2'}.get(tag, f'detector_{tag}'); tot, parts = 0.0, []
+    for nm in (det, f'emitter_{tag}'):
+        f = f'{T}/{nm}/log.jsonl'
+        if not os.path.exists(f): continue
+        last = json.loads(open(f).read().strip().split('\n')[-1]); tot += last['t']; parts.append(f"{last['step'] // 1000}k {nm.split('_')[0]} {last['t']} s")
+    return tot / 3600, parts
+
+
+def st_dlrows(a):
+    """our rows in the columns of dl_compare/eval/DL_TABLE.md, appended to it between markers (replaced on a rerun):
+    FRC at matched count = the model's rows selected by its own sigma to the v2 sigma <= 20 nm count (the count of the DL rows)"""
+    C = json.load(open(a.out + '/compare_v3.json')); R = C['results']
+    lines = ['<!-- v3_compare rows -->', '', f'Rows added by analysis/plain_smlm/v3_compare.py ({a.out}; the same protocol, recomputed for every method listed there):', '',
+             '| method | rows / frame | FRC (nm) | FRC at matched count (nm) | pair 3 frames apart x / z (nm) | same, at matched count | z-score x / z (pairs, 1500-2500 ph) | sim Jaccard / sd x / z (data-like) | sim z-score rms x / z | training | ruler W_z / W_u (prec_z nm) |',
+             '|---|---|---|---|---|---|---|---|---|---|---|']
+    def zs(r):
+        b = [v for v in r['pair_lag3_bins'] if v['bin'][0] == 1500]
+        return f"{b[0]['zscore_x']:.2f} / {b[0]['zscore_z']:.2f}" if b and 'zscore_x' in b[0] else ''
+    ref = C.get('z_ref', 'SIMCODE plain v2 (all)').split(' (')[0].split()[-1]
+    for nm, r in R.items():
+        if '(matched' in nm and not nm.startswith('SIMCODE'): continue
+        if nm.startswith('SIMCODE') and '(matched to' in nm: continue
+        tag = nm.split()[2] if nm.startswith('SIMCODE') else None
+        m = None
+        if nm.startswith('SIMCODE') and nm.endswith('(sigma <= 20 nm)'):
+            m = R.get(f'SIMCODE plain {tag} (matched to {ref} sigma <= 20 nm count)')
+        elif not nm.startswith('SIMCODE'):
+            m = R.get(f'{nm} (matched to {ref} sigma <= 20 nm count)')
+        p3 = r['pair_lag3']; ru = r['ruler']
+        mt = f"{m['frc_nm']:.1f} ({m['per_frame']:.1f} / frame)" if m else ('(reference count)' if tag == ref and nm.endswith('20 nm)') else '')
+        mp = f"{m['pair_lag3']['x_nm']:.1f} / {m['pair_lag3']['z_nm']:.1f}" if m else ''
+        b, tr = '', ''
+        if tag and nm.endswith('20 nm)'):
+            f = f'{PS}/bench_{tag}/d1_p2500_eval.json'
+            if os.path.exists(f):
+                e = json.load(open(f)); b = f"{e['jaccard']:.3f} / {e['rsd_x_nm']:.1f} / {e['rsd_z_nm']:.1f} | {e['zrms_x']:.2f} / {e['zrms_z']:.2f}"
+            h, parts = _train_h(tag); tr = f"{h:.1f} h ({', '.join(parts)})"
+        lines.append(f"| {nm} | {r['per_frame']:.1f} | {r['frc_nm']:.1f} | {mt} | {p3['x_nm']:.1f} / {p3['z_nm']:.1f} | {mp} | {zs(r)} | {b if b else ' | '} | {tr} | "
+                     f"{ru['W_ratio_z_u']:.2f} ({ru['prec_z_nm']:.1f}) |")
+    lines += ['', '<!-- /v3_compare rows -->']
+    f = f'{PS}/dl_compare/eval/DL_TABLE.md'
+    txt = open(f).read()
+    if '<!-- v3_compare rows -->' in txt:
+        txt = txt[:txt.index('<!-- v3_compare rows -->')] + txt[txt.index('<!-- /v3_compare rows -->') + len('<!-- /v3_compare rows -->'):].lstrip('\n')
+    open(f, 'w').write(txt.rstrip('\n') + '\n\n' + '\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('step'); ap.add_argument('--out', required=True)
     a, rest = ap.parse_known_args(); a.rest = rest
