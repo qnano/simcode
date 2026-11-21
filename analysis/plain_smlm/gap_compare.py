@@ -111,7 +111,7 @@ def table(out):
 def st_dlrows(a):
     C = json.load(open(a.out + '/compare_gap.json')); R = C['results']; ref = C['ref']
     bench, train = kv(a.bench), kv(a.train)
-    lines = ['<!-- gap_compare rows -->', '', f'Rows added by analysis/plain_smlm/gap_compare.py ({a.out}; the same protocol, recomputed for every method listed there; '
+    lines = [f'<!-- {a.marker} -->', '', f'Rows added by analysis/plain_smlm/gap_compare.py ({a.out}; the same protocol, recomputed for every method listed there; '
              'pp = run.p_min 0.4 + run.dedupe_px 1.0, the post-processing of the gap diagnostics, gap/GAP_TABLES.md):', '',
              '| method | rows / frame | FRC (nm) | FRC at matched count (nm) | pair 3 frames apart x / z (nm) | same, at matched count | z-score x / z (pairs, 1500-2500 ph) | sim Jaccard / sd x / z (data-like) | sim z-score rms x / z | training | ruler W_z / W_u (prec_z nm) |',
              '|---|---|---|---|---|---|---|---|---|---|---|']
@@ -135,11 +135,11 @@ def st_dlrows(a):
             tr = train.get(tag, '')
         lines.append(f"| {nm} | {r['per_frame']:.1f} | {r['frc_nm']:.1f} | {mt} | {p3['x_nm']:.1f} / {p3['z_nm']:.1f} | {mp} | {zs(r)} | {b} | {tr} | "
                      f"{ru['W_ratio_z_u']:.2f} ({ru['prec_z_nm']:.1f}) |")
-    lines += ['', '<!-- /gap_compare rows -->']
+    lines += ['', f'<!-- /{a.marker} -->']
     f = f'{PS}/dl_compare/eval/DL_TABLE.md'
     txt = open(f).read()
-    if '<!-- gap_compare rows -->' in txt:
-        txt = txt[:txt.index('<!-- gap_compare rows -->')] + txt[txt.index('<!-- /gap_compare rows -->') + len('<!-- /gap_compare rows -->'):].lstrip('\n')
+    if f'<!-- {a.marker} -->' in txt:
+        txt = txt[:txt.index(f'<!-- {a.marker} -->')] + txt[txt.index(f'<!-- /{a.marker} -->') + len(f'<!-- /{a.marker} -->'):].lstrip('\n')
     open(f, 'w').write(txt.rstrip('\n') + '\n\n' + '\n'.join(lines) + '\n')
     print('\n'.join(lines))
 
@@ -148,6 +148,7 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument('step', choices=('real', 'dlrows', 'table')); ap.add_argument('--out', required=True)
     ap.add_argument('--models', nargs='*'); ap.add_argument('--ref', default='v2')
     ap.add_argument('--decode', default=f'{PS}/dl_compare/real/dec_tub3d.npz'); ap.add_argument('--liteloc', default=f'{PS}/dl_compare/real/ll_tub3d.npz')
+    ap.add_argument('--marker', default='gap_compare rows', help='dlrows: the DL_TABLE.md marker pair of this block')
     ap.add_argument('--bench', nargs='*'); ap.add_argument('--train', nargs='*')
     a = ap.parse_args()
     from simcode.util.proctitle import set_title; set_title('plain-gapcmp')
