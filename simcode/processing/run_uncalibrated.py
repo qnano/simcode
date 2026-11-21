@@ -70,7 +70,7 @@ def build_parser():
     ap.add_argument('--cal_pass2', default=config.CAL_SIM_PASS2)
     ap.add_argument('--chunk_list', default='')         # explicit chunk starts, e.g. '12000,60000' (default: all)
     ap.add_argument('--det_batch', type=int, default=64)
-    ap.add_argument('--emitter_batch', type=int, default=1024)
+    ap.add_argument('--emitter_batch', type=int, default=4096)     # 2026-11-20: 4096 (was 1024; bit-identical outputs on the RTX 3090, out/speed_v4)
     ap.add_argument('--solve_batch', type=int, default=16384)
     # inference options of the fast fronts (2026-11-20, speed-tune; processing/inference_fast.py module doc 'options')
     ap.add_argument('--compile_emitter', default=COMPILE_EMITTER, choices=('auto', 'on', 'off'),

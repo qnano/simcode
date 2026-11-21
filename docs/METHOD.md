@@ -56,8 +56,13 @@ p ≥ 0.63 inside the crop whose reported precision is 12 nm or better in both a
 
 The fast path is the default. Its outputs match the reference path to rounding (`tests/test_fast_paths.py`).
 
-- **Queued batching.** The detector runs on 64 windows at a time. Candidates go into a GPU queue, and the head drains it in
-  fixed batches of 4096 on 2 CUDA streams.
+- **Queued batching.** The detector runs on 64 windows at a time. Candidates go into a GPU queue, and the emitter network
+  drains it in fixed batches of 4096 on 2 CUDA streams.
+- **Compiled emitter network** (`--compile_emitter auto`, 2026-11-20). With Triton available (Linux), the batch input assembly
+  with the PSF templates, the network inputs, the bf16 trunk and the fp32 read-out are compiled as separate static-shape graphs:
+  the emitter network runs 1.9 × faster, pass 1 + pass 2 of a 0.5 nM chunk 1.56 × (RTX 3090), with results as close to an fp32
+  network as the eager bf16 network (`processing/inference_fast.py`, `out/speed_v4`). `--compile_emitter off` is the eager
+  path; `--emitter_precision fp16 | tf32 | fp32` are opt-in (bf16 = as trained).
 - **Exact solve restructuring.** The pattern solve avoids batched bmm, uses reduced normal equations and one triangular
   solve, and computes the covariance only for the returned rows.
 - **Compiled LM step.** `torch.compile` of the LM step is used when available.

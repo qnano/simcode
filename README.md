@@ -88,7 +88,9 @@ What every run does (= the paper's settings; the options that switched these wer
 - the kinetic model: every row is fitted with and without on/off kinetics, the two fits are averaged by their posterior
   weights (BIC penalty 2 ln 6 for the 2 kinetic parameters)
 - stored-candidate cut p ≥ 0.3 (`simcode/processing/common.CAND_PMIN`)
-- the fast code path, with a compiled solve step when available
+- the fast code path, with a compiled solve step and (`--compile_emitter auto`, since 2026-11-20) a compiled emitter network
+  when torch.compile works (Linux + Triton); `--compile_emitter off` = the eager path, `--emitter_precision bf16` (as
+  trained; fp16 / tf32 / fp32 opt-in)
 - the output region: `--crop x0,y0,size` (px); default the whole frame (square sensors; else the largest top-left square);
   the paper datasets carry their crop (5,5,110) in `models.json` `_production`
 - four tables in the torch_psf Dataset format (CSV / Picasso: exports of the loaded Dataset): `locs_p1_net`, `locs_p1_solve`,

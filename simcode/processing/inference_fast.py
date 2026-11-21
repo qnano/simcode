@@ -8,7 +8,8 @@ Queued fixed-size batching (shared by pass 1 and pass 2):
             boolean compaction needed; invalid entries carry p = 0) -> the p >= CAND_PMIN candidates (one index compaction per
             detector batch) are appended to a GPU queue of (window index, pixel, sub-pixel point, logit); the chunk's frames
             and neighbour maps stay on the GPU (zero-padded once per chunk), so a queue entry needs no patch storage
-  head      drains the queue in fixed batches of `emitter_batch` (default 1024; the last one padded by repeating the last
+  head      drains the queue in fixed batches of `emitter_batch` (default here 1024, pipeline default 4096 since 2026-11-20:
+            the same outputs bit for bit on the RTX 3090, 4 % faster eager, 6 % compiled; the last one padded by repeating the last
             entry) -> static shapes; patches are gathered from the padded chunk buffers (identical values to layers.blocks.extract_patches);
             pass 2's illumination patches are evaluated analytically per candidate (= illumination.illum_maps + zero padding)
   streams   detector and head on two CUDA streams (the head of batch k overlaps the detector of batch k+1; the only host
@@ -24,9 +25,17 @@ Queued fixed-size batching (shared by pass 1 and pass 2):
             (EmitterNet.readout), each its own graph (no graph breaks; CUDA-graph modes clone the outputs). The pieces stay separate on purpose: torch.compile of the WHOLE forward changes the intensities far beyond the
             bf16 noise (real 0.5 nM batches: I up to 105 ph from the fp32 reference vs 4.4 ph for the eager bf16 network; the
             earlier finding 'I up to 275 ph'); compiled as separate graphs the compiled network is as close to the fp32 reference as the
-            eager one (I rms 0.37 vs 0.42 ph, max 3.8 vs 4.4 ph; out/speed_v4/tune). compile_mode: torch.compile mode of the pieces.
+            eager one (I rms 0.37 vs 0.42 ph, max 3.8 vs 4.4 ph; out/speed_v4/tune). Real 1809/2 chunk (6000 frames, RTX 3090,
+            out/speed_v4/tune_table.md): emitter-network GPU time 23.1 -> 12.1 s (pass 1), 15.0 -> 7.9 s (pass 2), pass 1 + 2
+            49.1 -> 31.5 s with emitter_batch 4096; vs the fp32 network the compiled one is as close as the eager bf16 one (I rms 0.35
+            vs 0.40 ph, x 0.13 vs 0.16 nm, pass-2 solve x 0.15 vs 0.14 nm rms on the selected rows). Not faster there:
+            reduce-overhead (CUDA graphs: the GPU is already busy, 35.3 s), max-autotune (-no-cudagraphs) (34.1 / 32.4 s, minutes of
+            autotuning), cudnn.benchmark, channels_last; the compiled detector (31.3 s) changes the candidate list (bf16 rounding of
+            the logits at the threshold), so it stays opt-in. compile_mode: torch.compile mode of the pieces.
             precision of the trunk: 'bf16' (autocast as trained, default), 'fp16' (autocast), 'tf32', 'fp32' (no autocast;
-            tf32 / fp32 set the TF32 flags around the network call only). compile_detector: torch.compile of the detector (off).
+            tf32 / fp32 set the TF32 flags around the network call only). Same chunk, vs fp32: bf16 I rms 0.40 ph (max 11.6), x 0.16
+            nm, solve x 0.14 nm; fp16 I 0.045 ph, x 0.019 nm, solve x 0.05 nm at the bf16 speed (compiled 33.0 s); tf32 0.036 ph,
+            1.35 x slower; fp32 1.9 x slower. compile_detector: torch.compile of the detector (off).
 Pattern solve (the explicit intensity-domain solve; not "pass 2"): simcode/solve/solve_fast.solve_emitters_fast over the whole chunk
 in batches of `solve_batch` rows (default 16384).
 Timing keys: read, detector, head, solve (GPU busy time per stage from CUDA events; with streams the stage sums can exceed
