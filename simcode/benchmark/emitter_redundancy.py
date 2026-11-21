@@ -6,7 +6,7 @@ Count every selected patch including its zero-padded border. Both designs see si
 import argparse
 import torch
 
-from simcode.detector.model import load
+from simcode.detector.model import crop_arguments, load
 from simcode.detector.select import select_subpixel
 from simcode.emitter.model import NBR_PMIN, PP
 from simcode.io.movie import open_movie
@@ -14,7 +14,7 @@ from simcode.processing.common import CAND_PMIN, chunk_read_plan, load_calib
 
 
 @torch.inference_mode()
-def report(det, frames, batch):
+def report(det, frames, batch, origin=(0, 0)):
     windows = frames.unfold(0, 6, 3).movedim(-1, 1)
     S = frames.shape[-1]
     total = 0
@@ -22,7 +22,7 @@ def report(det, frames, batch):
     for start in range(0, len(windows), batch):
         x = windows[start:start + batch].contiguous()
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            d = det(x)
+            d = det(x, **crop_arguments(det, origin))
         c = select_subpixel(d['logit'].float(), d['dxy'].float(), int(640 * S**2 / 64**2),
                             p_min=NBR_PMIN, fixed_iterations=True)
         n = int((c['logit'].sigmoid() >= CAND_PMIN).sum())
@@ -54,4 +54,4 @@ if __name__ == '__main__':
         cal = load_calib(a.calib)
         data = (data - torch.as_tensor(cal['offset'][y:y+size, x:x+size], device='cuda')) * cal['gain']
     det, _ = load(a.detector)
-    report(det, data, a.det_batch)
+    report(det, data, a.det_batch, origin=(x, y))

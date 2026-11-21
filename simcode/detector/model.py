@@ -11,6 +11,12 @@ illum = True (pass 2): the illumination pattern estimated after pass 1 as input 
   the stem's first conv gets 2 extra input channels per frame (frame_t, cos_t, sin_t), so it can demodulate frame t with its
   own illumination, and the fusion conv gets the 2T illumination maps (cin_il). Trained from a pass-1 detector with these
   extra weights zero (detector.train), i.e. starting exactly at the pass-1 detector.
+With norm='pixel' (2026-11-21), each residual block normalizes only its channel vector.
+origin=(movie_x, movie_y) aligns the two strided convolutions to the sensor grid. Replicate padding
+on both sides is removed before candidate selection, so offsets and illumination retain crop coordinates.
+Along either axis a classifier output depends on 97 input pixels. For output phases 0..3 the left
+halos are 50,51,48,49 and the right halos are 46,45,48,47 (bilinear upsampling, align_corners=False).
+A bare 64x64 training window therefore includes boundary context at every output.
 Candidate selection: detector/select.py.
 
 Checkpoints ({'model': state dict, 'args': training arguments, 'step'}) are read by load(): pass 1 or pass 2 follows from
@@ -20,6 +26,8 @@ args carry the tag arch = ARCH.
 init_T(net, sd): a T-frame detector from a 6-frame state dict (the input conv's per-frame slots summed: on T identical
 frames ... the start equals the 6-frame detector on a window of 6 copies of the frame when T = 1).
 """
+from functools import partial
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -29,22 +37,24 @@ ARCH = 'detector'       # architecture tag of the checkpoints trained since 2026
 
 
 class Detector(nn.Module):
-    def __init__(self, T=6, ch=(48, 96, 160), stem_ch=16, illum=False, dxy_range=1.5):
+    def __init__(self, T=6, ch=(48, 96, 160), stem_ch=16, illum=False, dxy_range=1.5, norm='group'):
         super().__init__()
         self.T, self.illum, self.dxy_range = T, bool(illum), dxy_range
+        self.norm = norm
+        block = partial(ResBlock, norm=norm)
         c0, c1, c2 = ch
         self.stem = nn.Sequential(nn.Conv2d(1, stem_ch, 3, padding=1), nn.GELU(),
                                   nn.Conv2d(stem_ch, stem_ch, 3, padding=1), nn.GELU())
         self.cin = nn.Conv2d(T * stem_ch + 1, c0, 3, padding=1)
-        self.e0 = nn.Sequential(ResBlock(c0), ResBlock(c0))
+        self.e0 = nn.Sequential(block(c0), block(c0))
         self.d1 = nn.Conv2d(c0, c1, 3, stride=2, padding=1)
-        self.e1 = nn.Sequential(ResBlock(c1), ResBlock(c1))
+        self.e1 = nn.Sequential(block(c1), block(c1))
         self.d2 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
-        self.e2 = nn.Sequential(ResBlock(c2, 1), ResBlock(c2, 2))
+        self.e2 = nn.Sequential(block(c2, 1), block(c2, 2))
         self.u1 = nn.Conv2d(c2, c1, 1)
-        self.r1 = ResBlock(c1)
+        self.r1 = block(c1)
         self.u0 = nn.Conv2d(c1, c0, 1)
-        self.r0 = ResBlock(c0)
+        self.r0 = block(c0)
         self.head = nn.Sequential(nn.Conv2d(c0, c0, 3, padding=1), nn.GELU(), nn.Conv2d(c0, 4, 1))
         nn.init.constant_(self.head[-1].bias, 0.0)
         with torch.no_grad():
@@ -66,16 +76,17 @@ class Detector(nn.Module):
         own['cin_il.weight'] = torch.zeros_like(own['cin_il.weight'])
         self.load_state_dict(own)
 
-    def forward(self, frames, illum=None, *, return_features=False):
+    def forward(self, frames, illum=None, *, return_features=False, origin=(0, 0)):
         """frames [B,T,H,W] photons, illum [B,2T,H,W] (pass 2 only; pattern.illumination.illum_maps) -> dict logit [B,H,W],
         dxy [B,2,H,W] (px, rel. to pixel centre), log_sig [B,H,W]. Optionally expose the native-grid activations used by the final
         classifier (2026-11-21)."""
         if self.illum and illum is None: raise ValueError('a pass-2 detector needs the illumination maps')
         B, T, H, W = frames.shape
-        ph, pw = (-H) % 4, (-W) % 4
-        if ph or pw:
-            frames = F.pad(frames, (0, pw, 0, ph), mode='replicate')
-            if self.illum: illum = F.pad(illum, (0, pw, 0, ph), mode='replicate')
+        left, top = (origin[0] % 4, origin[1] % 4) if self.norm == 'pixel' else (0, 0)
+        ph, pw = (-H - top) % 4, (-W - left) % 4
+        if ph or pw or left or top:
+            frames = F.pad(frames, (left, pw, top, ph), mode='replicate')
+            if self.illum: illum = F.pad(illum, (left, pw, top, ph), mode='replicate')
         m = norm_photons(frames.mean(1, keepdim=True))
         f = norm_photons(frames)
         Hp, Wp = f.shape[-2:]
@@ -85,6 +96,8 @@ class Detector(nn.Module):
         else:
             s = self.stem(f.reshape(B * T, 1, Hp, Wp)).reshape(B, -1, Hp, Wp)
             x = F.gelu(self.cin(torch.cat([s, m], 1)))
+        if self.norm == 'pixel':
+            x = x.contiguous(memory_format=torch.channels_last)
         s0 = self.e0(x)
         s1 = self.e1(self.d1(F.gelu(s0)))
         x = self.e2(self.d2(F.gelu(s1)))
@@ -94,13 +107,20 @@ class Detector(nn.Module):
         x = self.r0(x)
         if return_features:
             features = self.head[1](self.head[0](F.gelu(x)))
-            o = self.head[2](features)[..., :H, :W]
+            o = self.head[2](features)[..., top:top+H, left:left+W]
         else:
-            o = self.head(F.gelu(x))[..., :H, :W]
+            o = self.head(F.gelu(x))[..., top:top+H, left:left+W]
         result = dict(logit=o[:, 0], dxy=torch.tanh(o[:, 1:3]) * self.dxy_range, log_sig=-5.0 + 6.0 * torch.sigmoid(o[:, 3]))
         if return_features:
-            result['features'] = features[..., :H, :W]
+            result['features'] = features[..., top:top+H, left:left+W]
         return result
+
+
+def crop_arguments(det, origin):
+    """Only pixel-norm calls need the movie-grid phase. Bounded integers also bound compile variants."""
+    if getattr(det, 'norm', 'group') == 'pixel':
+        return {'origin': (origin[0] % 4, origin[1] % 4)}
+    return {}
 
 
 def n_params(m):
@@ -110,7 +130,8 @@ def n_params(m):
 def build(args=None, illum=False):
     """a new detector with the window length T and channel widths of the training arguments (defaults if absent: T = 6)"""
     args = args or {}
-    return Detector(args.get('T', 6), tuple(args.get('ch', (48, 96, 160))), args.get('stem_ch', 16), illum=illum)
+    return Detector(args.get('T', 6), tuple(args.get('ch', (48, 96, 160))), args.get('stem_ch', 16), illum=illum,
+                    norm=args.get('norm', 'group'))
 
 
 def init_T(net, sd):

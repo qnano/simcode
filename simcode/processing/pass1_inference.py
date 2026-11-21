@@ -70,9 +70,8 @@ class Pass1Front:
             st = starts[bi:bi + batch]; B = len(st)
             t_ = time.time()
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
-            with torch.autocast('cuda', dtype=torch.bfloat16):
-                dd = (self.detector(x, return_features=True) if isinstance(self.emitter, EM.EmitterNetDenseDet)
-                      else self.detector(x))
+            dd = EM.detector_maps(self.detector, x, return_features=isinstance(self.emitter, EM.EmitterNetDenseDet),
+                                  origin=(X0, Y0))
             lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
             c = select_subpixel(lgm, dd['dxy'].float(), k_cand, p_min=THR0, radius=0.7)
             keep = torch.isfinite(c['logit'])

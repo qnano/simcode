@@ -54,26 +54,37 @@ def detector_profile(det, frames):
 
 
 @torch.no_grad()
-def benchmark(batches, densities, windows, repeats, calib, streams=True):
+def benchmark(batches, densities, windows, repeats, calib, streams=True, norms=('group',),
+              architectures=('patch', 'dense', 'dense_frame', 'dense_det')):
     torch.manual_seed(307)
-    det = Detector(ch=(48, 96, 160)).cuda().eval()
-    det.head[-1].bias[0] = 4
+    detectors = {}
+    for norm in norms:
+        torch.manual_seed(307)
+        det = Detector(ch=(48, 96, 160), norm=norm).cuda().eval()
+        det.head[-1].bias[0] = 4
+        detectors[norm] = det
     frames = torch.rand(windows * 3 + 3, 128, 128, device='cuda') * 100
     starts = list(range(0, 3 * windows, 3))
     col = PSFCol(Simulator(calib, H=32, W=32, T=6, device='cuda'))
-    fronts = {a: QueuedFront(det, {'h': build_emitter({'emitter_arch': a}, False).cuda().eval()}, col)
-              for a in ('patch', 'dense', 'dense_frame', 'dense_det')}
+    heads = {a: build_emitter({'emitter_arch': a}, False).cuda().eval() for a in architectures}
+    fronts = {(norm, arch): QueuedFront(det, {'h': head}, col)
+              for norm, det in detectors.items() for arch, head in heads.items()}
     print(torch.cuda.get_device_name(), f'eager bf16, {windows} windows, 128x128, head batch 4096, '
-          f'{repeats} timed replays after warm-up, streams={streams}, PSF={calib}', flush=True)
+          f'{repeats} timed replays after warm-up, norms={norms}, streams={streams}, PSF={calib}', flush=True)
     for batch in batches:
         x = torch.stack([frames[s:s+6] for s in starts[:batch]])
-        detector_profile(det, x)
+        for norm, det in detectors.items():
+            print(norm, end=' ')
+            detector_profile(det, x)
         del x
-        print('det_batch density architecture detector_ms head_ms elapsed_ms (all per window)', flush=True)
+        print('det_batch density norm architecture detector_ms head_ms elapsed_ms (all per window)', flush=True)
         for density in densities:
-            for arch, front in fronts.items():
-                times = []
-                for rep in range(repeats + 1):
+            times = {key: [] for key in fronts}
+            for rep in range(repeats + 1):
+                # Reverse the order on alternate replays to share thermal/load variation.
+                order = list(fronts) if rep % 2 else list(reversed(fronts))
+                for key in order:
+                    front = fronts[key]
                     # Each QueuedFront.run creates new streams. Release idle allocations from the
                     # previous trial before changing streams/architecture on memory-limited GPUs.
                     torch.cuda.empty_cache()
@@ -88,9 +99,10 @@ def benchmark(batches, densities, windows, repeats, calib, streams=True):
                     del r
                     ms = stages.totals()
                     if rep:
-                        times.append((1000*ms['detector']/windows, 1000*ms['head']/windows,
-                                      begin.elapsed_time(end)/windows))
-                print(batch, density, arch, *(f'{median(v):.3f}' for v in zip(*times)), flush=True)
+                        times[key].append((1000*ms['detector']/windows, 1000*ms['head']/windows,
+                                           begin.elapsed_time(end)/windows))
+            for (norm, arch), samples in times.items():
+                print(batch, density, norm, arch, *(f'{median(v):.3f}' for v in zip(*samples)), flush=True)
 
 
 if __name__ == '__main__':
@@ -101,7 +113,11 @@ if __name__ == '__main__':
     ap.add_argument('--repeats', type=int, default=2)
     ap.add_argument('--calib', default='models/m1809/calib_1809_2_psf_v4_axis.psf.zip')
     ap.add_argument('--serial', action='store_true', help='measure detector/head service times without stream contention')
+    ap.add_argument('--norm', nargs='+', choices=('group', 'pixel'), default=['group'])
+    ap.add_argument('--architectures', nargs='+', choices=('patch', 'dense', 'dense_frame', 'dense_det'),
+                    default=['patch', 'dense', 'dense_frame', 'dense_det'])
     a = ap.parse_args()
     if min(*a.det_batches, *a.densities, a.repeats) < 1 or a.windows < max(a.det_batches):
         ap.error('positive counts and at least one full detector batch are required')
-    benchmark(a.det_batches, a.densities, a.windows, a.repeats, a.calib, streams=not a.serial)
+    benchmark(a.det_batches, a.densities, a.windows, a.repeats, a.calib, streams=not a.serial,
+              norms=a.norm, architectures=a.architectures)

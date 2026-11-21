@@ -428,12 +428,14 @@ class QueuedFront:
 
     @torch.no_grad()
     def run(self, frames, starts, k_cand, PWall=None, det_batch=64, emitter_batch=1024, streams=True, outs=('I', 'L', 'C', 'bg', 'x', 'y', 'lsxy', 'z', 'lsz', 'bz'),
-            ev=None, *, possible=None):
+            ev=None, *, possible=None, origin=(0, 0)):
         """frames [F,S,S] (photons, chunk), starts: window starts (relative frame index), PWall [nW,T,5] (pass 2) ->
         dict of per-candidate GPU tensors (queue order = window order, top-k order within a window, as the originals):
         w (window index), iy, ix, x_det, y_det, logit + per head {name: {out: tensor}}. With the pass-2 predicate
         possible(w, x, y), only the head outputs at out['possible'] are defined."""
         from simcode.detector.select import select_subpixel
+        from simcode.detector.model import crop_arguments
+        det_kwargs = crop_arguments(self.detector, origin)
         dev = self.dev; ev = ev or _Ev()
         _, S, _ = frames.shape; h = PP // 2
         nW = len(starts)
@@ -503,11 +505,11 @@ class QueuedFront:
                         from simcode.pattern import illumination as IL
                         il = IL.illum_maps(PWall[bi:end], S, S)
                     if self._det_features:
-                        dd = self.det_fn(x, il if self.detector.illum else None, return_features=True)
+                        dd = self.det_fn(x, il if self.detector.illum else None, return_features=True, **det_kwargs)
                     elif self.detector.illum:
-                        dd = self.det_fn(x, il)
+                        dd = self.det_fn(x, il, **det_kwargs)
                     else:
-                        dd = self.det_fn(x)
+                        dd = self.det_fn(x, **det_kwargs)
                 lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
                 c = select_subpixel(lgm, dd['dxy'].float(), k_cand, p_min=THR0, radius=0.7, fixed_iterations=True)
                 nb = nbr_map_padded(lgm, c['b'], c['iy'], c['ix'], c['x'], c['y'], c['logit'])
@@ -665,7 +667,7 @@ class Pass1FrontFast:
         starts = list(range(0, Fn - T + 1, T // 2))
         k_cand = int(640 * S * S / 64 ** 2)
         ev = _Ev()
-        q = self.front.run(frames, starts, k_cand, det_batch=det_batch, emitter_batch=emitter_batch, streams=streams, ev=ev)
+        q = self.front.run(frames, starts, k_cand, det_batch=det_batch, emitter_batch=emitter_batch, streams=streams, ev=ev, origin=(X0, Y0))
         oh = dict(q['emitters']['h']); oh.update(self.EM.emitter_z(self.emitter, oh))
         I = oh['I']
         ws = torch.tensor(starts, device=dev)[q['w']] + l0
@@ -799,7 +801,7 @@ class Pass2FrontFast:
         ev = _Ev()
         outs = ('I', 'L', 'C', 'x', 'y', 'lsxy') + (('bg',) if return_head else ())
         possible = _pass2_possible(starts, l0, own0, own1, crop, X0, Y0, dev) if prune_candidates else None
-        q = front.run(frames, starts, k_cand, PWall=PWall, det_batch=det_batch, emitter_batch=emitter_batch, streams=streams, outs=outs, ev=ev, possible=possible)
+        q = front.run(frames, starts, k_cand, PWall=PWall, det_batch=det_batch, emitter_batch=emitter_batch, streams=streams, outs=outs, ev=ev, possible=possible, origin=(X0, Y0))
         oh = dict(q['emitters']['h']); oh['x_det'] = q['x']; oh['y_det'] = q['y']
         I = oh['I']
         ws = torch.tensor(starts, device=dev)[q['w']] + l0

@@ -595,11 +595,13 @@ class PSFCol:
 
 
 @torch.no_grad()
-def detector_maps(det, frames, illum=None, *, return_features=False):
+def detector_maps(det, frames, illum=None, *, return_features=False, origin=(0, 0)):
+    from simcode.detector.model import crop_arguments
+    kw = crop_arguments(det, origin)
     with torch.autocast('cuda', dtype=torch.bfloat16):
         if return_features:
-            return det(frames, illum if det.illum else None, return_features=True)
-        return det(frames, illum) if det.illum else det(frames)
+            return det(frames, illum if det.illum else None, return_features=True, **kw)
+        return det(frames, illum, **kw) if det.illum else det(frames, **kw)
 
 
 def detect_candidates(det, frames, illum=None, k=640):

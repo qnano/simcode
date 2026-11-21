@@ -51,18 +51,21 @@ def focal_w(logits, label, ign, wpos, gamma=2.0, alpha=0.75):
     return (w * (1 - pt) ** gamma * ce).sum() / label.sum().clamp(min=1)
 
 
-def load_for_training(ck, illum):
+def load_for_training(ck, illum, norm=None):
     """detector to train from checkpoint ck: illum = a pass-2 detector (from a pass-1 checkpoint: the illumination weights
     zero, it starts exactly at that detector; from a pass-2 one: continued)"""
     c = torch.load(config.resolve(ck), map_location=dev, weights_only=False)
     p2 = is_pass2(c['model'])
     if p2 and not illum: raise ValueError(f'{ck}: a pass-2 detector cannot be trained as a pass-1 detector')
+    args = dict(c.get('args') or {})
+    if norm is not None:
+        args['norm'] = norm
     if illum:
-        net = Detector(illum=True).to(dev)
+        net = build(args, illum=True).to(dev)
         if p2: net.load_state_dict(c['model'])
         else: net.load_pass1(c['model'])
         return net
-    net = build(c.get('args')).to(dev); net.load_state_dict(c['model'])
+    net = build(args).to(dev); net.load_state_dict(c['model'])
     return net
 
 
@@ -78,11 +81,14 @@ def make_pattern_hold(gen, n=24, nb=16, seed=777):
 
 
 @torch.no_grad()
-def eval_pattern_hold(net, H, thr=0.5):
+def eval_pattern_hold(net, H, thr=0.5, *, by_nn=False):
     """recall (1 px, one-to-one, targets >= 1 on-frame, >= 200 window photons, interior) per nn bin x photon bin, FP / window"""
     from simcode.benchmark.gate_scenes_report import match
     was = net.training; net.eval()
     rec = {}; nfp = 0; nw = 0
+    bins = (('nn<1', (0, 1)), ('nn1-1.5', (1, 1.5)), ('nn1.5-2.5', (1.5, 2.5)), ('nn>2.5', (2.5, np.inf)))
+    hits = {name: [0, 0, 0] for name, _ in bins}
+    empty_fp = 0
     for h in H:
         fr = h['frames']; S = fr.shape[-1]
         with torch.autocast('cuda', dtype=torch.bfloat16):
@@ -101,19 +107,42 @@ def eval_pattern_hold(net, H, thr=0.5):
         oin = (x >= 4) & (x < S - 4) & (y >= 4) & (y < S - 4)
         fp = (og < 0) & oin
         nfp += int(fp.sum()); nw += h['nb']
-        for nm, (a, bb) in (('nn<1', (0, 1)), ('nn1-1.5', (1, 1.5)), ('nn1.5-2.5', (1.5, 2.5)), ('nn>2.5', (2.5, 1e9))):
+        if by_nn:
+            # A false positive has no matched target. Attribute it to the crowding of the closest
+            # active truth in its FOV; FOVs with no active truth have their own explicit count.
+            fp_nn = np.full(len(x), np.nan)
+            for f in np.unique(b[fp]):
+                obs, truth = fp & (b == f), gf == f
+                if truth.any():
+                    d2 = (x[obs, None] - gx[truth])**2 + (y[obs, None] - gy[truth])**2
+                    fp_nn[obs] = nnd[truth][d2.argmin(axis=1)]
+                else:
+                    empty_fp += int(obs.sum())
+        for nm, (a, bb) in bins:
+            if by_nn:
+                target = tgt & (nnd >= a) & (nnd < bb)
+                hits[nm][0] += int(hit[target].sum())
+                hits[nm][1] += int(target.sum())
+                hits[nm][2] += int(((fp_nn >= a) & (fp_nn < bb)).sum())
             for pl, phh in ((200, 700), (700, 2000), (2000, 1e9)):
                 m = tgt & (nnd >= a) & (nnd < bb) & (ph >= pl) & (ph < phh)
                 k = f'{nm}|{pl}-{phh:.0f}'
                 r = rec.setdefault(k, [0, 0]); r[0] += int(hit[m].sum()); r[1] += int(m.sum())
     if was: net.train()
-    return dict(recall={k: (v[0] / max(v[1], 1), v[1]) for k, v in rec.items()}, fp_per_win=nfp / max(nw, 1))
+    result = dict(recall={k: (v[0] / max(v[1], 1), v[1]) for k, v in rec.items()}, fp_per_win=nfp / max(nw, 1))
+    if by_nn:
+        result['windows'] = nw
+        result['by_nn'] = {k: dict(matched=h, targets=n, recall=h/n if n else None, fp=fp, fp_per_win=fp/nw)
+                           for k, (h, n, fp) in hits.items()}
+        result['fp_empty_window'] = empty_fp
+    return result
 
 
 # ------------------------------------------------------------------------------------------------ training
 def parser():
     ap = argparse.ArgumentParser(description='trainer of the detector (pass 1 and pass 2)')
     ap.add_argument('--out', default='')
+    ap.add_argument('--norm', choices=('group', 'pixel'), help='default: initialization checkpoint norm, or group from scratch')
     ap.add_argument('--illum', type=int, default=None, help='1: pass-2 detector (illumination inputs); default: that of --init')
     ap.add_argument('--init', default='', help='start checkpoint (pass-1 or pass-2 detector; pass 2 default: the default model\'s detector)')
     ap.add_argument('--pass1_ref', default='', help='pass 2: pass-1 detector of the held-out reference (default: --init if it is a '
@@ -150,8 +179,16 @@ def main(argv=None):
     if a.check: return check()
     if a.stats: return stats(a.stats)
     if not a.out or not a.calib: raise SystemExit('--out and --calib are required')
+    init = a.init or (config.DETECTOR if a.illum else None)
+    ck = torch.load(config.resolve(init), map_location='cpu', weights_only=False) if init else {}
     if a.illum is None:
-        a.illum = int(bool(a.init) and is_pass2(torch.load(config.resolve(a.init), map_location='cpu', weights_only=False)['model']))
+        a.illum = int(bool(ck) and is_pass2(ck['model']))
+    source = ck.get('args') or {}
+    if a.norm is None:
+        a.norm = source.get('norm', 'group')
+    a.ch = source.get('ch', [48, 96, 160])
+    a.stem_ch = source.get('stem_ch', 16)
+    del ck
     for k, v in DEFAULTS[a.illum].items():
         if getattr(a, k) is None: setattr(a, k, v)
     from simcode.util.proctitle import set_title; set_title('train-detector-pass2' if a.illum else 'train-detector')     # name in nvidia-smi / ps
@@ -185,7 +222,7 @@ def loss_of(out, label, ign, off, pm, w, wmap, w_off):
 def train_pass1(a):
     from simcode.simulate.batches import TrainingBatches, EM_PHOTONS
     os.makedirs(a.out, exist_ok=True)
-    args = vars(a); args.update(arch=ARCH, up=1, ch=[48, 96, 160], stem_ch=16, fch=32)
+    args = vars(a); args.update(arch=ARCH, up=1, fch=32)
     json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     torch.manual_seed(a.seed)
     gen = TrainingBatches(a.size, a.size, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a))
@@ -209,7 +246,7 @@ def train_pass1(a):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         opt.step(); sched.step()
-        if step % 250 == 0:
+        if step % 250 == 0 or step == a.steps:
             with torch.no_grad():
                 rm = float(e.pow(2).mean().sqrt()) * 1.0 if pm.any() else float('nan')
                 rec = float((torch.sigmoid(lg)[pm] > 0.5).float().mean()) if pm.any() else float('nan')
@@ -232,14 +269,14 @@ def train_pass2(a):
     # share of SIMCODE-pattern FOVs (fixed recipe, models/README.md): dedicated first stage, then the 50 / 50 mix (stored in args)
     a.p_std = P_STD if cont else P_STD_DEDICATED
     os.makedirs(a.out, exist_ok=True)
-    args = vars(a); args.update(arch=ARCH, up=1, ch=[48, 96, 160], stem_ch=16)
+    args = vars(a); args.update(arch=ARCH, up=1)
     json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     torch.manual_seed(a.seed)
     gen = TrainingBatches(a.size, a.size, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a), p_std=a.p_std)
     psub = {}
     if a.dens: psub['dens'] = tuple(float(v) for v in a.dens.split(','))
     if a.tau: psub['tau_r'] = tuple(float(v) for v in a.tau.split(','))
-    net = load_for_training(init, True)
+    net = load_for_training(init, True, a.norm)
     print('params', n_params(net), flush=True)
     Hd = make_pattern_hold(gen)
     if a.no_illum:
@@ -266,7 +303,7 @@ def train_pass2(a):
         if torch.isfinite(loss):
             loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step()
         sched.step()
-        if step % 250 == 0:
+        if step % 250 == 0 or step == a.steps:
             r = dict(step=step, t=round(time.time() - t0), loss=loss.item(), det=l_det.item(), off=l_off.item(), n_pos=int(pm.sum()),
                      lr=sched.get_last_lr()[0], mem_gb=round(torch.cuda.max_memory_allocated() / 1e9, 2),
                      w_il=float(net.cin_il.weight.abs().mean()), w_st=float(net.stem[0].weight[:, 1:].abs().mean()))
