@@ -40,7 +40,8 @@ def st_bench(a):
         gt = np.load(f'{PS}/bench_v2/{mv}.npz')['gt']
         ent = []
         for meth, f, locs in (('SIMCODE plain v3', f'{PS}/bench_v3/{mv}_eval.json', f'{PS}/bench_v3/{mv}/locs_plain.hdf5'),
-                              ('SIMCODE plain v2L', f'{PS}/bench_v2L/{mv}_eval.json', f'{PS}/bench_v2L/{mv}/locs_plain.hdf5'),
+                              *[(f'SIMCODE plain {t}', f'{PS}/bench_{t}/{mv}_eval.json', f'{PS}/bench_{t}/{mv}/locs_plain.hdf5')
+                                for t in ('v2L', 'v2Lpp', 'v2lion', 'v2lionpp')],
                               ('SIMCODE plain v2', f'{PS}/bench_v2/{mv}_eval.json', f'{PS}/bench_v2/{mv}/locs_plain.hdf5'),
                               ('DECODE', f'{PS}/dl_compare/bench/{mv}_decode_eval.json', None),
                               ('LiteLoc', f'{PS}/dl_compare/bench/{mv}_liteloc_eval.json', None),
