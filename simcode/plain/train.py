@@ -25,6 +25,7 @@ import argparse, json, os, time
 import numpy as np, torch
 import torch.nn.functional as F
 from simcode.util.checkpoint import save as ckpt_save
+from simcode.util.optim import make_optimizer, OPTIMIZERS
 from simcode.detector import model as dmodel
 from simcode.detector.train import loss_of
 from simcode.detector.select import select_subpixel, select_points
@@ -145,7 +146,7 @@ def train_detector(c, out, init=''):
         if sd['cin.weight'].shape == net.cin.weight.shape: net.load_state_dict(sd)
         else: dmodel.init_T(net, sd)
     Hd = hold_batches(sim, 16, 16, 777)
-    opt = torch.optim.AdamW(net.parameters(), lr=d['lr'], weight_decay=1e-4)
+    opt = make_optimizer(net.parameters(), d.get('opt', 'adamw'), d['lr'])
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=d['lr'], total_steps=d['steps'] + 1, pct_start=d['pct'])
     log = open(out + '/log.jsonl', 'a'); elog = open(out + '/eval.jsonl', 'a'); t0 = time.time()
     for step in range(d['steps'] + 1):
@@ -285,7 +286,7 @@ def train_emitter(c, out, detector, init=''):
     if init: head.load_state_dict(torch.load(init, map_location=dev, weights_only=False)['model'])
     col = Template(sim.psf, 0.5 * (sim.p['zr'][0] + sim.p['zr'][1]))
     Hd = hold_batches(sim, 16, 16, 909)
-    opt = torch.optim.AdamW(head.parameters(), lr=e['lr'], weight_decay=1e-4)
+    opt = make_optimizer(head.parameters(), e.get('opt', 'adamw'), e['lr'])
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=e['lr'], total_steps=e['steps'] + 1, pct_start=e['pct'])
     log = open(out + '/log.jsonl', 'a'); elog = open(out + '/eval.jsonl', 'a'); t0 = time.time()
     acc = {}; IS, GS = [], []
@@ -325,9 +326,13 @@ def main(argv=None):
     ap.add_argument('--out', required=True)
     ap.add_argument('--detector', default='', help='emitter: the trained plain detector')
     ap.add_argument('--init', default='')
+    ap.add_argument('--opt', default=None, choices=OPTIMIZERS, help='override of the config optimizer (detector / emitter opt: adamw | lion; '
+                    'simcode/util/optim.py; Lion: pass lr / 3 in the config)')
     ap.add_argument('--steps', type=int, default=None, help='override of the config steps (smoke runs)')
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
+    if a.opt is not None:
+        c[a.net]['opt'] = a.opt
     if a.steps is not None:
         c[a.net]['steps'] = a.steps
         c[a.net]['eval_every'] = min(c[a.net]['eval_every'], max(1, a.steps)); c[a.net]['ckpt_every'] = max(a.steps, 1)
