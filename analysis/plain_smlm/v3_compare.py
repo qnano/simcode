@@ -1,4 +1,4 @@
-"""SIMCODE plain v3 (psf/tub3d_v3.psf.zip) vs v2 vs DECODE / LiteLoc (and the MLE / SMLM baselines) on Tubulin-A647-3D.
+"""SIMCODE plain v3 (psf/tub3d_v3.psf.zip) and v2L (v2 with a DECODE-sized training budget) vs v2 vs DECODE / LiteLoc (and the MLE / SMLM baselines) on Tubulin-A647-3D.
 
   bench   the five bench_v2 movies (bead-spline PSF, the movies of dl_compare/bench/BENCH_DL.md): bench.py evaluate rows of
           v3 (bench_v3/<movie>_eval.json), v2 (bench_v2), DECODE / LiteLoc (dl_compare/bench) and the MLE, plus the median
@@ -40,6 +40,7 @@ def st_bench(a):
         gt = np.load(f'{PS}/bench_v2/{mv}.npz')['gt']
         ent = []
         for meth, f, locs in (('SIMCODE plain v3', f'{PS}/bench_v3/{mv}_eval.json', f'{PS}/bench_v3/{mv}/locs_plain.hdf5'),
+                              ('SIMCODE plain v2L', f'{PS}/bench_v2L/{mv}_eval.json', f'{PS}/bench_v2L/{mv}/locs_plain.hdf5'),
                               ('SIMCODE plain v2', f'{PS}/bench_v2/{mv}_eval.json', f'{PS}/bench_v2/{mv}/locs_plain.hdf5'),
                               ('DECODE', f'{PS}/dl_compare/bench/{mv}_decode_eval.json', None),
                               ('LiteLoc', f'{PS}/dl_compare/bench/{mv}_liteloc_eval.json', None),
@@ -54,6 +55,20 @@ def st_bench(a):
             rows.append(f"| {LABEL[mv] if i == 0 else ''} | {meth} | {r['jaccard']:.3f} | {r['recall']:.3f} | {r['precision']:.3f} | "
                         f"{r['rsd_x_nm']:.1f} / {r['rsd_z_nm']:.1f} | {r['rmse_lat_nm']:.1f} / {r['rmse_ax_nm']:.1f} | {100 * r['frac_lat_gt_60nm']:.1f} % | "
                         f"{r.get('zrms_x', float('nan')):.2f} / {r.get('zrms_z', float('nan')):.2f} | {off} |")
+    # extra: the same movies (same seeds / emitters) rendered with the v3 PSF (bench_v3psf), v2 and v3 only
+    rows += ['', 'Movies rendered with the v3 PSF (bench_v3psf, same emitters):', '', rows[0], rows[1]]
+    for mv in MOVIES:
+        gt = None; i = 0
+        for v in ('v3', 'v2'):
+            f = f'{PS}/bench_v3psf/{mv}_{v}_eval.json'
+            if not os.path.exists(f): continue
+            r = json.load(open(f))
+            if gt is None: gt = np.load(f'{PS}/bench_v3psf/{mv}.npz')['gt']
+            r.update(BD.offsets(gt, our_table(f'{PS}/bench_v3psf/{mv}_{v}/locs_plain.hdf5')))
+            rows.append(f"| {LABEL[mv] if i == 0 else ''} | SIMCODE plain {v} | {r['jaccard']:.3f} | {r['recall']:.3f} | {r['precision']:.3f} | "
+                        f"{r['rsd_x_nm']:.1f} / {r['rsd_z_nm']:.1f} | {r['rmse_lat_nm']:.1f} / {r['rmse_ax_nm']:.1f} | {100 * r['frac_lat_gt_60nm']:.1f} % | "
+                        f"{r.get('zrms_x', float('nan')):.2f} / {r.get('zrms_z', float('nan')):.2f} | {r['dx_nm']:+.1f} / {r['dy_nm']:+.1f} / {r['dz_nm']:+.1f} |")
+            i += 1
     open(f'{a.out}/BENCH_V3.md', 'w').write('\n'.join(rows) + '\n')
     print('\n'.join(rows))
 
@@ -114,7 +129,8 @@ def ruler(Lc, maxframe=40000, lag=3, r_pair=0.7):
 
 def st_real(a):
     ap = argparse.ArgumentParser()
-    ap.add_argument('--v3', default=f'{PS}/real_v3/locs_plain.hdf5'); ap.add_argument('--v2', default=f'{PS}/real_v2/locs_plain.hdf5')
+    ap.add_argument('--tags', default='v3,v2L,v2', help='our models: real_<tag>/locs_plain.hdf5 (missing ones skipped)')
+    ap.add_argument('--ref', default='v2', help='reference count = this model\'s sigma <= 20 nm rows (v2: the count of DL_TABLE.md)')
     ap.add_argument('--decode', default=f'{PS}/dl_compare/real/dec_tub3d.npz'); ap.add_argument('--liteloc', default=f'{PS}/dl_compare/real/ll_tub3d.npz')
     o = ap.parse_args(a.rest)
     os.makedirs(a.out, exist_ok=True)
@@ -123,8 +139,9 @@ def st_real(a):
         s = ' '.join(str(x) for x in v); print(s, flush=True); logf.write(s + '\n'); logf.flush()
     nfr = CP.F1 - CP.F0
     full, infos = {}, {}
-    for tag, path in (('v3', o.v3), ('v2', o.v2)):
-        O = RE.load_ours(path); O = {k: v[O['p'] >= 0.5] for k, v in O.items()}
+    tags = [t for t in o.tags.split(',') if os.path.exists(f'{PS}/real_{t}/locs_plain.hdf5')]
+    for tag in tags:
+        O = RE.load_ours(f'{PS}/real_{tag}/locs_plain.hdf5'); O = {k: v[O['p'] >= 0.5] for k, v in O.items()}
         s20 = CP.sig_nm(O) <= 20.0; s30 = CP.sig_nm(O) <= 30.0
         log(f'{tag}: sigma <= 20 nm {s20.sum()} rows, <= 30 nm {s30.sum()}, all p >= 0.5 {len(O["x"])}')
         full[f'SIMCODE plain {tag} (sigma <= 20 nm)'], dr = RE.drift_correct({k: v[s20] for k, v in O.items()}, RE.NFR, log)
@@ -137,15 +154,17 @@ def st_real(a):
         log(f'{nm}: {len(D["x"])} rows'); full[nm], _ = RE.drift_correct(D, RE.NFR, log)
     S = RE.load_smlm(); log(f'SMLM: {len(S["x"])} rows'); full['SMLM (MLE spline)'], _ = RE.drift_correct(S, RE.NFR, log)
     M = {nm: CP.crop(v) for nm, v in full.items()}
-    ref = 'SIMCODE plain v3 (sigma <= 20 nm)'; n_ref = len(M[ref]['x'])
+    ref = f'SIMCODE plain {o.ref} (sigma <= 20 nm)'; n_ref = len(M[ref]['x'])
+    log(f'reference count: {ref}, {n_ref / nfr:.1f} / frame')
     sel = {}
-    for nm in ('DECODE', 'LiteLoc', 'SIMCODE plain v2 (all)'):
+    for nm in ['DECODE', 'LiteLoc'] + [f'SIMCODE plain {t} (all)' for t in tags if t != o.ref]:
         lab = nm.replace(' (all)', '')
         if len(M[nm]['x']) > n_ref:
-            sel[f'{lab} (matched to v3 sigma <= 20 nm)'], th = CP.select_count(M[nm], n_ref); log(f'{lab} matched to v3 sigma <= 20 nm: own sigma <= {th:.1f} nm')
-    for nm in ('DECODE', 'LiteLoc'):
-        sel[f'SIMCODE plain v3 (matched to {nm} count)'], th = CP.select_count(M['SIMCODE plain v3 (all)'], len(M[nm]['x']))
-        log(f'v3 matched to {nm} count: sigma <= {th:.1f} nm')
+            sel[f'{lab} (matched to {o.ref} sigma <= 20 nm count)'], th = CP.select_count(M[nm], n_ref); log(f'{lab} matched: own sigma <= {th:.1f} nm')
+    for t in tags:
+        for nm in ('DECODE', 'LiteLoc'):
+            sel[f'SIMCODE plain {t} (matched to {nm} count)'], th = CP.select_count(M[f'SIMCODE plain {t} (all)'], len(M[nm]['x']))
+            log(f'{t} matched to {nm} count: sigma <= {th:.1f} nm')
     M.update(sel)
     R = {}
     for nm, Lc in M.items():
@@ -154,14 +173,15 @@ def st_real(a):
         log(nm, json.dumps(dict(per_frame=round(R[nm]['per_frame'], 1), frc=round(R[nm]['frc_nm'], 1), pair3_x=round(p3['x_nm'], 1), pair3_z=round(p3['z_nm'], 1),
                                 ruler_W=round(ru['W_ratio_z_u'], 2), ruler_prec_z=round(ru['prec_z_nm'], 1), t=round(time.time() - t0))))
         json.dump(dict(frames=[CP.F0, CP.F1], field_px=CP.FIELD, infos=infos, results=R), open(a.out + '/compare_v3.json', 'w'), indent=1, default=float)
-    zc = {nm: CP.z_vs(M[nm], M['SIMCODE plain v3 (all)']) for nm in ('SIMCODE plain v2 (all)', 'DECODE', 'LiteLoc', 'SMLM (MLE spline)')}
-    log('z vs v3', json.dumps(zc))
-    json.dump(dict(frames=[CP.F0, CP.F1], field_px=CP.FIELD, infos=infos, results=R, z_vs_v3=zc), open(a.out + '/compare_v3.json', 'w'), indent=1, default=float)
+    zref = f'SIMCODE plain {o.ref} (all)'
+    zc = {nm: CP.z_vs(M[nm], M[zref]) for nm in [f'SIMCODE plain {t} (all)' for t in tags if t != o.ref] + ['DECODE', 'LiteLoc', 'SMLM (MLE spline)']}
+    log('z vs', zref, json.dumps(zc))
+    json.dump(dict(frames=[CP.F0, CP.F1], field_px=CP.FIELD, infos=infos, results=R, z_vs_ref=zc, z_ref=zref), open(a.out + '/compare_v3.json', 'w'), indent=1, default=float)
     table(a.out)
     boxes = json.load(open(CP.BOXES))
     import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
-    names = [n for n in ['SIMCODE plain v3 (sigma <= 20 nm)', 'SIMCODE plain v2 (sigma <= 20 nm)', 'DECODE (matched to v3 sigma <= 20 nm)',
-                         'LiteLoc (matched to v3 sigma <= 20 nm)', 'DECODE', 'SMLM (MLE spline)'] if n in M]
+    names = [n for n in [f'SIMCODE plain {t} (sigma <= 20 nm)' for t in tags] + [f'DECODE (matched to {o.ref} sigma <= 20 nm count)',
+                         f'LiteLoc (matched to {o.ref} sigma <= 20 nm count)', 'SMLM (MLE spline)'] if n in M]
     fig, ax = plt.subplots(len(boxes), len(names), figsize=(2.6 * len(names), 2.7 * len(boxes)), squeeze=False)
     for i, b in enumerate(boxes):
         for k, nm in enumerate(names):
@@ -173,9 +193,9 @@ def st_real(a):
 
 def table(out):
     C = json.load(open(out + '/compare_v3.json')); R = C['results']
-    rows = ['| method | rows / frame | FRC (nm) | pair 3 frames apart x / z (nm) | z-score x / z (pairs, 1500-2500 ph) | ruler prec_z (nm) | ruler W_u / W_z (nm) | ruler W_z / W_u | z vs v3: slope / offset / sd (nm) |',
+    rows = ['| method | rows / frame | FRC (nm) | pair 3 frames apart x / z (nm) | z-score x / z (pairs, 1500-2500 ph) | ruler prec_z (nm) | ruler W_u / W_z (nm) | ruler W_z / W_u | z vs ref model: slope / offset / sd (nm) |',
             '|---|---|---|---|---|---|---|---|---|']
-    zc = C.get('z_vs_v3', {})
+    zc = C.get('z_vs_ref', {})
     for nm, r in R.items():
         p3 = r['pair_lag3']; ru = r['ruler']
         b = [v for v in r['pair_lag3_bins'] if v['bin'][0] == 1500]
