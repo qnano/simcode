@@ -5,7 +5,8 @@ across candidates of a window. EmitterNetDenseFrame also shares frame features a
 EmitterNetDenseDet reuses the frozen detector classifier's input once per window.
 The dense trunk can also use one window U-Net (unet1), or a cached photon-only frame U-Net
 followed by an ordered window U-Net (unet2). Both return the same projected stamp store.
-Free heads predict positive per-frame intensities and independent conditional scales in photons.
+Free heads predict positive per-frame intensities and, like the PSF readout, their full covariance with each other and
+with the x, y position error (the Cholesky factor L and the block C).
 In each architecture the pass-2 network adds illumination inputs.
 
 Per candidate (detector point, detector/select.py), on a 21 x 21 x T patch at the candidate pixel. NO pixel fit:
@@ -252,7 +253,13 @@ def _emitter_outputs(net, pt, q, bg, Ilin=None, w=None, wt=None):
         I = free_mean(net, dI)
         diag = net.free_photon_limit * (net.free_output_gain * ld).sigmoid() + 1.0
         L[:, ar, ar] = diag
-        Cj = torch.zeros_like(raw_C)
+        # Full covariance, parameterized as in the PSF readout: L off-diagonal and C in units of the noise scale c. The
+        # per-frame branch gives the diagonal. c is detached, so the covariance can't pull on the predicted photons through
+        # its scale. Zero rows (the initial state, and the checkpoints trained with a diagonal) give exactly a diagonal.
+        variance = I.detach().sum(1, keepdim=True) / T + bg.detach().clamp(min=0).mean(1, keepdim=True) * 9
+        c = variance.clamp(min=9.).sqrt()
+        L[:, t0, t1] = c * od
+        Cj = c[:, :, None] * raw_C
     else:
         variance = Ilin.clamp(min=0).sum(1, keepdim=True) / T + bg.clamp(min=0).mean(1, keepdim=True) * 9
         c = variance.sqrt().clamp(min=3.0)
