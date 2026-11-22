@@ -51,7 +51,7 @@ class EmitterMonitor:
     def flush(self):
         values = dict(self.peaks)
         values.update({'bound_fraction.' + key: hit / self.totals[key] for key, hit in self.hits.items()})
-        record = dict(zip(values, torch.stack(list(values.values())).tolist()))
+        record = dict(zip(values, torch.stack(list(values.values())).tolist())) if values else {}
         record.setdefault('grad_norm_preclip_max', None)  # all losses in the window were non-finite
         self.peaks.clear()
         self.hits.clear()

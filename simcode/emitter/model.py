@@ -614,6 +614,26 @@ def uses_psf(net):
 
 
 def build_emitter(args, illum):
+    net = _build_emitter(args, illum)
+    if args.get('aux_mix', 0):
+        if not isinstance(net, EmitterNetDense):
+            raise ValueError('--aux_mix requires a dense emitter')
+        with torch.random.fork_rng(devices=[]):
+            net.aux_layer = nn.Conv2d(net.condition.out_channels, 1 + 2 * (3 + net.T), 1)
+            nn.init.constant_(net.aux_layer.bias[:1], -4.)
+    return net
+
+
+def aux_state(net, state):
+    """Warm starts may add or remove the training-only projection."""
+    if hasattr(net, 'aux_layer') and 'aux_layer.weight' not in state:
+        return dict(state, **{'aux_layer.' + k: v for k, v in net.aux_layer.state_dict().items()})
+    if not hasattr(net, 'aux_layer') and 'aux_layer.weight' in state:
+        return {k: v for k, v in state.items() if not k.startswith('aux_layer.')}
+    return state
+
+
+def _build_emitter(args, illum):
     trunk = args.get('trunk', 'dense')
     if args.get('unet_norm', 'pixel') != 'pixel' and trunk not in ('unet1', 'unet2'):
         raise ValueError('--unet_norm batch requires a U-Net trunk')
@@ -861,9 +881,9 @@ def load(ck):
         return fourpi.load(resolve(ck))[0]
     if EMITTER_ARCH_TAGS.get(a.get('arch', ARCH), a.get('arch', ARCH)) != ARCH:
         raise ValueError(f"{ck}: emitter network arch {a.get('arch')!r} is not supported (only the neighbour-aware {ARCH!r} network)")
-    net = build_emitter(a, is_pass2(c['model'])).to(dev)
+    net = _build_emitter(a, is_pass2(c['model'])).to(dev)
     if isinstance(net, EmitterNetDenseDet):
         net.detector_checkpoint = a.get('detector')
     net.z3d = is_3d(c['model'], net.T)
-    net.load_state_dict(pad_out(c['model'], net)); net.eval()
+    net.load_state_dict(aux_state(net, pad_out(c['model'], net))); net.eval()
     return net

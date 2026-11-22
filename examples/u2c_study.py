@@ -24,6 +24,8 @@ LEAN = (24, 48, 80)
 ARMS = {
     'U2C': (FULL, FULL, 64, 3),
     'U2C-BN': (FULL, FULL, 64, 3),
+    'U2C-MIXpix': (FULL, FULL, 64, 3),
+    'U2C-MIXcand': (FULL, FULL, 64, 3),
     'LeanFrame': (LEAN, FULL, 64, 3),
     'LeanContext': (FULL, LEAN, 64, 3),
     'LeanBoth': (LEAN, LEAN, 64, 3),
@@ -53,6 +55,10 @@ def train_command(arm):
     for k, value in args.items():
         cmd.append('--' + k)
         cmd.extend(str(v) for v in (value if isinstance(value, (list, tuple)) else (value,)))
+    if arm == 'U2C-MIXpix':
+        cmd.extend(('--aux_mix', '0.05'))
+    elif arm == 'U2C-MIXcand':
+        cmd.append('--cand_mix')
     return cmd
 
 
@@ -239,7 +245,11 @@ def summary():
         print(f'  {arm}: worst deficit {gaps[worst]:.2f}% ({worst}), max peff / U2C {eff:.3f}, '
               f'slope {slopes32[arm]:.3f}, last interval flat {plateau.get(arm, "unknown")}')
     if eligible:
-        costs = {arm: json.loads((OUTPUT / 'validation' / f'profile_{arm}.json').read_text()) for arm in eligible}
+        # Both mixture losses use the original U2C inference graph.
+        costs = {}
+        for arm in eligible:
+            inference = 'U2C' if arm in ('U2C-MIXpix', 'U2C-MIXcand') else arm
+            costs[arm] = json.loads((OUTPUT / 'validation' / f'profile_{inference}.json').read_text())
         smallest = min(eligible, key=lambda a: sum(costs[a]['params'].values()))
         fastest = min(eligible, key=lambda a: costs[a]['forward_ms'])
         print(f'At 32k the smallest matching arm is {smallest} ({sum(costs[smallest]["params"].values()):,} parameters). '

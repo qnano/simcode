@@ -29,17 +29,18 @@ usage: CUDA_VISIBLE_DEVICES=1 python -m simcode.emitter.train --out runs/emitter
        python -m simcode.emitter.train --check 1        (zero-init check: a pass-2 network from a pass-1 one == that network)
 (models/README.md: the recipe of a model.)
 """
-import argparse, json, os, time
+import argparse, json, math, os, time
 import numpy as np, torch
 import torch.nn as nn
 import torch.nn.functional as F
 from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, SCHEDULES
 from simcode.emitter.monitor import EmitterMonitor
+from simcode.emitter import aux_mix, candidate_mix
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
 from simcode.emitter.model import (build_emitter, UNET_CH, FRAME_CH, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
                                    mod_slope, detect_candidates, detector_maps, candidates_from_maps,
-                                   EmitterNetDenseDet, apply_to_candidates, is_pass2)
+                                   EmitterNetDenseDet, apply_to_candidates, shared_features, aux_state, is_pass2)
 from simcode.simulate.targets import candidate_count, nn_weights, match_gt, emitter_targets
 
 dev = 'cuda'
@@ -73,13 +74,13 @@ def z_metrics(out, tx, ty, tz, ph):
 
 
 def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_ch=16, det_ch=48, head_blocks=0,
-                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH, readout='psf', frame_unet_ch=None, unet_norm='pixel'):
+                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH, readout='psf', frame_unet_ch=None, unet_norm='pixel', aux_mix=0.):
     """network to train from checkpoint ck (2D checkpoints get the zero z rows). illum: a pass-2 network; from a pass-1
     checkpoint its illumination weights are zero (it starts exactly at that network), from a pass-2 one it continues"""
     from simcode.config import resolve
     h = build_emitter(dict(ch=ch, bf16=bf16, emitter_arch=emitter_arch, head_ch=head_ch,
                            det_ch=det_ch, head_blocks=head_blocks, trunk=trunk, unet_ch=unet_ch, frame_ch=frame_ch,
-                           frame_unet_ch=frame_unet_ch, unet_norm=unet_norm, readout=readout), illum).to(dev)
+                           frame_unet_ch=frame_unet_ch, unet_norm=unet_norm, readout=readout, aux_mix=aux_mix), illum).to(dev)
     if not ck:
         return h
     checkpoint = torch.load(resolve(ck), map_location=dev, weights_only=False)
@@ -95,7 +96,7 @@ def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_
         raise ValueError(f'{ck}: {source_arch} weights cannot initialize a {emitter_arch} emitter')
     if source_arch != 'patch' and source_args.get('head_blocks', 0) != head_blocks:
         raise ValueError(f'{ck}: --head_blocks must match the initial checkpoint')
-    sd = pad_out(checkpoint['model'], h)
+    sd = aux_state(h, pad_out(checkpoint['model'], h))
     if illum:
         own = h.state_dict(); own.update(sd); h.load_state_dict(own)
         if 'cin_il.weight' not in sd:
@@ -116,6 +117,16 @@ def loss_terms(out, t, m, wt, tz, w_mr, w_slope):
     nll_I = (wt * nll_i).mean()
     nll_p = (wt * (0.5 * (ex / ls[:, 0].exp()) ** 2 + ls[:, 0] + 0.5 * (ey / ls[:, 1].exp()) ** 2 + ls[:, 1])).mean()
     l_z = (wt * nll_z(out, tx, ty, tz)).mean()
+    l_mr, slope_b, l_sl, l_bg = hard_regularizers(out, t, wt, iso_w)
+    loss = nll_I / 6 + nll_p + l_z + 0.1 * l_bg + w_mr * l_mr + w_slope * l_sl
+    rec = dict(loss=loss.item(), slope_iso=slope_b.item(), mr=l_mr.item(), nll_I=nll_I.item(), nll_p=nll_p.item(), bg=l_bg.item(), n=len(Ig),
+               zI=float((z ** 2).mean().sqrt()), pos_rmse=float(torch.sqrt((ex ** 2 + ey ** 2).mean() / 2)),
+               zp_rms=float((zp ** 2).mean().sqrt()), C_rms=float((out['C'] ** 2).mean().sqrt()))
+    return loss, rec
+
+
+def hard_regularizers(out, t, wt, iso_w):
+    Ig = t['Ig']
     cn = (Ig.clamp(min=0).sum(1, keepdim=True) / 6 + 30).sqrt()
     mr = ((out['I'] - out['I'].mean(1, keepdim=True)) - (Ig - Ig.mean(1, keepdim=True))) / cn
     l_mr = (wt[:, None] * F.huber_loss(mr, torch.zeros_like(mr), delta=3.0, reduction='none')).mean()
@@ -124,11 +135,54 @@ def loss_terms(out, t, m, wt, tz, w_mr, w_slope):
     l_sl = (1 - slope_b) ** 2
     bgt = t['bgt_px']
     l_bg = (wt[:, None] * ((out['bg'] - bgt) ** 2) / (bgt + 1.0)).mean()
-    loss = nll_I / 6 + nll_p + l_z + 0.1 * l_bg + w_mr * l_mr + w_slope * l_sl
-    rec = dict(loss=loss.item(), slope_iso=slope_b.item(), mr=l_mr.item(), nll_I=nll_I.item(), nll_p=nll_p.item(), bg=l_bg.item(), n=len(Ig),
-               zI=float((z ** 2).mean().sqrt()), pos_rmse=float(torch.sqrt((ex ** 2 + ey ** 2).mean() / 2)),
-               zp_rms=float((zp ** 2).mean().sqrt()), C_rms=float((out['C'] ** 2).mean().sqrt()))
-    return loss, rec
+    return l_mr, slope_b, l_sl, l_bg
+
+
+def training_objective(a, head, col, o, il, c, m, nbr, lgm, det_features, sim, monitor):
+    """Share the full field once, and keep the existing hard pairs for the regularizers."""
+    from simcode.simulate.batches import z_target_px
+    fr, gt = o['frames'], o['gt']
+    features = None
+    rows = m
+    rec = {}
+    if a.aux_mix:
+        features = shared_features(head, fr, nbr, il, det_features)
+        terms = aux_mix.mixture_terms(head, features, gt, z_target_px(gt['z'], sim), a.halo)
+    if a.cand_mix:
+        rows, g, k, hard, missed = candidate_mix.neighborhoods(
+            c, gt, m, (len(fr), *fr.shape[-2:]), a.halo)
+        covered = len(g.unique())
+        rec.update(mix_covered=covered, mix_skipped=missed, mix_edges=len(k))
+    out = t = tz = loss = None
+    if rows is not None and len(rows['b']):
+        b, iy, ix = rows['b'], rows['iy'], rows['ix']
+        p = lgm[b, iy, ix].sigmoid()
+        out = apply_to_candidates(head, col, fr, il, b, iy, ix, rows['x'], rows['y'], nbr, p,
+                                  features=features, det_features=det_features)
+        monitor.outputs(out)
+        if a.cand_mix:
+            if covered:
+                loss = candidate_mix.nll(out, gt, z_target_px(gt['z'], sim), g, k, F.logsigmoid(rows['logit']))
+                rec['mix_nll'] = loss.item()
+            out = ({key: out[key][hard] for key in ('x','y','I','bg','z','bz','lsz','lsxy')}
+                   if m is not None else None)
+    if m is not None:
+        with torch.no_grad():
+            t = emitter_targets(o, m, col)
+            wt = nn_weights(gt['fov'][m['g']], m['nn']) if a.nnw or a.illum else torch.ones_like(m['nn'])
+            tz = z_target_px(gt['z'][m['g']], sim)
+        if a.cand_mix:
+            mr, slope, sl, bg = hard_regularizers(out, t, wt, (m['nn'] >= 2.).float())
+            regularizer = 0.1 * bg + a.w_mr * mr + a.w_slope * sl
+            loss = regularizer if loss is None else loss + regularizer
+            rec.update(mr=mr.item(), slope_iso=slope.item(), bg=bg.item())
+        else:
+            loss, rec = loss_terms(out, t, m, wt, tz, a.w_mr, a.w_slope)
+    if a.aux_mix:
+        loss = aux_mix.add_loss(terms[0].new_zeros(()) if loss is None else loss, rec, terms, a.aux_mix)
+    if a.aux_mix or a.cand_mix:
+        rec.update(n=len(m['g']) if m is not None else 0, loss=loss.item() if loss is not None else 0.)
+    return loss, rec, out, t, tz
 
 
 # ------------------------------------------------------------------------------------------------ pass-2 held-out
@@ -206,6 +260,9 @@ def parser():
     ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_frame', 'dense_det'))
     ap.add_argument('--readout', choices=('psf', 'free'), default='psf')
     ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
+    mix = ap.add_mutually_exclusive_group()
+    mix.add_argument('--aux_mix', type=float, default=0., metavar='W', help='training-only pixel count and mixture weight')
+    mix.add_argument('--cand_mix', action='store_true', help='train the joint Gaussian with a two-pixel candidate mixture')
     ap.add_argument('--unet_ch', type=int, nargs=3, default=UNET_CH, help='full, half and quarter resolution widths')
     ap.add_argument('--unet_norm', choices=('pixel', 'batch'), default='pixel')
     ap.add_argument('--frame_unet_ch', type=int, nargs=3, help='unet2 frame encoder widths (default follows --unet_ch)')
@@ -257,6 +314,8 @@ def main(argv=None):
     if a.emitter_arch is None:
         a.emitter_arch = 'patch' if a.trunk is None and a.readout == 'psf' else 'dense'
     a.trunk = a.trunk or 'dense'
+    if not math.isfinite(a.aux_mix) or a.aux_mix < 0:
+        raise SystemExit('--aux_mix must be finite and nonnegative')
     if a.frame_unet_ch is not None and a.trunk != 'unet2':
         raise SystemExit('--frame_unet_ch requires --trunk unet2')
     if a.sched == 'step' and (not a.step_every or a.step_every < 1 or not 0 < a.gamma <= 1):
@@ -279,13 +338,15 @@ def main(argv=None):
 
 
 def train_pass1(a):
-    from simcode.simulate.batches import TrainingBatches, Z_RANGE_UM, Z_UNIF, BRIGHT_TAIL, z_target_px
+    from simcode.simulate.batches import TrainingBatches, Z_RANGE_UM, Z_UNIF, BRIGHT_TAIL
     from simcode.emitter.heldout import default_path, HOLD5_NAME, eval_hold, validate_halo
     from simcode.detector.model import load as load_det
     from simcode.detector.select import select_subpixel
     hold = default_path(4, a.emitter_arch != 'patch', a.halo)
     if a.hold is None and os.path.isfile(hold): a.hold = hold
     args = dict(vars(a), arch=ARCH, paper=1, bright_tail=','.join(f'{v:g}' for v in BRIGHT_TAIL))
+    if not a.aux_mix: args.pop('aux_mix')
+    if not a.cand_mix: args.pop('cand_mix')
     args.update(z3d=1, z_range_um=list(Z_RANGE_UM), z_unif=Z_UNIF)
     torch.manual_seed(a.seed)
     det, _ = load_det(a.detector)
@@ -297,7 +358,7 @@ def train_pass1(a):
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, False, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
                              args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch,
-                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout, unet_norm=a.unet_norm)
+                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout, unet_norm=a.unet_norm, aux_mix=a.aux_mix)
     col = PSFCol(gen.rs['0.5nM'].sim) if a.readout == 'psf' else None
     cols = [PSFCol(r['0.5nM'].sim) for r in gen.rsm] if col is not None and getattr(gen, 'calibs', None) else None
     Hd = torch.load(a.hold, weights_only=False) if a.hold else None
@@ -322,19 +383,12 @@ def train_pass1(a):
             c = select_subpixel(lgm, dd['dxy'].float(), candidate_count(side, a.halo), p_min=NBR_PMIN, radius=0.7)
             kp = torch.isfinite(c['logit'])
             nbr = nbr_map(lgm, *(c[k][kp] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit')))
-            c = dict(c, logit=torch.where(c['logit'] >= 0, c['logit'], torch.full_like(c['logit'], -float('inf'))))   # targets p >= 0.5
-            m = match_gt(o, c, halo=a.halo)
-        if m is None:
+            c5 = dict(c, logit=torch.where(c['logit'] >= 0, c['logit'], torch.full_like(c['logit'], -float('inf'))))   # targets p >= 0.5
+            m = match_gt(o, c5, halo=a.halo)
+        if m is None and not (a.aux_mix or a.cand_mix):
             sched.step(); continue
-        with torch.no_grad():
-            t = emitter_targets(o, m, col)
-            fov = o['gt']['fov'][m['g']]
-            wt = nn_weights(fov, m['nn']) if a.nnw else torch.ones_like(m['nn'])
-            p_own = torch.sigmoid(lgm[m['b'], m['iy'], m['ix']])
-        out = apply_to_candidates(head, col, fr, None, m['b'], m['iy'], m['ix'], m['x'], m['y'],
-                                  nbr, p_own, det_features=dd.get('features'))
-        tz = z_target_px(o['gt']['z'][m['g']], gen.rsm[o['calib_i']]['0.5nM'].sim if getattr(gen, 'calibs', None) else gen.rs['0.5nM'].sim)
-        loss, rec = loss_terms(out, t, m, wt, tz, a.w_mr, a.w_slope)
+        sim = gen.rsm[o['calib_i']]['0.5nM'].sim if getattr(gen, 'calibs', None) else gen.rs['0.5nM'].sim
+        loss, rec, out, t, tz = training_objective(a, head, col, o, None, c, m, nbr, lgm, dd.get('features'), sim, monitor)
         step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS, monitor)
         if step % a.log_every == 0 or step == a.steps:
             r = log_record(step, t0, sched, acc, IS, GS, **monitor.flush())
@@ -352,37 +406,43 @@ def train_pass1(a):
 def step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS, monitor):
     """optimizer step (skipped for a non-finite loss) + the running log accumulation"""
     opt.zero_grad(set_to_none=True)
-    monitor.outputs(out)
-    if torch.isfinite(loss):
+    if loss is not None and torch.isfinite(loss):
         loss.backward()
         monitor.grad_norm(torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0))
         opt.step()
-    else:
+    elif loss is not None:
         acc['nonfinite'] = acc.get('nonfinite', 0) + 1
     sched.step()
     with torch.no_grad():
-        Ig = t['Ig']
-        IS.append(out['I'].detach()); GS.append(Ig)
-        for k, v in dict(rec, **z_metrics(out, t['tx'], t['ty'], tz, Ig.sum(1))).items():
+        if t is not None:
+            Ig = t['Ig']
+            IS.append(out['I'].detach()); GS.append(Ig)
+            rec.update(z_metrics(out, t['tx'], t['ty'], tz, Ig.sum(1)))
+        for k, v in rec.items():
             acc[k] = acc.get(k, 0) + v
         acc['_n'] = acc.get('_n', 0) + 1
 
 
 def log_record(step, t0, sched, acc, IS, GS, **extra):
     nn_ = acc.pop('_n', 1)
-    Ia, Ga = torch.cat(IS), torch.cat(GS); IS.clear(); GS.clear()
-    r = dict(step=step, t=round(time.time() - t0), lr=sched.get_last_lr()[0], slope=mod_slope(Ia, Ga), **extra,
+    slope = mod_slope(torch.cat(IS), torch.cat(GS)) if IS else None
+    IS.clear(); GS.clear()
+    # Coverage counters are totals over the log window, including entirely missed batches.
+    totals = {k: acc.pop(k) for k in ('mix_covered', 'mix_skipped', 'mix_edges') if k in acc}
+    r = dict(step=step, t=round(time.time() - t0), lr=sched.get_last_lr()[0], slope=slope, **extra, **totals,
              **{k: v / nn_ for k, v in acc.items()})
     acc.clear()
     return r
 
 
 def train_pass2(a):
-    from simcode.simulate.batches import TrainingBatches, z_target_px, P_STD
+    from simcode.simulate.batches import TrainingBatches, P_STD
     from simcode.detector.model import load as load_det
     from simcode.emitter.model import load as load_net
     a.p_std = P_STD          # share of SIMCODE-pattern FOVs (fixed recipe, models/README.md; stored in args)
     args = dict(vars(a), arch=ARCH)
+    if not a.aux_mix: args.pop('aux_mix')
+    if not a.cand_mix: args.pop('cand_mix')
     torch.manual_seed(a.seed)
     side = a.size + 2*a.halo
     gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')], bnoise=bnoise_of(a), p_std=a.p_std)
@@ -395,7 +455,7 @@ def train_pass2(a):
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, True, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
                              args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch,
-                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout, unet_norm=a.unet_norm)
+                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout, unet_norm=a.unet_norm, aux_mix=a.aux_mix)
     col = PSFCol(gen.rs['0.5nM'].sim)
     if getattr(gen, 'calibs', None): col = [PSFCol(r['0.5nM'].sim) for r in gen.rsm]    # per-calib template columns
     cols = col if a.readout == 'psf' else None
@@ -424,16 +484,10 @@ def train_pass2(a):
             c, nbr, lgm = candidates_from_maps(dd, k=candidate_count(side, a.halo))
             c5 = dict(c, logit=torch.where(c['logit'] >= 0, c['logit'], torch.full_like(c['logit'], -float('inf'))))
             m = match_gt(o, c5, halo=a.halo)
-        if m is None:
+        if m is None and not (a.aux_mix or a.cand_mix):
             sched.step(); continue
-        with torch.no_grad():
-            t = emitter_targets(o, m, col)
-            wt = nn_weights(o['gt']['fov'][m['g']], m['nn'])
-            p_own = torch.sigmoid(lgm[m['b'], m['iy'], m['ix']])
-        out = apply_to_candidates(head, col, fr, il, m['b'], m['iy'], m['ix'], m['x'], m['y'],
-                                  nbr, p_own, det_features=dd.get('features'))
-        tz = z_target_px(o['gt']['z'][m['g']], gen.rsm[o['calib_i']]['0.5nM'].sim if getattr(gen, 'calibs', None) else gen.rs['0.5nM'].sim)
-        loss, rec = loss_terms(out, t, m, wt, tz, a.w_mr, a.w_slope)
+        sim = gen.rsm[o['calib_i']]['0.5nM'].sim if getattr(gen, 'calibs', None) else gen.rs['0.5nM'].sim
+        loss, rec, out, t, tz = training_objective(a, head, col, o, il, c, m, nbr, lgm, dd.get('features'), sim, monitor)
         step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS, monitor)
         if step % a.log_every == 0 or step == a.steps:
             r = log_record(step, t0, sched, acc, IS, GS, w_il=float(head.cin_il.weight.abs().mean()), **monitor.flush())
