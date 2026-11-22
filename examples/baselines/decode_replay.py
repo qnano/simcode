@@ -98,8 +98,9 @@ class Live:
             torch.manual_seed(seed)
         from simcode.training.scenes import scene_packet
         for _ in range(n):
-            with torch.no_grad():
-                yield scene_packet(self.source, self.source.batch(self.batch), self.halo)
+            with torch.no_grad():                      # leave no_grad before yielding: the consumer trains
+                q = scene_packet(self.source, self.source.batch(self.batch), self.halo)
+            yield q
 
 
 def replay(folder, threshold, consume=None, *, live=None, steps=None):

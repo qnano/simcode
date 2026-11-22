@@ -96,16 +96,16 @@ def test_retrain_recipe(tmp_path):
     def inspect(argv, *args, **kw):
         is_head = 'emitter' in argv[2]
         a = (emitter if is_head else detector)().parse_args(argv[3:])
-        assert a.opt == 'lion' and a.lr == 1e-5 and a.sched == 'step' and a.gamma == .5
         assert a.init in (None,'') and a.nnw == 0 and a.all_labels and a.deterministic
         assert a.photon_scale == .7 and a.no_bright_tail
         if is_head:
             assert (a.frame_ch,a.head_ch,a.head_blocks,a.unet_norm) == (48,64,3,'batch')
             assert a.readout == 'free' and a.derive_scaling and a.dxy_range == 1.5
             assert a.unet_ch == a.frame_unet_ch == [48,96,192]
+            assert a.opt == 'lion' and a.lr == 1e-5 and a.sched == 'step' and a.gamma == .5
             assert (a.hold_steps, a.step_every) == (51036,10207)
         else:
-            assert (a.hold_steps, a.step_every) == (10000,2000)
+            assert a.opt == 'adamw' and a.lr == 1e-3 and a.pct == .05
         calls.append(a.steps+1)
         if len(calls) == 4: raise LastStage
     ds = SimpleNamespace(c=c, dir=lambda s:str(tmp_path/s), summary=lambda s:dict(calib_avg='existing',
@@ -113,7 +113,7 @@ def test_retrain_recipe(tmp_path):
     with pytest.raises(ValueError, match='photon_scale'): training.run(ds)
     c['train']['photon_scale'] = .7
     with pytest.raises(LastStage): training.run(ds)
-    assert calls == [20000,102071,20001,102071]
+    assert calls == [40001,102071,40001,102071]
 
 
 def test_calibration_counts_empty_windows(tmp_path):
