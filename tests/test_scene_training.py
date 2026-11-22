@@ -105,6 +105,8 @@ def test_widefield_free_readout_and_tubulin_config():
     assert t['readout'] == 'free' and t['all_labels'] and t['nnw'] is False and t['deterministic']
     assert t['frame_ch'] == 48 and t['unet_ch'] == [48, 96, 192] == t['frame_unet_ch'] and t['dxy_range'] == 1.5
     assert (e['steps'], e['opt'], e['lr'], e['hold_steps']) == (204141, 'lion', 1e-5, 102071)
+    d = tubulin['plain']['detector']
+    assert (d['opt'], d['lr'], d['hold_steps'], d['step_every'], d['min_on']) == ('lion', 1e-4, 20000, 4000, 0.)
     assert tubulin['plain']['sim']['phot'] == [180., 2700.]
 
 

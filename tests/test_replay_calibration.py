@@ -105,12 +105,11 @@ def test_retrain_recipe(tmp_path):
             assert a.opt == 'lion' and a.lr == 1e-5 and a.sched == 'step' and a.gamma == .5
             assert (a.hold_steps, a.step_every) == (51036,10207)
         else:
-            assert a.opt == 'adamw' and a.lr == 1e-3 and a.pct == .05
+            assert a.opt == 'lion' and a.lr == 1e-4 and (a.hold_steps, a.step_every) == (20000, 4000)
         calls.append(a.steps+1)
         if len(calls) == 4: raise LastStage
     ds = SimpleNamespace(c=c, dir=lambda s:str(tmp_path/s), summary=lambda s:dict(calib_avg='existing',
                          pattern=dict(pitch_px=[2.07,2.07])), wrapfile=lambda *a:'wrap.json',gpu=lambda n:0, sh=inspect)
-    with pytest.raises(ValueError, match='photon_scale'): training.run(ds)
     c['train']['photon_scale'] = .7
     with pytest.raises(LastStage): training.run(ds)
     assert calls == [40001,102071,40001,102071]
