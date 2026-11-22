@@ -183,6 +183,9 @@ def parser():
     ap.add_argument('--check', type=int, default=0, help='1: zero-init check only')
     ap.add_argument('--ref_detector', default=argparse.SUPPRESS)
     ap.add_argument('--ref_emitter', default=argparse.SUPPRESS)
+    ap.add_argument('--photon_scale', type=float, default=1.)
+    ap.add_argument('--no_bright_tail', action='store_true')
+    ap.add_argument('--hold_steps', type=int)
     loop.options(ap)
     ap.add_argument('--derive_scaling', action='store_true', default=argparse.SUPPRESS)
     ap.add_argument('--dxy_range', type=float, default=argparse.SUPPRESS)
@@ -253,12 +256,13 @@ def train(a, checkpoint_callback=None, references=()):
     if not a.cand_mix: args.pop('cand_mix')
     loop.seed(a.seed, args.get('deterministic'))
     if not a.illum:
-        args.update(paper=1, bright_tail=','.join(f'{v:g}' for v in BRIGHT_TAIL), z3d=1,
+        args.update(paper=1, bright_tail=None if a.no_bright_tail else ','.join(f'{v:g}' for v in BRIGHT_TAIL), z3d=1,
                     z_range_um=list(Z_RANGE_UM), z_unif=Z_UNIF)
         det, _ = load_det(a.detector)
     side = a.size + 2*a.halo
     gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')],
-                          bnoise=parse_bnoise(a.bnoise), p_std=args.get('p_std'))
+                          bnoise=parse_bnoise(a.bnoise), p_std=args.get('p_std'),
+                          photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail)
     if a.illum: det, _ = load_det(a.detector)
     else: args.update(heights=gen.heights())
     if a.emitter_arch == 'dense_det': args['det_ch'] = det.head[-1].in_channels

@@ -96,7 +96,11 @@ def z_target_px(z_um, sim):
 
 
 class TrainingBatches:
-    def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None):
+    def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None, photon_scale=1., bright_tail=True):
+        self.photon_scale = float(photon_scale)
+        if not math.isfinite(self.photon_scale) or self.photon_scale <= 0:
+            raise ValueError("photon_scale must be finite and positive")
+        self.bright_tail = bright_tail
         # calib (2026-11-11 psf3d retrain; None = the presets' PSF): list of in-situ calib jsons (e.g. the averaged
         # *_psf3d_avg.json of a movie) replacing the presets' PSF; one is drawn uniformly per batch (o['calib_i']), the
         # preset (pattern / camera / emitter model) is drawn as before. Both presets of one calib share its Simulator / PSF bank.
@@ -151,6 +155,12 @@ class TrainingBatches:
             self.ci = int(torch.randint(0, len(self.calibs), (1,)).item()); self.rs = self.rsm[self.ci]
         return self.rs[pre]
 
+    def _scene(self, rs, nb, em, **background):
+        # Scale the final brightness after any clipping, paper draw and tail replacement.
+        if self.photon_scale != 1.:
+            em['bright'] = em['bright'] * self.photon_scale
+        return rs.scene(nb, em=em, **background)
+
     def emitter_batch(self, nb, dens=(0.0005, 0.06), photons=(40.0, 6000.0), pair_frac=0.25, bgr=(1.0, 30.0), pair_curr=False,
               med_photons=None, em_photons=None, paper=False, tau_r=(2.0, 80.0), bright_tail=None):
         # bright_tail (iteration 31, critic 30 #5): (frac, lo, hi) -> that fraction of the emitters gets log-uniform lo-hi
@@ -169,7 +179,7 @@ class TrainingBatches:
         em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
         if paper:      # iteration 30b (user): paper-matched photons, replaces both draws above
             em['bright'] = paper_bright(pre, nb, em['fov'], em['z'], rs)
-        if bright_tail is not None and bright_tail[0] > 0:
+        if self.bright_tail and bright_tail is not None and bright_tail[0] > 0:
             sel = torch.rand(N, device=dev) < bright_tail[0]
             bt = lu(bright_tail[1], bright_tail[2], N) / 6.0 * rs.tirf_factor(em['z'])
             em['bright'] = torch.where(sel, bt, em['bright'])
@@ -181,7 +191,7 @@ class TrainingBatches:
         save = dict(rs.p)
         rs.p['depth'] = (dep, min(1.0, dep + 0.03))
         try:
-            o = rs.scene(nb, em=em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
+            o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
                          fluct=1.5 * torch.rand(1).item() * (b0 / 11.7).sqrt())
         finally:
             rs.p.clear(); rs.p.update(save)
@@ -211,7 +221,7 @@ class TrainingBatches:
         save = dict(rs.p)
         rs.p['depth'] = (dep, min(1.0, dep + 0.03))
         try:
-            o = rs.scene(nb, em=em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
+            o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
                          fluct=1.5 * torch.rand(1).item() * (b0 / 11.7).sqrt())
         finally:
             rs.p.clear(); rs.p.update(save)
@@ -233,7 +243,7 @@ class TrainingBatches:
         N = len(em['fov'])
         if mix == 'paper':
             em['bright'] = paper_bright(pre, nb, em['fov'], em['z'], rs, med0=QMED[pre], sd=0.45)
-            if bright_tail is not None and bright_tail[0] > 0:
+            if self.bright_tail and bright_tail is not None and bright_tail[0] > 0:
                 sel = torch.rand(N, device=dev) < bright_tail[0]
                 bt = lu(bright_tail[1], bright_tail[2], N) / 6.0 * rs.tirf_factor(em['z'])
                 em['bright'] = torch.where(sel, bt, em['bright'])
@@ -250,7 +260,7 @@ class TrainingBatches:
         rs.p['depth'] = (dep, min(1.0, dep + 0.03))
         rs.p['step_sd'] = step_sd[0] + (step_sd[1] - step_sd[0]) * torch.rand(1).item()
         try:
-            o = rs.scene(nb, em=em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
+            o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
                          fluct=1.5 * torch.rand(1).item() * (b0 / 11.7).sqrt())
         finally:
             rs.p.clear(); rs.p.update(save)

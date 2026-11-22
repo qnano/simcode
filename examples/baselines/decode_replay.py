@@ -1,0 +1,304 @@
+"""Replay one complete Tubulin SIMCODE stage using the read-only DECODE fork.
+
+python -m examples.baselines.decode_replay STREAM/emitter --dry-run
+python -m examples.baselines.decode_replay STREAM/emitter --out decode-emitter.pt
+python -m examples.baselines.decode_replay --live RUN/train/emitter/args.json --steps N --out decode.pt
+
+--live draws the scenes from the same simulator and recipe as that SIMCODE stage (its stored config), with SIMCODE's
+labels, instead of an exported stream: the same training distribution without hundreds of GB of packets. The training
+stream uses its own seed; the validation batches are fixed and seeded separately.
+
+Export with all_labels and export_scenes. One packet is one update. The fork's
+reference.yaml provides the network, optimizer and validation-driven schedule.
+Frames and photon labels are already in detected photoelectrons. Keep the full
+context through the network and apply the loss only to the supervised square.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import yaml
+
+EDGES = [0, 100, 200, 500, 1000, 2000, 5000, np.inf]
+
+
+def batch_count(folder):
+    manifest = json.loads((folder/'stream.json').read_text())
+    if not manifest.get('complete') or manifest.get('batches', 0) <= 0:
+        raise ValueError(f'{folder}: incomplete or empty stream')
+    if manifest.get('all_labels') is False:
+        raise ValueError(f'{folder}: exact replay requires an all_labels stage')
+    return manifest['batches']
+
+
+def packet(path, threshold):
+    if isinstance(path, dict):
+        return _packet(path, 'live packet', threshold)
+    with np.load(path, allow_pickle=False) as p:
+        return _packet(p, path, threshold)
+
+
+def _packet(p, path, threshold):
+    if (('photon_unit' in p and str(p['photon_unit']) != 'detected photoelectrons') or
+            ('z_unit' in p and str(p['z_unit']) != 'um')):
+        raise ValueError(f'{path}: unsupported photon or z units')
+    frames, bg, halo = p['frames'], p['bg'], int(p['halo'])
+    b, t, h, w = frames.shape
+    if t != 3 or p['target_frames'].tolist() != [1] or bg.shape != frames.shape:
+        raise ValueError(f'{path}: expected three context frames and centre-frame background and labels')
+    if h != w or halo < 0 or 2*halo >= h:
+        raise ValueError(f'{path}: invalid supervised square')
+    x, y = p['gt_x'], p['gt_y']
+    phot = p['gt_phot'][:, 1]
+    fov = p['gt_fov']
+    emitter_ids = p['gt_id'] if 'gt_id' in p else np.arange(len(fov))
+    if len(np.unique(emitter_ids)) != len(fov):
+        raise ValueError(f'{path}: emitter IDs must be unique within the packet')
+    if np.any((fov < 0) | (fov >= b)):
+        raise ValueError(f'{path}: invalid emitter FOV')
+    inside = ((x.round() >= halo) & (x.round() < w-halo) &
+              (y.round() >= halo) & (y.round() < h-halo))
+    eligible = inside & (p['gt_onf'][:, 1] >= float(p['min_on']))
+    decode = eligible & (phot >= threshold)  # PhotonFilter.forward in the fork
+    labelled = p['gt_label']
+    counts = np.stack([np.histogram(phot[m], EDGES)[0] for m in
+                       (labelled, decode, inside & (phot >= threshold))])
+    if not np.array_equal(decode, labelled):
+        raise ValueError(f'{path}: label IDs differ {np.flatnonzero(decode != labelled)[:20].tolist()}, '
+                         f'DECODE threshold {threshold}, SIMCODE {float(p["min_phot"])}; '
+                         f'bins {EDGES[:-1]}, SIMCODE {counts[0].tolist()}, DECODE {counts[1].tolist()}')
+    ids = np.flatnonzero(eligible)
+    targets = np.stack((phot[ids], x[ids]-halo, y[ids]-halo, p['gt_z'][ids]*1000), axis=1)
+    return SimpleNamespace(frames=frames, bg=bg[:, 1, halo:h-halo, halo:w-halo],
+                           ids=emitter_ids[ids], fov=fov[ids], targets=targets, labels=emitter_ids[labelled],
+                           photons=phot[labelled], halo=halo, size=h-2*halo,
+                           counts=counts)
+
+
+class Live:
+    """Scenes of a SIMCODE plain stage, drawn live: the simulator and labels of its stored config (args.json)."""
+    def __init__(self, args_json, seed, batch=None):
+        import torch
+        from simcode.plain import train
+        from simcode.setups.plain import scene_source
+        a = json.loads(Path(args_json).read_text())
+        c = a['config']
+        e = c['emitter']
+        self.halo, self.batch = int(e.get('halo', 0)), int(batch or e['batch'])
+        self.source = scene_source(c, train.make_sim(c, e['size'], self.halo))
+        self.generator_seed = seed
+        torch.manual_seed(seed)
+
+    def packets(self, n, seed=None):
+        import torch
+        if seed is not None:
+            torch.manual_seed(seed)
+        from simcode.training.scenes import scene_packet
+        for _ in range(n):
+            with torch.no_grad():                      # leave no_grad before yielding: the consumer trains
+                q = scene_packet(self.source, self.source.batch(self.batch), self.halo)
+            yield q
+
+
+def replay(folder, threshold, consume=None, *, live=None, steps=None):
+    n = steps if live is not None else batch_count(folder)
+    stream = live.packets(n) if live is not None else (folder/f'{i:08d}.npz' for i in range(n))
+    counts = np.zeros((3, len(EDGES)-1), dtype=np.int64)
+    geometry = None
+    for step, item in enumerate(stream):
+        q = packet(item, threshold)
+        shape = (len(q.frames), q.size, q.halo)
+        if geometry and geometry != shape:
+            raise ValueError(f'{folder}: batch shape or halo changed at {step}')
+        geometry = shape
+        counts += q.counts
+        if consume:
+            consume(step, q)
+    b, size, halo = geometry
+    return dict(steps=n, batches=n, batch_size=b, core=size, halo=halo, supervised_pixels=n*b*size**2,
+                photon_bins_lower=EDGES[:-1], simcode=counts[0].tolist(), decode=counts[1].tolist(),
+                photon_only_inside_core=counts[2].tolist())
+
+
+def epoch_batches(hp, batch):
+    # Acquisition mode, no padding, three-frame context, drop_last=True.
+    return max(1, (hp['pseudo_ds_size'] - 2) // batch)
+
+
+class DecodeTrainer:
+    def __init__(self, reference, training, validation, device, overrides=None):
+        import torch
+        from decode.neuralfitter.models import SigmaMUNet
+        from decode.neuralfitter import scale_transform
+        from decode.utils import param_io
+
+        p = param_io.load_params(str(reference))
+        hp = p.HyperParameter
+        # Some decode2 revisions omit this SigmaMUNet.parse input from reference.yaml.
+        # Use the fork's own explicit initialization setting from its training template.
+        if not hasattr(hp.arch_param, 'init_custom'):
+            template = reference.parents[3]/'config/template.yaml'
+            hp.arch_param.init_custom = yaml.safe_load(template.read_text())['HyperParameter']['arch_param']['init_custom']
+        self.threshold = hp.emitter_label_photon_min
+        if isinstance(validation, Live):
+            self.valid = [packet(v, self.threshold) for v in validation.packets(8, seed=validation.generator_seed)]
+            sample = [packet(v, self.threshold) for v in training.packets(8, seed=training.generator_seed + 1)]
+            import torch
+            torch.manual_seed(training.generator_seed)          # the training stream starts at its own seed
+        else:
+            self.valid = [packet(validation/f'{i:08d}.npz', self.threshold) for i in range(batch_count(validation))]
+            # Estimate the fork's scaling inputs from the first training packets.
+            # These packets are still consumed exactly once by the optimizer.
+            sample = [packet(training/f'{i:08d}.npz', self.threshold) for i in range(min(8, batch_count(training)))]
+        for key, value in (overrides or {}).items():
+            if value is None: continue
+            if key == 'lr': hp.opt_param.lr = value
+            else: setattr(hp.learning_rate_scheduler_param, key, value)
+        size = sample[0].size
+        ph = np.concatenate([v.photons for v in sample])
+        if not len(ph):
+            raise ValueError('no positive labels in the training sample for DECODE scaling')
+        p.Simulation.intensity_mu_sig = [float(ph.mean()), float(ph.std())]
+        zmax = max(np.abs(v.targets[:, 3]).max(initial=0.) for v in sample)
+        p.Simulation.emitter_extent[2] = [-max(zmax, 1.), max(zmax, 1.)]
+        p.Simulation.bg_uniform = [float(min(v.bg.min() for v in sample)), float(max(v.bg.max() for v in sample))]
+        p = param_io.autoset_scaling(p)
+        p.Simulation.img_size = [size, size]
+        p.Simulation.psf_extent = [[-.5, size-.5], [-.5, size-.5], None]
+        p.Hardware.device = device
+        self.hp = hp.to_dict()
+        self.params = p
+        self.net = SigmaMUNet.parse(p).to(device)
+        self.loss = self.net.create_loss(p)
+        self.frame_scale = scale_transform.AmplitudeRescale.parse(p)
+        self.target_scale = scale_transform.ParameterListRescale.parse(p)
+        self.opt = getattr(torch.optim, hp.optimizer)(self.net.parameters(), **hp.opt_param.to_dict())
+        self.scheduler = getattr(torch.optim.lr_scheduler, hp.learning_rate_scheduler)(
+            self.opt, **hp.learning_rate_scheduler_param.to_dict())
+
+    def objective(self, q):
+        import torch
+        from decode import EmitterSet
+        from decode.neuralfitter.em_filter import PhotonFilter
+        from decode.neuralfitter.target_generator import ParameterListTarget
+
+        p = self.params
+        if q.size != p.Simulation.img_size[0]:
+            raise ValueError('training and validation need the same supervised square')
+        fov = torch.from_numpy(q.fov).long()
+        gt = torch.from_numpy(q.targets).float()
+        em = EmitterSet(gt[:, 1:], gt[:, 0], fov, id=torch.from_numpy(q.ids), xy_unit='px')
+        em = PhotonFilter(self.threshold).forward(em)
+        if not np.array_equal(em.id.numpy(), q.labels):
+            raise ValueError('fork PhotonFilter selected different emitter IDs')
+        b = len(q.frames)
+        counts = torch.bincount(em.frame_ix, minlength=b)
+        # Eligibility uses SIMCODE pixel-centre rounding, including half-pixel
+        # ties. The wider packing extent keeps every already-checked ID.
+        extent = (-1., q.size)
+        pack = ParameterListTarget(int(counts.max()), extent, extent, ix_low=0, ix_high=b-1)
+        targets = self.target_scale.forward(*pack.forward(em, torch.from_numpy(q.bg)))
+        if not torch.equal(targets[1].sum(1), counts):
+            raise ValueError('fork target generator dropped a labelled emitter')
+        device = p.Hardware.device
+        x = self.frame_scale.forward(torch.from_numpy(q.frames).float().to(device))
+        out = self.net(x.unsqueeze(2))
+        s = slice(q.halo, q.halo+q.size)
+        return self.loss(out[..., s, s], [v.to(device) for v in targets], None).mean()
+
+    def update(self, step, q):
+        import torch
+        self.net.train()
+        self.opt.zero_grad(set_to_none=True)
+        loss = self.objective(q)
+        if not torch.isfinite(loss):
+            raise ValueError(f'non-finite DECODE loss at step {step}')
+        loss.backward()
+        if self.params.HyperParameter.grad_mod:
+            torch.nn.utils.clip_grad_norm_(self.net.parameters(), .03)
+        self.opt.step()
+        every = epoch_batches(self.hp, len(q.frames))
+        # decode.instance starts training at epoch 0 and steps its scheduler from epoch 1.
+        if (step+1) % every == 0 and (step+1)//every >= 2:
+            self.net.eval()
+            with torch.no_grad():
+                score = sum(float(self.objective(v))*len(v.frames) for v in self.valid)
+            value = score / sum(len(v.frames) for v in self.valid)
+            self.scheduler.step(value)
+            print(json.dumps(dict(step=step, validation_loss=value, lr=self.opt.param_groups[0]['lr'])), flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('stream', type=Path, nargs='?')
+    parser.add_argument('--live', type=Path, help="a SIMCODE plain stage's args.json: draw its scenes live")
+    parser.add_argument('--steps', type=int, help='--live: updates (one batch each)')
+    parser.add_argument('--seed', type=int, default=20261122, help='--live: seed of the training stream (validation: seed + 7)')
+    parser.add_argument('--lr', type=float, help='override of the reference learning rate')
+    parser.add_argument('--patience', type=int, help='override of the plateau patience (epochs)')
+    parser.add_argument('--cooldown', type=int, help='override of the plateau cooldown (epochs)')
+    parser.add_argument('--save-every', type=int, default=0, help='also save the weights every N updates')
+    parser.add_argument('--decode-root', type=Path, default=Path.home()/'decode2')
+    parser.add_argument('--out', type=Path, help='native DECODE state dict, with a .params.json alongside')
+    parser.add_argument('--validation', type=Path, help='fixed exported validation stream (default STREAM/validation)')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--device', default='cuda')
+    args = parser.parse_args(argv)
+    root = args.decode_root.expanduser().resolve()
+    reference = root/'decode/utils/reference_files/reference.yaml'
+    hp = yaml.safe_load(reference.read_text())['HyperParameter']
+    threshold = hp['emitter_label_photon_min']
+    live = valid_live = None
+    if args.live:
+        if args.steps is None or args.stream is not None:
+            parser.error('--live needs --steps and no stream')
+        live, valid_live = Live(args.live, args.seed), Live(args.live, args.seed + 7)
+        nvalid = 8
+    else:
+        valid = args.validation or args.stream/'validation'
+        nvalid = batch_count(valid) if valid.exists() else 0
+    trainer = None
+    if not args.dry_run:
+        if args.out is None or not nvalid:
+            parser.error('training needs --out and a validation stream')
+        import torch
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(root))
+        import decode
+        if Path(decode.__file__).resolve().parent != root/'decode':
+            raise ValueError('DECODE import did not resolve to --decode-root')
+        overrides = dict(lr=args.lr, patience=args.patience, cooldown=args.cooldown)
+        if live is not None:
+            trainer = DecodeTrainer(reference, live, valid_live, args.device, overrides)
+        else:
+            if valid.resolve() == args.stream.resolve():
+                parser.error('the validation stream must be separate from the training stream')
+            trainer = DecodeTrainer(reference, args.stream, valid, args.device, overrides)
+    if live is not None and args.dry_run:
+        args.steps = min(args.steps, 20)
+    def consume(step, q):
+        trainer.update(step, q)
+        if args.save_every and step and step % args.save_every == 0:
+            import torch
+            torch.save(trainer.net.state_dict(), args.out.with_suffix(f'.step{step}.pt'))
+    result = replay(args.stream, threshold, consume if trainer else None, live=live, steps=args.steps)
+    if trainer and args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+    result.update(optimizer=hp['optimizer'], **hp['opt_param'], scheduler=hp['learning_rate_scheduler'],
+                  **hp['learning_rate_scheduler_param'], epoch_batches=epoch_batches(hp, result['batch_size']),
+                  validation_batches=nvalid, photon_threshold=threshold)
+    if trainer:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(trainer.net.state_dict(), args.out)
+        params = trainer.params.to_dict()
+        params['HyperParameter']['batch_size'] = result['batch_size']
+        params['Meta']['replay'] = result
+        args.out.with_suffix('.params.json').write_text(json.dumps(params, indent=2, default=lambda v: v.item() if hasattr(v, 'item') else str(v)))
+    print(json.dumps(result, default=lambda v: v.item() if hasattr(v, 'item') else str(v)))
+
+
+if __name__ == '__main__':
+    main()

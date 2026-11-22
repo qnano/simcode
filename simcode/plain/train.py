@@ -70,7 +70,8 @@ def _detector(c, out, init):
         else: dmodel.init_T(net, sd)
     Hd = hold_batches(sim, 16, 16, 777)
     source = scene_source(c, sim)
-    loop.train(net, source, d, args, out, evaluate=lambda: eval_detector(net, Hd, source=source, halo=halo))
+    loop.train(net, source, d, args, out, validation_scenes=Hd,
+               evaluate=lambda: eval_detector(net, Hd, source=source, halo=halo))
 
 
 def candidates(det, fr):
@@ -167,7 +168,7 @@ def _emitter(c, out, detector, init):
             raise ValueError('Free intensity range must match the initial checkpoint')
         head.load_state_dict(state)
     Hd = hold_batches(sim, 16, 16, 909)
-    loop.train(head, source, e, args, out, detector=det,
+    loop.train(head, source, e, args, out, detector=det, validation_scenes=Hd,
                evaluate=lambda: eval_emitter(head, det, source, Hd, c['pixel_nm'], halo))
 
 

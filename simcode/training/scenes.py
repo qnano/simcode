@@ -64,15 +64,24 @@ class SceneSource:
         return values
 
 
-def export_scene(folder, step, source, scene, halo=0):
-    """One atomic, pickle-free NumPy packet per consumed batch. GT indices refer to the original rows."""
-    folder = Path(folder)
-    folder.mkdir(exist_ok=True, parents=True)
+def scene_packet(source, scene, halo=0):
+    """The NumPy packet of one batch: frames, background, GT rows, SIMCODE's labels and units. GT indices refer to the
+    original rows."""
     arrays = {k:scene[k] for k in ('frames', 'bg', 'rn', 'illum_input', 'patt', 'illum') if torch.is_tensor(scene.get(k))}
     arrays.update({'gt_'+k:v for k,v in scene['gt'].items() if torch.is_tensor(v)})
+    # One row is one emitter for all T frames, including its off frames.
+    arrays.setdefault('gt_id', torch.arange(len(scene['gt']['x']), dtype=torch.int64))
     arrays['gt_z_px'] = source.z_px(scene, scene['gt']['z'])
     arrays['gt_label'] = label_mask(source.truth(scene), *scene['frames'].shape[-2:], source.min_on, source.min_phot, halo)
-    output = folder / f'{step:08d}.npz'
-    atomic_savez(str(output), target_frames=np.arange(source.T) if source.target_frame is None else [source.target_frame],
-                 min_on=source.min_on, min_phot=source.min_phot, halo=halo, z_range_px=source.z_range_px, noise=json.dumps(source.noise),
-                 **{k:v.detach().cpu().numpy() for k,v in arrays.items()})
+    return dict(target_frames=np.arange(source.T) if source.target_frame is None else np.array([source.target_frame]),
+                min_on=np.array(source.min_on), min_phot=np.array(source.min_phot), halo=np.array(halo),
+                z_range_px=np.array(source.z_range_px), photon_unit=np.array('detected photoelectrons'), z_unit=np.array('um'),
+                id_scope=np.array('packet'), noise=np.array(json.dumps(source.noise)),
+                **{k:v.detach().cpu().numpy() for k,v in arrays.items()})
+
+
+def export_scene(folder, step, source, scene, halo=0):
+    """One atomic, pickle-free NumPy packet per consumed batch (scene_packet)."""
+    folder = Path(folder)
+    folder.mkdir(exist_ok=True, parents=True)
+    atomic_savez(str(folder / f'{step:08d}.npz'), **scene_packet(source, scene, halo))

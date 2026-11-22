@@ -62,6 +62,8 @@ def run(ds):
     c, Tc = ds.c, ds.c['train']
     if Tc['model'] and not Tc['quick']:
         return dict(model=Tc['model'], skipped=True, note='existing model from the config; nothing trained', checks=[])
+    if Tc['photon_scale'] is None:
+        raise ValueError('set train.photon_scale from photon_match before training')
     quick = Tc['quick']
     D = os.path.abspath(os.path.join(ds.dir('train'), 'quick' if quick else 'full')); os.makedirs(D, exist_ok=True)
     cal = config.resolve(ds.summary('psf')['calib_avg'])
@@ -97,7 +99,11 @@ def run(ds):
             for key in ('readout','frame_ch','unet_ch','frame_unet_ch','dxy_range'):
                 value = Tc[key]
                 if value is not None: a += ['--'+key, *map(str, value if isinstance(value, list) else [value])]
+        if Tc['photon_scale'] != 1.: a += ['--photon_scale', str(Tc['photon_scale'])]
+        if not Tc['bright_tail']: a.append('--no_bright_tail')
         if xt: a += xt.split()
+        if name in ('detector_pass2', 'emitter_pass2'):
+            a += Tc['extra'][name].split()
         a = ['-m', 'simcode.pipeline.run_with_overrides'] + a[1:] if a[0] == '-m' else a
         sh(name, a, os.path.join(D, name + '.log'), gpu=ds.gpu(need), wrap=W)
         trained[name] = os.path.join(d, 'final.pt')

@@ -132,7 +132,7 @@ def test_strict_scene_step_and_logged_output_gradients(tmp_path, window):
             loop.train(net, source, cfg, {}, tmp_path)
     provenance.run(tmp_path, dict(window=window), [psf], True, stage)
     rows = [json.loads(line) for line in (tmp_path/'log.jsonl').read_text().splitlines()]
-    assert json.loads((tmp_path/'stream/stream.json').read_text()) == dict(complete=True, batches=2)
+    assert json.loads((tmp_path/'stream/stream.json').read_text()) == dict(complete=True, batches=2, all_labels=True)
     assert (tmp_path/'stream/00000001.npz').is_file()
     assert len(rows[0]['gradients']['detector']['absmax']) == 4
     assert rows[0]['gradients']['detector']['zero'] != [0,1,2,3]
