@@ -18,7 +18,8 @@ def config(data='data/Tubulin-A647-3D', work='out/plain_smlm'):
                 plain=dict(psf=[str(Path(work)/'psf/tub3d_bead.psf.zip')], window=3,
                            pixel_nm=117., pixel_nm_y=127., camera=dict(adu_per_e=15.34, offset=394.1, rn_adu=4.5),
                            sim=dict(zr=[-.75, .6], phot=[180., 2700.]),
-                           detector=dict(steps=40000, ckpt_every=10000, eval_every=10000, checkpoint_steps=[15259, 30518]),
+                           detector=dict(steps=40000, ckpt_every=10000, eval_every=10000, checkpoint_steps=[15259, 30518],
+                                         min_on=0., min_phot=100.),          # DECODE's label rule: >= 100 photons in the frame
                            emitter=emitter),
                 train=dict(deterministic=True, nnw=False, all_labels=True, dxy_range=1.5, derive_scaling=True,
                            grad_steps=[1, 10], readout='free', frame_ch=48, unet_ch=[48, 96, 192], frame_unet_ch=[48, 96, 192]))
