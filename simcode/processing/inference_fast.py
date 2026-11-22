@@ -275,6 +275,7 @@ class QueuedFront:
         if self.precision not in PRECISIONS:
             raise ValueError(f'emitter precision {precision!r}: one of {", ".join(PRECISIONS)}')
         for h in self.emitters.values():
+            h.eval()
             h.bf16 = self.precision in ('bf16', 'fp16') and h.bf16
             h.amp_dtype = torch.float16 if self.precision == 'fp16' else torch.bfloat16
         self.compiled = UC.resolve(compile_emitter)

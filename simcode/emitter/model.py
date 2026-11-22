@@ -460,24 +460,47 @@ UNET_CH = (48, 96, 160)
 FRAME_CH = 16
 
 
+class BatchResBlock(nn.Module):
+    """Two normalized convolutions, with the second GELU after the residual addition."""
+    def __init__(self, ch, dilation):
+        super().__init__()
+        self.branch = nn.Sequential(nn.Conv2d(ch, ch, 3, padding=dilation, dilation=dilation),
+                                    nn.BatchNorm2d(ch), nn.GELU(),
+                                    nn.Conv2d(ch, ch, 3, padding=1), nn.BatchNorm2d(ch))
+
+    def forward(self, x):
+        return F.gelu(x + self.branch(x))
+
+
 class PixelUNet(nn.Module):
     """Two stride-two levels with additive skips. One stage sees 53 or 57 input pixels along
     each axis, depending on the output pixel modulo four. Two stages see 105 or 109 pixels,
     before the radius-four photon background and the 21-pixel candidate gather."""
-    def __init__(self, inputs, widths, outputs):
+    def __init__(self, inputs, widths, outputs, unet_norm='pixel'):
         super().__init__()
+        if unet_norm not in ('pixel', 'batch'):
+            raise ValueError(f'unknown U-Net normalization {unet_norm!r}')
+        batch = unet_norm == 'batch'
+        block = BatchResBlock if batch else DenseResBlock
+
+        def projection(conv):
+            return nn.Sequential(conv, nn.BatchNorm2d(conv.out_channels), nn.GELU()) if batch else conv
+
         c0, c1, c2 = widths
         self.input = nn.Conv2d(inputs, c0, 3, padding=1)
-        self.enc0 = DenseResBlock(c0, 1)
-        self.down1 = nn.Conv2d(c0, c1, 3, stride=2, padding=1)
-        self.enc1 = DenseResBlock(c1, 1)
-        self.down2 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
-        self.middle = DenseResBlock(c2, 1)
-        self.up1 = nn.Conv2d(c2, c1, 1)
-        self.dec1 = DenseResBlock(c1, 1)
-        self.up0 = nn.Conv2d(c1, c0, 1)
-        self.dec0 = DenseResBlock(c0, 1)
-        self.output = nn.Conv2d(c0, outputs, 1)
+        # The optional pass-2 illumination convolution contributes to this same input sum.
+        self.input_activation = nn.Sequential(nn.BatchNorm2d(c0), nn.GELU()) if batch else nn.GELU()
+        self.before_projection = nn.Identity() if batch else nn.GELU()
+        self.enc0 = block(c0, 1)
+        self.down1 = projection(nn.Conv2d(c0, c1, 3, stride=2, padding=1))
+        self.enc1 = block(c1, 1)
+        self.down2 = projection(nn.Conv2d(c1, c2, 3, stride=2, padding=1))
+        self.middle = block(c2, 1)
+        self.up1 = projection(nn.Conv2d(c2, c1, 1))
+        self.dec1 = block(c1, 1)
+        self.up0 = projection(nn.Conv2d(c1, c0, 1))
+        self.dec0 = block(c0, 1)
+        self.output = projection(nn.Conv2d(c0, outputs, 1))
 
     def forward(self, x, origin=(0, 0), illum=None, cin_il=None):
         h, w = x.shape[-2:]
@@ -490,23 +513,24 @@ class PixelUNet(nn.Module):
         x = self.input(x.contiguous(memory_format=torch.channels_last))
         if cin_il is not None:
             x = x + cin_il(illum.contiguous(memory_format=torch.channels_last))
-        s0 = self.enc0(F.gelu(x))
-        s1 = self.enc1(self.down1(F.gelu(s0)))
-        x = self.middle(self.down2(F.gelu(s1)))
-        x = self.dec1(s1 + F.interpolate(self.up1(F.gelu(x)), scale_factor=2, mode='bilinear', align_corners=False))
-        x = self.dec0(s0 + F.interpolate(self.up0(F.gelu(x)), scale_factor=2, mode='bilinear', align_corners=False))
+        s0 = self.enc0(self.input_activation(x))
+        s1 = self.enc1(self.down1(self.before_projection(s0)))
+        x = self.middle(self.down2(self.before_projection(s1)))
+        x = self.dec1(s1 + F.interpolate(self.up1(self.before_projection(x)), scale_factor=2, mode='bilinear', align_corners=False))
+        x = self.dec0(s0 + F.interpolate(self.up0(self.before_projection(x)), scale_factor=2, mode='bilinear', align_corners=False))
         return self.output(x)[..., top:top+h, left:left+w]
 
 
 class _UNetWindow:
     norm = 'pixel'  # crop_arguments supplies the movie-grid phase
 
-    def __init__(self, *, ch=UNET_CH, **kw):
+    def __init__(self, *, ch=UNET_CH, unet_norm='pixel', **kw):
+        self.unet_norm = unet_norm
         super().__init__(ch=ch, **kw)
 
     def _init_context(self, inputs, widths, head_ch):
         del self.cin, self.blk  # inherited patch input layers
-        self.context = PixelUNet(inputs, widths, head_ch)
+        self.context = PixelUNet(inputs, widths, head_ch, self.unet_norm)
         if self.illum:
             self.cin_il = nn.Conv2d(2 * self.T, widths[0], 3, padding=1, bias=False)
             nn.init.zeros_(self.cin_il.weight)
@@ -534,7 +558,7 @@ class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
         super().__init__(**kw)
 
     def _init_window_layers(self, widths, head_ch):
-        self.encoder = PixelUNet(2, widths if self.frame_unet_ch is None else self.frame_unet_ch, self.frame_ch)
+        self.encoder = PixelUNet(2, widths if self.frame_unet_ch is None else self.frame_unet_ch, self.frame_ch, self.unet_norm)
         self._init_context(self.T * self.frame_ch + 3, widths, head_ch)
 
     def encode_batch(self, frames, *, origin=(0, 0)):
@@ -591,6 +615,8 @@ def uses_psf(net):
 
 def build_emitter(args, illum):
     trunk = args.get('trunk', 'dense')
+    if args.get('unet_norm', 'pixel') != 'pixel' and trunk not in ('unet1', 'unet2'):
+        raise ValueError('--unet_norm batch requires a U-Net trunk')
     arch = args.get('emitter_arch', 'dense' if 'trunk' in args else 'patch')
     ch = args.get('ch')
     if ch is None:
@@ -609,6 +635,7 @@ def build_emitter(args, illum):
         return EmitterNetDenseFrame(**kw)
     if arch == 'dense':
         if trunk in ('unet1', 'unet2'):
+            kw['unet_norm'] = args.get('unet_norm', 'pixel')
             kw['ch'] = args.get('unet_ch', UNET_CH)
             if len(kw['ch']) != 3 or min(kw['ch']) < 1 or args.get('frame_ch', FRAME_CH) < 1:
                 raise ValueError('U-Net widths must be positive, with three values for --unet_ch')

@@ -23,6 +23,7 @@ LEAN = (24, 48, 80)
 # Frame width, context width, candidate width, candidate block count.
 ARMS = {
     'U2C': (FULL, FULL, 64, 3),
+    'U2C-BN': (FULL, FULL, 64, 3),
     'LeanFrame': (LEAN, FULL, 64, 3),
     'LeanContext': (FULL, LEAN, 64, 3),
     'LeanBoth': (LEAN, LEAN, 64, 3),
@@ -35,7 +36,8 @@ BINS = ('<1000', '1000-2500', '>2500')
 
 def model_args(arm):
     frame, context, width, blocks = ARMS[arm]
-    return dict(trunk='unet2', unet_ch=context, frame_unet_ch=frame, frame_ch=16,
+    return dict(trunk='unet2', unet_norm='batch' if arm == 'U2C-BN' else 'pixel',
+                unet_ch=context, frame_unet_ch=frame, frame_ch=16,
                 head_ch=width, head_blocks=blocks, readout='psf')
 
 

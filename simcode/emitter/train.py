@@ -34,6 +34,7 @@ import numpy as np, torch
 import torch.nn as nn
 import torch.nn.functional as F
 from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, SCHEDULES
+from simcode.emitter.monitor import EmitterMonitor
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
 from simcode.emitter.model import (build_emitter, UNET_CH, FRAME_CH, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
@@ -72,18 +73,20 @@ def z_metrics(out, tx, ty, tz, ph):
 
 
 def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_ch=16, det_ch=48, head_blocks=0,
-                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH, readout='psf', frame_unet_ch=None):
+                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH, readout='psf', frame_unet_ch=None, unet_norm='pixel'):
     """network to train from checkpoint ck (2D checkpoints get the zero z rows). illum: a pass-2 network; from a pass-1
     checkpoint its illumination weights are zero (it starts exactly at that network), from a pass-2 one it continues"""
     from simcode.config import resolve
     h = build_emitter(dict(ch=ch, bf16=bf16, emitter_arch=emitter_arch, head_ch=head_ch,
                            det_ch=det_ch, head_blocks=head_blocks, trunk=trunk, unet_ch=unet_ch, frame_ch=frame_ch,
-                           frame_unet_ch=frame_unet_ch, readout=readout), illum).to(dev)
+                           frame_unet_ch=frame_unet_ch, unet_norm=unet_norm, readout=readout), illum).to(dev)
     if not ck:
         return h
     checkpoint = torch.load(resolve(ck), map_location=dev, weights_only=False)
     source_args = checkpoint.get('args') or {}
     source_arch = source_args.get('emitter_arch', 'patch')
+    if source_args.get('unet_norm', 'pixel') != unet_norm:
+        raise ValueError(f'{ck}: --unet_norm must match the initial checkpoint')
     if source_args.get('trunk', 'dense') != trunk:
         raise ValueError(f'{ck}: --trunk must match the initial checkpoint')
     if source_args.get('readout', 'psf') != readout:
@@ -204,6 +207,7 @@ def parser():
     ap.add_argument('--readout', choices=('psf', 'free'), default='psf')
     ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
     ap.add_argument('--unet_ch', type=int, nargs=3, default=UNET_CH, help='full, half and quarter resolution widths')
+    ap.add_argument('--unet_norm', choices=('pixel', 'batch'), default='pixel')
     ap.add_argument('--frame_unet_ch', type=int, nargs=3, help='unet2 frame encoder widths (default follows --unet_ch)')
     ap.add_argument('--frame_ch', type=int, default=FRAME_CH, help='cached features per frame for unet2')
     ap.add_argument('--head_ch', type=int, default=16, help='dense projection and candidate width')
@@ -293,7 +297,7 @@ def train_pass1(a):
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, False, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
                              args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch,
-                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout)
+                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout, unet_norm=a.unet_norm)
     col = PSFCol(gen.rs['0.5nM'].sim) if a.readout == 'psf' else None
     cols = [PSFCol(r['0.5nM'].sim) for r in gen.rsm] if col is not None and getattr(gen, 'calibs', None) else None
     Hd = torch.load(a.hold, weights_only=False) if a.hold else None
@@ -305,6 +309,7 @@ def train_pass1(a):
     sched = make_scheduler(opt, vars(a), a.steps)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
     t0 = time.time(); acc = {}; IS, GS = [], []
+    monitor = EmitterMonitor(head)
     if a.data_seed is not None: torch.manual_seed(a.data_seed)
     for step in range(a.steps + 1):
         with torch.no_grad():
@@ -330,9 +335,9 @@ def train_pass1(a):
                                   nbr, p_own, det_features=dd.get('features'))
         tz = z_target_px(o['gt']['z'][m['g']], gen.rsm[o['calib_i']]['0.5nM'].sim if getattr(gen, 'calibs', None) else gen.rs['0.5nM'].sim)
         loss, rec = loss_terms(out, t, m, wt, tz, a.w_mr, a.w_slope)
-        step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS)
+        step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS, monitor)
         if step % a.log_every == 0 or step == a.steps:
-            r = log_record(step, t0, sched, acc, IS, GS)
+            r = log_record(step, t0, sched, acc, IS, GS, **monitor.flush())
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
             check_emitter_divergence(r)
         if Hd is not None and step % a.eval_every == 0:
@@ -344,11 +349,14 @@ def train_pass1(a):
     ckpt_save(dict(model=head.state_dict(), args=args, step=a.steps), a.out + '/final.pt')
 
 
-def step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS):
+def step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS, monitor):
     """optimizer step (skipped for a non-finite loss) + the running log accumulation"""
     opt.zero_grad(set_to_none=True)
+    monitor.outputs(out)
     if torch.isfinite(loss):
-        loss.backward(); torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0); opt.step()
+        loss.backward()
+        monitor.grad_norm(torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0))
+        opt.step()
     else:
         acc['nonfinite'] = acc.get('nonfinite', 0) + 1
     sched.step()
@@ -387,7 +395,7 @@ def train_pass2(a):
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, True, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
                              args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch,
-                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout)
+                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout, unet_norm=a.unet_norm)
     col = PSFCol(gen.rs['0.5nM'].sim)
     if getattr(gen, 'calibs', None): col = [PSFCol(r['0.5nM'].sim) for r in gen.rsm]    # per-calib template columns
     cols = col if a.readout == 'psf' else None
@@ -405,6 +413,7 @@ def train_pass2(a):
     sched = make_scheduler(opt, vars(a), a.steps)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
     t0 = time.time(); acc = {}; IS, GS = [], []
+    monitor = EmitterMonitor(head)
     if a.data_seed is not None: torch.manual_seed(a.data_seed)
     for step in range(a.steps + 1):
         with torch.no_grad():
@@ -425,9 +434,9 @@ def train_pass2(a):
                                   nbr, p_own, det_features=dd.get('features'))
         tz = z_target_px(o['gt']['z'][m['g']], gen.rsm[o['calib_i']]['0.5nM'].sim if getattr(gen, 'calibs', None) else gen.rs['0.5nM'].sim)
         loss, rec = loss_terms(out, t, m, wt, tz, a.w_mr, a.w_slope)
-        step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS)
+        step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS, monitor)
         if step % a.log_every == 0 or step == a.steps:
-            r = log_record(step, t0, sched, acc, IS, GS, w_il=float(head.cin_il.weight.abs().mean()))
+            r = log_record(step, t0, sched, acc, IS, GS, w_il=float(head.cin_il.weight.abs().mean()), **monitor.flush())
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
             check_emitter_divergence(r)
         if step % a.eval_every == 0 and step > 0:

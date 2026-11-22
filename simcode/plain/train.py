@@ -26,6 +26,7 @@ import numpy as np, torch
 import torch.nn.functional as F
 from simcode.util.checkpoint import save as ckpt_save
 from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, OPTIMIZERS, SCHEDULES
+from simcode.emitter.monitor import EmitterMonitor
 from simcode.detector import model as dmodel
 from simcode.detector.train import loss_of, weights
 from simcode.detector.select import select_subpixel, select_points
@@ -287,6 +288,7 @@ def train_emitter(c, out, detector, init=''):
     halo = e.get('halo', 0)
     args = dict(arch=EM_ARCH, emitter_arch=e.get('arch', 'patch'), halo=halo, T=T, ch=e['ch'], bf16=1,
                 readout=e.get('readout', 'psf'), trunk=e.get('trunk', 'dense'), unet_ch=e.get('unet_ch', UNET_CH), frame_ch=e.get('frame_ch', FRAME_CH),
+                unet_norm=e.get('unet_norm', 'pixel'),
                 head_ch=e.get('head_ch', 16), head_blocks=e.get('head_blocks', 0),
                 z3d=1, plain=1, config=c, detector=os.path.abspath(detector), init=init)
     torch.manual_seed(e['seed'])
@@ -306,15 +308,19 @@ def train_emitter(c, out, detector, init=''):
     sched = make_scheduler(opt, e, e['steps'])
     log = open(out + '/log.jsonl', 'a'); elog = open(out + '/eval.jsonl', 'a'); t0 = time.time()
     acc = {}; IS, GS = [], []
+    monitor = EmitterMonitor(head)
     for step in range(e['steps'] + 1):
         q = emitter_inputs(sim.scene(e['batch']), sim, det, col, T, head, halo)
         if q is None:
             sched.step(); continue
         o = run_head(head, q)
         loss, rec = loss_terms(o, q['Ig'], q['tx'], q['ty'], q['tz'], q['bgt'], q['m']['nn'], q['wt'], e['w_mr'], e['w_slope'])
+        monitor.outputs(o)
         opt.zero_grad(set_to_none=True)
         if torch.isfinite(loss):
-            loss.backward(); torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0); opt.step()
+            loss.backward()
+            monitor.grad_norm(torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0))
+            opt.step()
         else:
             acc['nonfinite'] = acc.get('nonfinite', 0) + 1
         sched.step()
@@ -326,6 +332,7 @@ def train_emitter(c, out, detector, init=''):
             r = dict(step=step, t=round(time.time() - t0), lr=sched.get_last_lr()[0], slope=mod_slope(torch.cat(IS), torch.cat(GS)),
                      **{k: v / n_ for k, v in acc.items()})
             acc.clear(); IS.clear(); GS.clear()
+            r.update(monitor.flush())
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
             check_emitter_divergence(r)
         if step % e['eval_every'] == 0 and step > 0:
@@ -349,6 +356,7 @@ def main(argv=None):
     ap.add_argument('--readout', choices=('psf', 'free'))
     ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
     ap.add_argument('--unet_ch', type=int, nargs=3)
+    ap.add_argument('--unet_norm', choices=('pixel', 'batch'))
     ap.add_argument('--frame_ch', type=int)
     ap.add_argument('--norm', choices=('group', 'pixel'), help='detector normalization')
     ap.add_argument('--halo', type=int, help='simulated context on each side of the supervised square')
@@ -364,13 +372,13 @@ def main(argv=None):
     ap.add_argument('--gamma', type=float, help='step schedule: lr factor (default 0.5)')
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
-    if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks, a.trunk, a.unet_ch, a.frame_ch, a.readout)):
+    if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks, a.trunk, a.unet_ch, a.unet_norm, a.frame_ch, a.readout)):
         ap.error('emitter architecture and width options apply to the emitter')
     if a.net == 'emitter' and a.norm is not None:
         ap.error('--norm applies to the detector')
     if a.net == 'emitter' and a.emitter_arch is None and (a.trunk is not None or (a.readout == 'free' and c['emitter']['arch'] == 'patch')):
         a.emitter_arch = 'dense'
-    for key, val in dict(arch=a.emitter_arch, readout=a.readout, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
+    for key, val in dict(arch=a.emitter_arch, readout=a.readout, trunk=a.trunk, unet_ch=a.unet_ch, unet_norm=a.unet_norm, frame_ch=a.frame_ch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
                          ch=a.ch, head_ch=a.head_ch, head_blocks=a.head_blocks, lr=a.lr, wd=a.wd, sched=a.sched,
                          step_every=a.step_every, gamma=a.gamma).items():
         if val is not None:

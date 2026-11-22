@@ -199,9 +199,13 @@ class TestDense(unittest.TestCase):
         tf32 = torch.backends.cudnn.allow_tf32
         try:
             torch.backends.cudnn.allow_tf32 = False
-            for trunk in ('unet1', 'unet2'):
-                net = EM.build_emitter(dict(trunk=trunk, T=3, unet_ch=(8, 16, 24), frame_ch=5, bf16=0), True).cuda().eval()
+            for trunk, norm in product(('unet1', 'unet2'), ('pixel', 'batch')):
+                net = EM.build_emitter(dict(trunk=trunk, T=3, unet_ch=(8, 16, 24), frame_ch=5,
+                                            unet_norm=norm, bf16=0), True).cuda().eval()
                 net.cin_il.weight.normal_(0, 0.03)
+                if norm == 'batch':
+                    net.train().window_features(frames, nbr, illum)
+                    net.eval()
                 full = net.window_features(frames, nbr, illum)
                 for x, y in ((12, 8), (13, 11)):
                     crop = (..., slice(y, y+159), slice(x, x+163))
@@ -217,17 +221,50 @@ class TestDense(unittest.TestCase):
     @torch.no_grad()
     def test_unet_checkpoint_and_pass2_init(self):
         from simcode.emitter.train import load_for_training
-        for trunk in ('unet1', 'unet2'):
-            args = dict(emitter_arch='dense', trunk=trunk, unet_ch=(8, 16, 24), frame_ch=5, head_ch=8, head_blocks=1)
+        for trunk, norm in product(('unet1', 'unet2'), ('pixel', 'batch')):
+            args = dict(emitter_arch='dense', trunk=trunk, unet_norm=norm, unet_ch=(8, 16, 24), frame_ch=5, head_ch=8, head_blocks=1)
             net = EM.build_emitter(args, False).cuda().eval()
+            if norm == 'batch':
+                net.train().window_features(self.frames, self.nbr)
+                net.eval()
+                for unet in (net.context, getattr(net, 'encoder', net.context)):
+                    norms = [m for m in unet.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+                    self.assertEqual(len(norms), sum(isinstance(m, torch.nn.Conv2d) for m in unet.modules()))
+                    self.assertTrue(all(m.num_batches_tracked.item() == 1 for m in norms))
             with tempfile.TemporaryDirectory(dir='.') as tmp:
                 path = Path(tmp) / 'unet.pt'
                 torch.save(dict(model=net.state_dict(), args=args), path)
                 loaded = EM.load(path)
+                self.assertFalse(any(m.training for m in loaded.modules()))
+                for k, buf in net.named_buffers():
+                    self.assertTrue(torch.equal(buf, loaded.get_buffer(k)), k)
                 p2 = load_for_training(path, True, **args).eval()
                 f = loaded.window_features(self.frames, self.nbr)
                 self.assertTrue(torch.equal(f, net.window_features(self.frames, self.nbr)))
                 self.assertTrue(torch.equal(f, p2.window_features(self.frames, self.nbr, self.frames.repeat(1, 2, 1, 1))))
+
+    @torch.no_grad()
+    def test_window_monitor(self):
+        from simcode.emitter.monitor import EmitterMonitor
+        net = EM.build_emitter(dict(trunk='unet2', T=3, unet_ch=(8, 16, 24), unet_norm='batch'), False)
+        monitor = EmitterMonitor(net)
+        for n, bias in ((1, 100.), (3, 0.)):
+            net.out.bias.fill_(bias)
+            net.out(torch.zeros(n, 256))
+            lsxy = torch.full((n, 2), .5 if bias else 0.)
+            monitor.outputs(dict(lsxy=lsxy, lsz=lsxy[:, 0] * 3, bz=lsxy * 10))
+            monitor.grad_norm(torch.tensor(bias + 1))
+        # A held-out forward in the middle of a window must leave its statistics alone.
+        net.eval().out.bias.fill_(200.)
+        net.out(torch.zeros(10, 256))
+        r = monitor.flush()
+        self.assertEqual(r['activation_absmax.head.output'], 100.)
+        self.assertEqual(r['grad_norm_preclip_max'], 101.)
+        for key in ('lsxy', 'lsz', 'bz', 'L_diag'):
+            self.assertEqual(r['bound_fraction.' + key], .25)
+        net.train().out.bias.zero_()
+        net.out(torch.zeros(1, 256))
+        self.assertEqual(monitor.flush()['activation_absmax.head.output'], 0.)
 
     @torch.no_grad()
     def check_window_invariance(self, model, ch):
@@ -475,9 +512,10 @@ class TestDense(unittest.TestCase):
         self.check_queue(EM.EmitterNetDenseFrame)
 
     def test_unet_queue(self):
-        for trunk in ('unet1', 'unet2'):
-            net = EM.build_emitter(dict(trunk=trunk, unet_ch=(8, 16, 24), frame_ch=5, head_ch=8, bf16=0), True)
-            self.check_queue(net=net.cuda().eval(), origin=(5, 7))
+        for trunk, norm in product(('unet1', 'unet2'), ('pixel', 'batch')):
+            net = EM.build_emitter(dict(trunk=trunk, unet_ch=(8, 16, 24), unet_norm=norm, frame_ch=5, head_ch=8, bf16=0), True)
+            self.check_queue(net=net.cuda(), origin=(5, 7))
+            self.assertFalse(any(m.training for m in net.modules()))
 
     @torch.no_grad()
     def check_queue(self, model=None, *, net=None, origin=(0, 0)):
