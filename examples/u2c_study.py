@@ -13,11 +13,11 @@ import time
 
 
 REPO = Path.home() / 'simcode2'
-OUTPUT = REPO / 'out/codex_arch'
+OUTPUT = Path('/mnt/data/dmdsf/simcode2_out/codex_arch')
 PILOT = REPO / 'out/unet_pilot/U2C/args.json'
 DP = REPO / 'out/dense_pilot'
 CHECKOUT = Path(__file__).resolve().parents[1]
-GPUS = {'2': 'GPU-f4ba66b9-0a4f-e6c2-0471-05d9c8a62bda', '0': 'GPU-5745b162-08ed-d8a1-9449-49bbd2401b61'}
+GPUS = {'2': 'GPU-f4ba66b9-0a4f-e6c2-0471-05d9c8a62bda'}
 FULL = (48, 96, 160)
 LEAN = (24, 48, 80)
 # Frame width, context width, candidate width, candidate block count.
@@ -157,7 +157,7 @@ def queue():
             if active:
                 wait([task for _, task in active.values()], timeout=120, return_when=FIRST_COMPLETED)
             elif pending:
-                print(time.ctime(), 'waiting', pending[0], 'for idle GPU 2 or 0 with 18000 MiB free', flush=True)
+                print(time.ctime(), 'waiting', pending[0], 'for idle GPU 2 with 18000 MiB free', flush=True)
                 time.sleep(120)
 
 
