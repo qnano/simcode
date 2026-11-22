@@ -296,8 +296,8 @@ def main(argv=None):
         params = trainer.params.to_dict()
         params['HyperParameter']['batch_size'] = result['batch_size']
         params['Meta']['replay'] = result
-        args.out.with_suffix('.params.json').write_text(json.dumps(params, indent=2))
-    print(json.dumps(result))
+        args.out.with_suffix('.params.json').write_text(json.dumps(params, indent=2, default=lambda v: v.item() if hasattr(v, 'item') else str(v)))
+    print(json.dumps(result, default=lambda v: v.item() if hasattr(v, 'item') else str(v)))
 
 
 if __name__ == '__main__':
