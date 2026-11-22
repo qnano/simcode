@@ -33,7 +33,7 @@ import argparse, json, os, time
 import numpy as np, torch
 import torch.nn as nn
 import torch.nn.functional as F
-from simcode.util.optim import make_optimizer, make_scheduler, SCHEDULES
+from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, SCHEDULES
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
 from simcode.emitter.model import (build_emitter, UNET_CH, FRAME_CH, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
@@ -334,6 +334,7 @@ def train_pass1(a):
         if step % a.log_every == 0 or step == a.steps:
             r = log_record(step, t0, sched, acc, IS, GS)
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
+            check_emitter_divergence(r)
         if Hd is not None and step % a.eval_every == 0:
             ev = eval_hold(head, Hd, band=(200, 2000), extra=True, detector=det) if sc5 else eval_hold(head, Hd, detector=det)
             elog.write(json.dumps(dict(step=step, t=round(time.time() - t0), **ev)) + '\n'); elog.flush()
@@ -428,6 +429,7 @@ def train_pass2(a):
         if step % a.log_every == 0 or step == a.steps:
             r = log_record(step, t0, sched, acc, IS, GS, w_il=float(head.cin_il.weight.abs().mean()))
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
+            check_emitter_divergence(r)
         if step % a.eval_every == 0 and step > 0:
             ev = eval_pattern_hold(det, head, cols, Hd, ilon, halo=a.halo)
             if Hv1: ev['v1'] = eval_pattern_hold(det, head, cols, Hv1, ilon, halo=a.halo)

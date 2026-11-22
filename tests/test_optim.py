@@ -3,7 +3,7 @@ weight decay and takes a step under the trainers' one-cycle schedule; both train
 import re, pathlib
 import pytest
 import torch
-from simcode.util.optim import make_optimizer, WEIGHT_DECAY, OPTIMIZERS
+from simcode.util.optim import check_emitter_divergence, make_optimizer, WEIGHT_DECAY, OPTIMIZERS
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -38,6 +38,14 @@ def test_lion():
 def test_unknown():
     with pytest.raises(ValueError):
         make_optimizer([torch.nn.Parameter(torch.ones(1))], 'sgd', 1e-3)
+
+
+def test_emitter_divergence_at_log_boundary():
+    check_emitter_divergence(dict(step=0, nonfinite=1.0))
+    check_emitter_divergence(dict(step=200))
+    check_emitter_divergence(dict(step=400, nonfinite=100 / 200))
+    with pytest.raises(SystemExit, match='step 600: 50.50%.*non-finite'):
+        check_emitter_divergence(dict(step=600, nonfinite=101 / 200))
 
 
 @pytest.mark.parametrize('trainer', ['simcode/detector/train.py', 'simcode/emitter/train.py'])

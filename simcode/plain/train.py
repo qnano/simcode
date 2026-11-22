@@ -25,7 +25,7 @@ import argparse, json, os, time
 import numpy as np, torch
 import torch.nn.functional as F
 from simcode.util.checkpoint import save as ckpt_save
-from simcode.util.optim import make_optimizer, make_scheduler, OPTIMIZERS, SCHEDULES
+from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, OPTIMIZERS, SCHEDULES
 from simcode.detector import model as dmodel
 from simcode.detector.train import loss_of, weights
 from simcode.detector.select import select_subpixel, select_points
@@ -327,6 +327,7 @@ def train_emitter(c, out, detector, init=''):
                      **{k: v / n_ for k, v in acc.items()})
             acc.clear(); IS.clear(); GS.clear()
             log.write(json.dumps(r) + '\n'); log.flush(); print(json.dumps(r), flush=True)
+            check_emitter_divergence(r)
         if step % e['eval_every'] == 0 and step > 0:
             ev = eval_emitter(head, det, sim, col, Hd, T, c['pixel_nm'], halo)
             elog.write(json.dumps(dict(step=step, **ev)) + '\n'); elog.flush(); print('EVAL', step, json.dumps(ev), flush=True)

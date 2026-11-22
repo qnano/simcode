@@ -18,6 +18,14 @@ WEIGHT_DECAY = {'adamw': 1e-4, 'lion': 1e-3}
 LION_BETAS = (0.9, 0.99)
 
 
+def check_emitter_divergence(record):
+    """Check the flushed log window. Step zero is a single startup observation."""
+    fraction = record.get('nonfinite', 0)
+    if record['step'] > 0 and fraction > 0.5:
+        raise SystemExit(f"Emitter training diverged at step {record['step']}: "
+                         f"{fraction:.2%} of losses in the last log window were non-finite (limit 50%).")
+
+
 def make_optimizer(params, name, lr, weight_decay=None):
     """the optimizer `name` (OPTIMIZERS) over params at learning rate lr (weight_decay None: WEIGHT_DECAY[name])"""
     wd = WEIGHT_DECAY.get(name) if weight_decay is None else weight_decay
