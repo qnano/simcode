@@ -18,7 +18,7 @@ Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys o
   emitter.arch    patch (original) | dense | dense_det; ch defaults to 96 for patch / dense and 16 for dense_det
   emitter.trunk   dense (original) | unet1 | unet2 for the dense architecture. unet_ch gives the three level widths
                   (48, 96, 160), frame_ch the number of cached channels per physical frame for unet2 (16).
-  emitter.readout psf (default) | free (unet2 predicts a positive intensity and diagonal sigma for each frame with shared weights). Free training always sets w_mr and w_slope to zero.
+  emitter.readout psf (default) | free (unet2 predicts a positive intensity per frame with shared weights, and their full covariance). Free training always sets w_mr and w_slope to zero.
   halo         (detector / emitter) context around the supervised size x size square, in pixels (default 0)
   opt          (detector / emitter) optimizer: adamw (default) | lion (simcode/util/optim.py; Lion: lr / 3 of AdamW's, given as lr)
   run          processing: p_min (rows), batch (windows per batch), k (max candidates per frame), crop (x0, x1, y0, y1) or null,
