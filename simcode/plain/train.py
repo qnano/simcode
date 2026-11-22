@@ -25,7 +25,7 @@ import argparse, json, os, time
 import numpy as np, torch
 import torch.nn.functional as F
 from simcode.util.checkpoint import save as ckpt_save
-from simcode.util.optim import make_optimizer, OPTIMIZERS
+from simcode.util.optim import make_optimizer, make_scheduler, OPTIMIZERS, SCHEDULES
 from simcode.detector import model as dmodel
 from simcode.detector.train import loss_of, weights
 from simcode.detector.select import select_subpixel, select_points
@@ -152,8 +152,8 @@ def train_detector(c, out, init=''):
         if sd['cin.weight'].shape == net.cin.weight.shape: net.load_state_dict(sd)
         else: dmodel.init_T(net, sd)
     Hd = hold_batches(sim, 16, 16, 777)
-    opt = make_optimizer(net.parameters(), d.get('opt', 'adamw'), d['lr'])
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=d['lr'], total_steps=d['steps'] + 1, pct_start=d['pct'])
+    opt = make_optimizer(net.parameters(), d.get('opt', 'adamw'), d['lr'], d.get('wd'))
+    sched = make_scheduler(opt, d, d['steps'])
     log = open(out + '/log.jsonl', 'a'); elog = open(out + '/eval.jsonl', 'a'); t0 = time.time()
     for step in range(d['steps'] + 1):
         with torch.no_grad():
@@ -302,8 +302,8 @@ def train_emitter(c, out, detector, init=''):
     if init: head.load_state_dict(torch.load(init, map_location=dev, weights_only=False)['model'])
     col = Template(sim.psf, 0.5 * (sim.p['zr'][0] + sim.p['zr'][1])) if args['readout'] == 'psf' else None
     Hd = hold_batches(sim, 16, 16, 909)
-    opt = make_optimizer(head.parameters(), e.get('opt', 'adamw'), e['lr'])
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=e['lr'], total_steps=e['steps'] + 1, pct_start=e['pct'])
+    opt = make_optimizer(head.parameters(), e.get('opt', 'adamw'), e['lr'], e.get('wd'))
+    sched = make_scheduler(opt, e, e['steps'])
     log = open(out + '/log.jsonl', 'a'); elog = open(out + '/eval.jsonl', 'a'); t0 = time.time()
     acc = {}; IS, GS = [], []
     for step in range(e['steps'] + 1):
@@ -356,6 +356,11 @@ def main(argv=None):
     ap.add_argument('--head_ch', type=int, help='dense projection and candidate width')
     ap.add_argument('--head_blocks', type=int, help='candidate residual blocks after the dense conditioning conv')
     ap.add_argument('--steps', type=int, default=None, help='override of the config steps (smoke runs)')
+    ap.add_argument('--lr', type=float, help='override of the config lr (peak lr of onecycle, start lr of step)')
+    ap.add_argument('--wd', type=float, help='override of the optimizer weight decay (default: simcode/util/optim.WEIGHT_DECAY)')
+    ap.add_argument('--sched', choices=SCHEDULES, help='learning-rate schedule (simcode/util/optim.make_scheduler)')
+    ap.add_argument('--step_every', type=int, help='step schedule: steps between lr multiplications by gamma')
+    ap.add_argument('--gamma', type=float, help='step schedule: lr factor (default 0.5)')
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
     if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks, a.trunk, a.unet_ch, a.frame_ch, a.readout)):
@@ -365,7 +370,8 @@ def main(argv=None):
     if a.net == 'emitter' and a.emitter_arch is None and (a.trunk is not None or (a.readout == 'free' and c['emitter']['arch'] == 'patch')):
         a.emitter_arch = 'dense'
     for key, val in dict(arch=a.emitter_arch, readout=a.readout, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
-                         ch=a.ch, head_ch=a.head_ch, head_blocks=a.head_blocks).items():
+                         ch=a.ch, head_ch=a.head_ch, head_blocks=a.head_blocks, lr=a.lr, wd=a.wd, sched=a.sched,
+                         step_every=a.step_every, gamma=a.gamma).items():
         if val is not None:
             c[a.net][key] = val
     if a.steps is not None:

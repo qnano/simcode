@@ -4,22 +4,40 @@
   lion   (2026-11-21, optional): Lion (lion-pytorch, `from lion_pytorch import Lion`; Chen et al. 2023), betas (0.9, 0.99), weight
          decay 1e-3 (= 10x AdamW's: Lion's update has a larger norm, so the usual rule is lr / 3-10 and weight decay x 3-10). The
          learning rate is the trainer's --lr as given: a caller switching to Lion passes a smaller --lr.
-Both are driven by the same one-cycle schedule (torch OneCycleLR, which also cycles betas[0] for both)."""
+Schedules (make_scheduler; config key sched):
+  onecycle (default, unchanged): torch OneCycleLR(max_lr = lr, pct_start = pct): cosine warm-up from lr / 25, cosine decay to
+           ~0 over the fixed run length; also cycles betas[0].
+  step     (2026-11-22): the original SIMCODE schedule (smlmtorch StepLR, step_size 30 epochs, gamma 0.5): constant lr,
+           multiplied by gamma every step_every steps; no warm-up, no momentum cycling. The run can be stopped or extended
+           at any halving."""
 import torch
 
 OPTIMIZERS = ('adamw', 'lion')
+SCHEDULES = ('onecycle', 'step')
 WEIGHT_DECAY = {'adamw': 1e-4, 'lion': 1e-3}
 LION_BETAS = (0.9, 0.99)
 
 
-def make_optimizer(params, name, lr):
-    """the optimizer `name` (OPTIMIZERS) over params at learning rate lr"""
+def make_optimizer(params, name, lr, weight_decay=None):
+    """the optimizer `name` (OPTIMIZERS) over params at learning rate lr (weight_decay None: WEIGHT_DECAY[name])"""
+    wd = WEIGHT_DECAY.get(name) if weight_decay is None else weight_decay
     if name == 'adamw':
-        return torch.optim.AdamW(params, lr=lr, weight_decay=WEIGHT_DECAY['adamw'])
+        return torch.optim.AdamW(params, lr=lr, weight_decay=wd)
     if name == 'lion':
         try:
             from lion_pytorch import Lion
         except ImportError as e:
             raise ImportError('--opt lion needs the lion-pytorch package (pip install lion-pytorch)') from e
-        return Lion(params, lr=lr, betas=LION_BETAS, weight_decay=WEIGHT_DECAY['lion'])
+        return Lion(params, lr=lr, betas=LION_BETAS, weight_decay=wd)
     raise ValueError(f'unknown optimizer {name!r}: one of {OPTIMIZERS}')
+
+
+def make_scheduler(opt, cfg, steps):
+    """the per-step learning-rate schedule of a trainer section cfg (keys sched, lr, pct; step: step_every, gamma)"""
+    name = cfg.get('sched', 'onecycle')
+    if name == 'onecycle':
+        return torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg['lr'], total_steps=steps + 1, pct_start=cfg['pct'])
+    if name == 'step':
+        every, gamma = int(cfg['step_every']), float(cfg.get('gamma', 0.5))
+        return torch.optim.lr_scheduler.LambdaLR(opt, lambda s: gamma ** (s // every))
+    raise ValueError(f'unknown schedule {name!r}: one of {SCHEDULES}')
