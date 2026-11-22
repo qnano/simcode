@@ -5,7 +5,7 @@ across candidates of a window. EmitterNetDenseFrame also shares frame features a
 EmitterNetDenseDet reuses the frozen detector classifier's input once per window.
 The dense trunk can also use one window U-Net (unet1), or a cached photon-only frame U-Net
 followed by an ordered window U-Net (unet2). Both return the same projected stamp store.
-Dense heads with readout='free' predict signed intensities directly at 1000 photons per MLP unit.
+Free heads predict positive per-frame intensities and independent conditional scales in photons.
 In each architecture the pass-2 network adds illumination inputs.
 
 Per candidate (detector point, detector/select.py), on a 21 x 21 x T patch at the candidate pixel. NO pixel fit:
@@ -27,6 +27,7 @@ args['arch'] = ARCH (checkpoints trained since 2026-11-15; the earlier pass-1 ch
 network, read through util/legacy_names.EMITTER_ARCH_TAGS; the earlier pass-2 ones store none), pass 1 or pass 2 from the state dict (cin_il), a 2D checkpoint
 (before 2026-11-14, no z rows) with zero z rows (pad_out; net.z3d False).
 """
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -36,7 +37,8 @@ from simcode.util.legacy_names import EMITTER_ARCH_TAGS
 dev = 'cuda'
 PP = 21                 # patch size (px)
 ARCH = 'emitter_net'    # architecture tag of the checkpoints of this network (training args 'arch')
-FREE_PHOTON_SCALE = 1000.0  # photons per unit of the direct per-frame MLP output
+FREE_SIM_PHOTONS = 20000.
+FREE_PLAIN_PHOTONS = 30000.
 NBR_PMIN = 0.2          # candidates in the neighbour splat (= the gate detection threshold THR0)
 SIG_SPLAT = 0.5
 OFFS = torch.arange(-3, 4)
@@ -204,29 +206,38 @@ def _predicted_bg(q, b0):
     return b0 + q[:, k:k + T] * (b0.abs() + 1).sqrt()
 
 
+def free_mean(net, logits):
+    return net.free_photon_limit * (net.free_output_gain * logits + net.free_mean_bias).sigmoid()
+
+
 def _emitter_outputs(net, pt, q, bg, Ilin=None, w=None, wt=None):
-    """Common fp32 covariance and priors. Free readout predicts signed photons directly."""
+    """FP32 intensity, conditional covariance and position priors."""
     n, T = pt.shape[:2]
     nt = T * (T + 1) // 2
     k = T + nt + 4
     dI = q[:, :T]
-    signal = FREE_PHOTON_SCALE * dI if Ilin is None else Ilin
-    variance = signal.clamp(min=0).sum(1, keepdim=True) / T + bg.clamp(min=0).mean(1, keepdim=True) * 9
-    # Floor before sqrt in the free branch so the zero-initialized direct prediction has a finite gradient at zero bg.
-    c = variance.clamp(min=9.).sqrt() if Ilin is None else variance.sqrt().clamp(min=3.0)
     ld = q[:, T:2 * T]; od = q[:, 2 * T:T + nt]
     L = torch.zeros(n, T, T, device=pt.device)
     ar, t0, t1 = net._diag_idx(pt.device)
-    L[:, ar, ar] = c * torch.exp(ld.clamp(-4, 4)) * 1.5
-    L[:, t0, t1] = c * od
-    I = signal if Ilin is None else Ilin + c * dI
+    raw_C = q[:, k + T + net.NZ:k + T + net.NZ + net.NC].reshape(n, T, 2)
+    if Ilin is None:
+        I = free_mean(net, dI)
+        diag = net.free_photon_limit * (net.free_output_gain * ld).sigmoid() + 1.0
+        L[:, ar, ar] = diag
+        Cj = torch.zeros_like(raw_C)
+    else:
+        variance = Ilin.clamp(min=0).sum(1, keepdim=True) / T + bg.clamp(min=0).mean(1, keepdim=True) * 9
+        c = variance.sqrt().clamp(min=3.0)
+        L[:, ar, ar] = c * torch.exp(ld.clamp(-4, 4)) * 1.5
+        L[:, t0, t1] = c * od
+        I = Ilin + c * dI
+        Cj = c[:, :, None] * raw_C
     dxy = 0.5 * torch.tanh(q[:, T + nt:T + nt + 2])
     lsxy = -4.5 + 5.0 * torch.sigmoid(q[:, T + nt + 2:T + nt + 4])
     qz = q[:, k + T:k + T + net.NZ]
     z = qz[:, 0]                                                    # px, relative to the calibration's focal plane
     lsz = -4.0 + 5.5 * torch.sigmoid(qz[:, 1])                      # log sd of z | x, y (px): 0.018 .. 4.5 px
     bz = qz[:, 2:4].clamp(-5.0, 5.0)                                # dz / dx, dz / dy of z | x, y
-    Cj = c[:, :, None] * q[:, k + T + net.NZ:k + T + net.NZ + net.NC].reshape(n, T, 2)      # joint covariance block C
     out = dict(I=I, L=L, C=Cj, dxy=dxy, lsxy=lsxy, bg=bg, I_lin=Ilin, w=w, wt=wt, dI=dI, z=z, lsz=lsz, bz=bz)
     if Ilin is None:
         del out['I_lin'], out['w'], out['wt']
@@ -300,14 +311,21 @@ class EmitterNetDense(EmitterNet):
         if readout not in ('psf', 'free'):
             raise ValueError(f'Unknown readout {readout!r}')
         self.readout_mode = readout
+        self.frame_readout = None
         if readout == 'free':
+            if not isinstance(self, EmitterNetUNet2):
+                raise ValueError("The free per-frame readout requires the unet2 trunk")
             # Construct the inherited layers in their usual order to match all shared initial weights at a given seed.
             del self.wmap, self.dmap
+            self.register_buffer('free_photon_limit', torch.tensor(FREE_SIM_PHOTONS))
+            self.register_buffer('free_output_gain', torch.tensor(16.0))
+            self.register_buffer('free_mean_bias', torch.tensor(math.log(90. / (FREE_SIM_PHOTONS - 90.))))
         self.illum = bool(illum)
         self._init_window_layers(ch, head_ch)
         self.condition = nn.Conv2d(head_ch + 1 + self.T + 3, head_ch, 3, padding=1)
         # Zero blocks gives the original conditioning-only head and checkpoint layout.
-        self.head_blocks = nn.Sequential(*[DenseResBlock(head_ch, 1 + i % 2) for i in range(head_blocks)])
+        block = BatchResBlock if readout == 'free' and getattr(self, 'unet_norm', 'pixel') == 'batch' else DenseResBlock
+        self.head_blocks = nn.Sequential(*[block(head_ch, 1 + i % 2) for i in range(head_blocks)])
 
     def _init_window_layers(self, ch, head_ch):
         self.cin = nn.Conv2d(2 * self.T + 3, ch, 3, padding=1)
@@ -339,6 +357,9 @@ class EmitterNetDense(EmitterNet):
 
     def forward(self, features, pt, off, stamp, psf=None, *, compact=False):
         n, _, P, _ = pt.shape
+        if self.readout_mode == 'free':
+            width = self.condition.out_channels + 1
+            features, frame_features = features[:, :width], features[:, width:]
         border = torch.cat([pt[:, :, 0], pt[:, :, -1], pt[:, :, 1:-1, 0], pt[:, :, 1:-1, -1]], -1)
         b0 = border.median(-1).values
         lin = (pt - b0.mean(1)[:, None, None, None]) / 100.
@@ -353,9 +374,13 @@ class EmitterNetDense(EmitterNet):
             if self.readout_mode == 'psf':
                 m1, d1 = F.gelu(self.wmap[0](h)), F.gelu(self.dmap[0](h))
             sc = torch.cat([norm_photons(b0), off, torch.zeros_like(b0)], 1)
-            hm = self.mlp(torch.cat([self.down(h).flatten(1), sc], 1))
+            head_input = torch.cat([self.down(h).flatten(1), sc], 1)
+            hm = self.mlp(head_input)
         if self.readout_mode == 'free':
             q = self.out(hm.float())
+            per_frame = self.frame_readout(frame_features, (pt - b0[:, :, None, None]) / 100., hm.float())
+            # Keep the shared output layout used by the PSF head and the per-frame training checkpoints.
+            q = torch.cat([per_frame[:, :, 0], per_frame[:, :, 1], q[:, 2 * self.T:]], dim=1)
             return _emitter_outputs(self, pt, q, _predicted_bg(q, b0))
         if compact:
             return self.compact_readout(pt, off, psf, b0, m1, d1, hm)
@@ -550,12 +575,38 @@ class EmitterNetUNet1(_UNetWindow, EmitterNetDense):
         return self.context_store(x, nbr, illum, origin)
 
 
+class FrameReadout(nn.Module):
+    """One shared predictor per frame, with a common candidate context."""
+    def __init__(self, frame_ch, patch, batch_norm=False):
+        super().__init__()
+        self.frame = nn.Linear(frame_ch * (patch // 3) ** 2 + patch ** 2, 32)
+        self.context = nn.Linear(256, 32, bias=False)
+        self.norm = nn.BatchNorm2d(32) if batch_norm else None
+        self.output = nn.Linear(32, 2)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, encoded, photons, context):
+        n, t, p, _ = photons.shape
+        pooled = F.avg_pool2d(encoded.reshape(n * t, -1, p, p), 3).reshape(n, t, -1)
+        x = torch.cat([pooled.float(), photons.flatten(2)], dim=-1)
+        h = self.frame(x) + self.context(context)[:, None]
+        if self.norm is not None:
+            h = self.norm(h.flatten(0, 1)[:, :, None, None]).reshape_as(h)
+        return self.output(F.gelu(h))
+
+
 class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
     """Shared photon-only frame encoder, followed by a U-Net over the ordered window."""
-    def __init__(self, *, frame_ch=FRAME_CH, frame_unet_ch=None, **kw):
+    def __init__(self, *, frame_ch=FRAME_CH, frame_unet_ch=None, plain=False, **kw):
         self.frame_ch = frame_ch
         self.frame_unet_ch = frame_unet_ch
         super().__init__(**kw)
+        if self.readout_mode == 'free':
+            self.frame_readout = FrameReadout(frame_ch, self.P, self.unet_norm == 'batch')
+            if plain:
+                self.free_photon_limit.fill_(FREE_PLAIN_PHOTONS)
+                self.free_mean_bias.fill_(math.log(680. / (FREE_PLAIN_PHOTONS - 680.)))
 
     def _init_window_layers(self, widths, head_ch):
         self.encoder = PixelUNet(2, widths if self.frame_unet_ch is None else self.frame_unet_ch, self.frame_ch, self.unet_norm)
@@ -571,7 +622,10 @@ class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
 
     def fuse_windows(self, ordered, context, illum=None, *, origin=(0, 0)):
         x = torch.cat([ordered, context.to(ordered.dtype)], 1)
-        return self.context_store(x, context, illum, origin)
+        store = self.context_store(x, context, illum, origin)
+        if self.frame_readout is not None:
+            store = torch.cat([store, F.pad(ordered, (self.P//2,)*4)], dim=1).contiguous(memory_format=torch.channels_last)
+        return store
 
 
 class EmitterNetDenseDet(EmitterNetDense):
@@ -634,10 +688,11 @@ def aux_state(net, state):
 
 
 def _build_emitter(args, illum):
-    trunk = args.get('trunk', 'dense')
+    free = args.get('readout') == 'free'
+    trunk = args.get('trunk', 'unet2' if free else 'dense')
     if args.get('unet_norm', 'pixel') != 'pixel' and trunk not in ('unet1', 'unet2'):
         raise ValueError('--unet_norm batch requires a U-Net trunk')
-    arch = args.get('emitter_arch', 'dense' if 'trunk' in args else 'patch')
+    arch = args.get('emitter_arch', 'dense' if 'trunk' in args or free else 'patch')
     ch = args.get('ch')
     if ch is None:
         ch = 16 if arch in ('dense_frame', 'dense_det') else 96
@@ -663,7 +718,7 @@ def _build_emitter(args, illum):
                 frame_widths = args.get('frame_unet_ch')
                 if frame_widths is not None and (len(frame_widths) != 3 or min(frame_widths) < 1):
                     raise ValueError('expected three positive widths for --frame_unet_ch')
-                return EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), frame_unet_ch=frame_widths, **kw)
+                return EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), frame_unet_ch=frame_widths, plain=args.get('plain', False), **kw)
             return EmitterNetUNet1(**kw)
         if trunk != 'dense':
             raise ValueError(f'Unknown trunk {trunk!r}')

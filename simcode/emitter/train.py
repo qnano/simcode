@@ -10,8 +10,8 @@ the ground truth (simulate/targets.match_gt, < 1 px, detector p >= 0.5); losses 
 (simulate/targets.nn_weights: < 1.5 / 1.5-2.5 / 2.5-4 / > 4 px carry 0.15 / 0.25 / 0.25 / 0.35 of each window's weight):
   NLL of the GT per-frame photons given the prior position error (nll_joint: the joint (x, y, I_1..6) covariance of the
   network, 2026-11-17; = nll_full when C = 0) / 6 + the position-prior NLL vs the TRUE position (x, y) + the
-  z | x, y NLL (nll_z; 3D prior, 2026-11-14) + 0.1 bg + w_mr x the anti-shrinkage Huber of the mean-removed intensities +
-  w_slope x (1 - slope of the mean-removed intensities on the isolated targets)^2. bf16 autocast for the CNN trunk.
+  z | x, y NLL (nll_z) + 0.1 bg. Only the PSF readout adds w_mr times the mean-removed Huber and w_slope times
+  the squared isolated slope error. The free readout records both as metrics. bf16 autocast for the CNN trunk.
   Training emitters over the TIRF height range (simulate/batches.Z_RANGE_UM); a 2D checkpoint as --init gets the zero z rows
   (model.pad_out), so it starts at exactly its 2D outputs.
 Pass 1 (illum 0): emitter_batch with the paper-matched photons and the bright tail (BRIGHT_TAIL), density --dens, per-window
@@ -34,12 +34,12 @@ import numpy as np, torch
 import torch.nn as nn
 import torch.nn.functional as F
 from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, SCHEDULES
-from simcode.emitter.monitor import EmitterMonitor
+from simcode.emitter.monitor import EmitterMonitor, modulation_metrics
 from simcode.emitter import aux_mix, candidate_mix
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
 from simcode.emitter.model import (build_emitter, UNET_CH, FRAME_CH, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
-                                   mod_slope, detect_candidates, detector_maps, candidates_from_maps,
+                                   uses_psf, mod_slope, detect_candidates, detector_maps, candidates_from_maps,
                                    EmitterNetDenseDet, apply_to_candidates, shared_features, aux_state, is_pass2)
 from simcode.simulate.targets import candidate_count, nn_weights, match_gt, emitter_targets
 
@@ -96,6 +96,10 @@ def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_
         raise ValueError(f'{ck}: {source_arch} weights cannot initialize a {emitter_arch} emitter')
     if source_arch != 'patch' and source_args.get('head_blocks', 0) != head_blocks:
         raise ValueError(f'{ck}: --head_blocks must match the initial checkpoint')
+    if readout == 'free' and 'frame_readout.output.weight' not in checkpoint['model']:
+        raise ValueError('Free output scaling and branch architecture must match the initial checkpoint')
+    if readout == 'free' and checkpoint['model']['free_photon_limit'].item() != h.free_photon_limit.item():
+        raise ValueError('Free intensity range must match the initial checkpoint')
     sd = aux_state(h, pad_out(checkpoint['model'], h))
     if illum:
         own = h.state_dict(); own.update(sd); h.load_state_dict(own)
@@ -117,20 +121,24 @@ def loss_terms(out, t, m, wt, tz, w_mr, w_slope):
     nll_I = (wt * nll_i).mean()
     nll_p = (wt * (0.5 * (ex / ls[:, 0].exp()) ** 2 + ls[:, 0] + 0.5 * (ey / ls[:, 1].exp()) ** 2 + ls[:, 1])).mean()
     l_z = (wt * nll_z(out, tx, ty, tz)).mean()
-    l_mr, slope_b, l_sl, l_bg = hard_regularizers(out, t, wt, iso_w)
-    loss = nll_I / 6 + nll_p + l_z + 0.1 * l_bg + w_mr * l_mr + w_slope * l_sl
+    l_mr, slope_b, l_sl, l_bg = hard_regularizers(out, t, wt, iso_w, w_mr, w_slope)
+    loss = nll_I / 6 + nll_p + l_z + 0.1 * l_bg
+    if w_mr: loss = loss + w_mr * l_mr
+    if w_slope: loss = loss + w_slope * l_sl
     rec = dict(loss=loss.item(), slope_iso=slope_b.item(), mr=l_mr.item(), nll_I=nll_I.item(), nll_p=nll_p.item(), bg=l_bg.item(), n=len(Ig),
                zI=float((z ** 2).mean().sqrt()), pos_rmse=float(torch.sqrt((ex ** 2 + ey ** 2).mean() / 2)),
                zp_rms=float((zp ** 2).mean().sqrt()), C_rms=float((out['C'] ** 2).mean().sqrt()))
     return loss, rec
 
 
-def hard_regularizers(out, t, wt, iso_w):
+def hard_regularizers(out, t, wt, iso_w, w_mr, w_slope):
     Ig = t['Ig']
     cn = (Ig.clamp(min=0).sum(1, keepdim=True) / 6 + 30).sqrt()
-    mr = ((out['I'] - out['I'].mean(1, keepdim=True)) - (Ig - Ig.mean(1, keepdim=True))) / cn
+    I_mr = out['I'] if w_mr else out['I'].detach()
+    mr = ((I_mr - I_mr.mean(1, keepdim=True)) - (Ig - Ig.mean(1, keepdim=True))) / cn
     l_mr = (wt[:, None] * F.huber_loss(mr, torch.zeros_like(mr), delta=3.0, reduction='none')).mean()
-    am = out['I'] - out['I'].mean(1, keepdim=True); gm = Ig - Ig.mean(1, keepdim=True)
+    I_slope = out['I'] if w_slope else out['I'].detach()
+    am = I_slope - I_slope.mean(1, keepdim=True); gm = Ig - Ig.mean(1, keepdim=True)
     slope_b = (am * gm * iso_w[:, None]).sum() / (gm * gm * iso_w[:, None]).sum().clamp(min=1e-6)
     l_sl = (1 - slope_b) ** 2
     bgt = t['bgt_px']
@@ -172,8 +180,10 @@ def training_objective(a, head, col, o, il, c, m, nbr, lgm, det_features, sim, m
             wt = nn_weights(gt['fov'][m['g']], m['nn']) if a.nnw or a.illum else torch.ones_like(m['nn'])
             tz = z_target_px(gt['z'][m['g']], sim)
         if a.cand_mix:
-            mr, slope, sl, bg = hard_regularizers(out, t, wt, (m['nn'] >= 2.).float())
-            regularizer = 0.1 * bg + a.w_mr * mr + a.w_slope * sl
+            mr, slope, sl, bg = hard_regularizers(out, t, wt, (m['nn'] >= 2.).float(), a.w_mr, a.w_slope)
+            regularizer = 0.1 * bg
+            if a.w_mr: regularizer = regularizer + a.w_mr * mr
+            if a.w_slope: regularizer = regularizer + a.w_slope * sl
             loss = regularizer if loss is None else loss + regularizer
             rec.update(mr=mr.item(), slope_iso=slope.item(), bg=bg.item())
         else:
@@ -230,11 +240,21 @@ def eval_pattern_hold(det, head, col, H, il_on=True, halo=0):
                 k = f'{nm}|{pl}-{phh:.0f}'
                 r = acc.setdefault(k, dict(n=0, nll=0.0, eI=[], e2=0.0, z2=0.0))
                 r['n'] += int(mm.sum()); r['nll'] += float(nll[mm].sum()); r['eI'].append(eI[mm].cpu())
+                if not uses_psf(head):
+                    r.setdefault('pred', []).append(out['I'][mm].cpu())
+                    r.setdefault('truth', []).append(Ig[mm].cpu())
+                    r.setdefault('isolated', []).append((nnd[mm] >= 2.).cpu())
                 r['e2'] += float((ep[mm] ** 2).sum()); r['z2'] += float((z[mm] ** 2).sum())
     if was: head.train()
-    return {k: dict(n=r['n'], nll_I=r['nll'] / r['n'], eI_med=float(torch.cat(r['eI']).median()),
-                    prior_rmse_nm=float(np.sqrt(r['e2'] / (2 * r['n']))) * 108.33, prior_zrms=float(np.sqrt(r['z2'] / (2 * r['n']))))
-            for k, r in sorted(acc.items())}
+    result = {}
+    for key, row in sorted(acc.items()):
+        n = row['n']
+        result[key] = dict(n=n, nll_I=row['nll']/n, eI_med=float(torch.cat(row['eI']).median()),
+                           prior_rmse_nm=float(np.sqrt(row['e2']/(2*n)))*108.33,
+                           prior_zrms=float(np.sqrt(row['z2']/(2*n))))
+        if 'pred' in row:
+            result[key].update(modulation_metrics(torch.cat(row['pred']), torch.cat(row['truth']), torch.cat(row['isolated'])))
+    return result
 
 
 # ------------------------------------------------------------------------------------------------ training
@@ -264,7 +284,9 @@ def parser():
     mix.add_argument('--aux_mix', type=float, default=0., metavar='W', help='training-only pixel count and mixture weight')
     mix.add_argument('--cand_mix', action='store_true', help='train the joint Gaussian with a two-pixel candidate mixture')
     ap.add_argument('--unet_ch', type=int, nargs=3, default=UNET_CH, help='full, half and quarter resolution widths')
-    ap.add_argument('--unet_norm', choices=('pixel', 'batch'), default='pixel')
+    ap.add_argument('--unet_norm', choices=('pixel', 'batch'), default='pixel',
+                    help='U-Net normalization. With free readout, batch also uses BatchNorm2d '
+                         'in the candidate residual blocks and per-frame readout.')
     ap.add_argument('--frame_unet_ch', type=int, nargs=3, help='unet2 frame encoder widths (default follows --unet_ch)')
     ap.add_argument('--frame_ch', type=int, default=FRAME_CH, help='cached features per frame for unet2')
     ap.add_argument('--head_ch', type=int, default=16, help='dense projection and candidate width')
@@ -309,11 +331,13 @@ def infer_illum(a):
     return 0
 
 
-def main(argv=None):
+def main(argv=None, *, checkpoint_callback=None):
     a = parser().parse_args(argv)
+    if a.readout == 'free':
+        a.w_mr = a.w_slope = 0.
     if a.emitter_arch is None:
         a.emitter_arch = 'patch' if a.trunk is None and a.readout == 'psf' else 'dense'
-    a.trunk = a.trunk or 'dense'
+    a.trunk = a.trunk or ('unet2' if a.readout == 'free' else 'dense')
     if not math.isfinite(a.aux_mix) or a.aux_mix < 0:
         raise SystemExit('--aux_mix must be finite and nonnegative')
     if a.frame_unet_ch is not None and a.trunk != 'unet2':
@@ -334,10 +358,13 @@ def main(argv=None):
         if getattr(a, k) is None: setattr(a, k, v)
     if a.illum and not a.detector: raise SystemExit('--detector is required for a pass-2 network')
     from simcode.util.proctitle import set_title; set_title('train-p2head' if a.illum else 'train-head')     # name in nvidia-smi / ps
-    (train_pass2 if a.illum else train_pass1)(a)
+    if a.illum:
+        train_pass2(a)
+    else:
+        train_pass1(a, checkpoint_callback=checkpoint_callback)
 
 
-def train_pass1(a):
+def train_pass1(a, *, checkpoint_callback=None):
     from simcode.simulate.batches import TrainingBatches, Z_RANGE_UM, Z_UNIF, BRIGHT_TAIL
     from simcode.emitter.heldout import default_path, HOLD5_NAME, eval_hold, validate_halo
     from simcode.detector.model import load as load_det
@@ -400,6 +427,8 @@ def train_pass1(a):
             print('EVAL', step, json.dumps({s: ev[s].get('all', ev[s].get('nn1.5-2.5')) for s in ev}), flush=True)
         if step % a.ckpt_every == 0 and step > 0:
             ckpt_save(dict(model=head.state_dict(), args=args, step=step), a.out + f'/ckpt_{step}.pt')
+            if checkpoint_callback is not None:
+                checkpoint_callback(head, det, step)
     ckpt_save(dict(model=head.state_dict(), args=args, step=a.steps), a.out + '/final.pt')
 
 
@@ -456,18 +485,22 @@ def train_pass2(a):
     head = load_for_training(a.init, True, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
                              args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch,
                              frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout, unet_norm=a.unet_norm, aux_mix=a.aux_mix)
-    col = PSFCol(gen.rs['0.5nM'].sim)
-    if getattr(gen, 'calibs', None): col = [PSFCol(r['0.5nM'].sim) for r in gen.rsm]    # per-calib template columns
-    cols = col if a.readout == 'psf' else None
+    cols = None
+    if a.readout == 'psf':
+        cols = ([PSFCol(r['0.5nM'].sim) for r in gen.rsm] if getattr(gen, 'calibs', None)
+                else PSFCol(gen.rs['0.5nM'].sim))
     Hd = make_pattern_hold(gen, pert_model=a.pert_model, halo=a.halo)
     Hv1 = make_pattern_hold(gen, n=a.hold_v1, seed=919, halo=a.halo) if a.hold_v1 else None
     ilon = not a.no_illum
     # references: the default model's pass-1 network on its pass-1 detector's candidates (config.EMITTER / config.DETECTOR; evaluation
     # only), and the initial network on this detector
-    det1, _ = load_det(config.model(config.DETECTOR))
-    ref = dict(p1_ref=eval_pattern_hold(det1, load_net(config.model(config.EMITTER)), col, Hd, halo=a.halo), init=eval_pattern_hold(det, head, col, Hd, ilon, halo=a.halo))
-    if Hv1: ref['init_v1'] = eval_pattern_hold(det, head, col, Hv1, ilon, halo=a.halo)
-    del det1
+    ref = {}
+    if a.readout == 'psf':
+        det1, _ = load_det(config.model(config.DETECTOR))
+        ref['p1_ref'] = eval_pattern_hold(det1, load_net(config.model(config.EMITTER)), cols, Hd, halo=a.halo)
+        del det1
+    ref['init'] = eval_pattern_hold(det, head, cols, Hd, ilon, halo=a.halo)
+    if Hv1: ref['init_v1'] = eval_pattern_hold(det, head, cols, Hv1, ilon, halo=a.halo)
     json.dump(ref, open(a.out + '/eval_ref.json', 'w'), indent=1)
     opt = make_optimizer(head.parameters(), a.opt, a.lr, a.wd)
     sched = make_scheduler(opt, vars(a), a.steps)

@@ -323,6 +323,8 @@ class QueuedFront:
             return fwd(pt, None, off, psf, nbp)
 
     def _dense_call(self, nm, features, pt, off, stamp, psf, outs):
+        if not uses_psf(self.emitters[nm]):
+            psf = None  # A mixed diagnostic front may have rendered a template for another head.
         with _precision_ctx(self.precision):
             compact = 'wt' not in outs and 'w' not in outs and not torch.backends.cuda.matmul.allow_tf32
             return self._fwd.get(nm, self.emitters[nm])(features, pt, off, stamp, psf, compact=compact)

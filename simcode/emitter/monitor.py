@@ -8,6 +8,8 @@ class EmitterMonitor:
         self.hits = {}
         self.totals = {}
         self.frames = head.T
+        self.mean_bias = getattr(head, 'free_mean_bias', None)
+        self.gain = getattr(head, 'free_output_gain', None)
         for name in ('encoder', 'context'):
             unet = getattr(head, name, None)
             if unet is not None:
@@ -17,7 +19,18 @@ class EmitterMonitor:
         self.watch(head.head_blocks if hasattr(head, 'head_blocks') else head.blk, 'head.spatial')
         self.watch(head.mlp, 'head.mlp')
         self.watch(head.out, 'head.output')
-        head.out.register_forward_hook(self.diagonal_bounds)
+        if getattr(head, 'frame_readout', None) is None:
+            head.out.register_forward_hook(self.diagonal_bounds)
+        else:
+            self.watch(head.frame_readout.output, 'head.frame_output')
+            head.frame_readout.output.register_forward_hook(self.frame_bounds)
+
+    def frame_bounds(self, module, inputs, q):
+        if module.training:
+            mu = (self.gain * q[:,:,0].detach() + self.mean_bias).sigmoid()
+            self.count('I', (mu==0)|(mu==1))
+            sig = (self.gain * q[:,:,1].detach()).sigmoid()
+            self.count('L_diag', (sig==0)|(sig==1))
 
     def maximum(self, key, value):
         self.peaks[key] = torch.maximum(self.peaks[key], value) if key in self.peaks else value
@@ -35,7 +48,7 @@ class EmitterMonitor:
 
     def diagonal_bounds(self, module, inputs, q):
         if module.training:
-            # Each L diagonal has its own photon-dependent scale. Check its clamped log multiplier.
+            # Test representable output bounds. The PSF path clamps a raw log multiplier.
             ld = q.detach()[:, self.frames:2 * self.frames]
             self.count('L_diag', ld.abs() >= 4)
 
@@ -57,3 +70,15 @@ class EmitterMonitor:
         self.hits.clear()
         self.totals.clear()
         return record
+
+
+@torch.no_grad()
+def modulation_metrics(pred, truth, isolated):
+    from simcode.emitter.model import mod_slope
+    delta = pred - truth
+    centered = delta - delta.mean(1, keepdim=True)
+    noise = (truth.clamp_min(0).mean(1, keepdim=True) + 30).sqrt()
+    mr = torch.nn.functional.huber_loss(centered/noise, torch.zeros_like(centered), delta=3.)
+    return dict(slope=mod_slope(pred, truth), mr=float(mr),
+                slope_iso=mod_slope(pred[isolated], truth[isolated]) if isolated.any() else None,
+                frame_rel_med=float((delta.abs()/truth.clamp_min(1)).median()))

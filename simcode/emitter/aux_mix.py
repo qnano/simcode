@@ -17,7 +17,7 @@ def mixture_terms(head, store, gt, z, halo, *, centre_frame=False):
     if min(h, w) < 1:
         raise ValueError('empty auxiliary supervision region')
     y0, x0 = (height - h) // 2, (width - w) // 2
-    core = store[:, :-1, pad+y0:pad+y0+h, pad+x0:pad+x0+w]
+    core = store[:, :head.condition.out_channels, pad+y0:pad+y0+h, pad+x0:pad+x0+w]
     pred = head.aux_layer(core.float()).permute(0, 2, 3, 1)
     logits = pred[..., 0]
     logp = F.logsigmoid(logits)

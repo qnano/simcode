@@ -16,6 +16,7 @@ import numpy as np, torch
 from simcode import config
 from simcode.layers.blocks import extract_patches
 from simcode.simulate.targets import candidate_count, interior
+from simcode.emitter.monitor import modulation_metrics
 from simcode.emitter.model import uses_psf, EmitterNetDense, EmitterNetDenseDet, detector_maps, shared_features, own_stamp, PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
 
 dev = 'cuda'
@@ -183,9 +184,11 @@ def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False, detector=None)
         outs = {k: [] for k in ('I', 'Sn', 'px', 'py', 'sp', 'nll')}
         for sl, o in _heldout_outputs(head, D, chunk, detector):
             zp = torch.stack([D['tx'][sl].to(dev) - D['x'][sl].to(dev) - o['dxy'][:, 0], D['ty'][sl].to(dev) - D['y'][sl].to(dev) - o['dxy'][:, 1]], 1) / o['lsxy'].exp()
-            nll, _ = nll_joint(D['Ig'][sl].to(dev), o['I'].float(), o['L'].float(), o['C'].float(), zp)   # given the prior error
+            nll, zi = nll_joint(D['Ig'][sl].to(dev), o['I'].float(), o['L'].float(), o['C'].float(), zp)   # given the prior error
             Lf, Cf = o['L'].float(), o['C'].float()
             outs['I'].append(o['I'].float()); outs['Sn'].append(Lf @ Lf.transpose(1, 2) + Cf @ Cf.transpose(1, 2))
+            if not uses_psf(head):
+                outs.setdefault('zi2', []).append(zi.square().mean(1))
             if 'I_lin' in o:
                 outs.setdefault('Ilin', []).append(o['I_lin'].float())
             outs['px'].append(D['x'][sl].to(dev) + o['dxy'][:, 0]); outs['py'].append(D['y'][sl].to(dev) + o['dxy'][:, 1])
@@ -211,6 +214,12 @@ def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False, detector=None)
             r = dict(n=int(m.sum()), nll_I=float(A['nll'][m].mean()), slope=mod_slope(A['I'][m], Ig[m]),
                      prior_rmse=float(ep[m].pow(2).mean().sqrt()), prior_zrms=float(ez[m].pow(2).mean().sqrt()),
                      prior_z3=float((ez[m].abs() > 3).any(1).float().mean()))
+            if not uses_psf(head):
+                r.update(modulation_metrics(A['I'][m], Ig[m], nnd[m] >= 2.))
+                r['zI'] = float(A['zi2'][m].mean().sqrt())
+                r['sigma_I_med'] = float(A['Sn'][m].diagonal(dim1=-2, dim2=-1).sqrt().median())
+                r['I_med'] = float(A['I'][m].median())
+                r['x_rmse'], r['y_rmse'] = ep[m].square().mean(0).sqrt().tolist()
             if 'Ilin' in A:
                 r['ilin_ratio'] = float((A['Ilin'][m].sum(1) / Ig[m].sum(1)).median())
                 r['dI_rel'] = float(((A['I'][m] - A['Ilin'][m]).abs().sum(1) / Ig[m].sum(1)).median())

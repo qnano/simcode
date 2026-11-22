@@ -3,6 +3,10 @@ import subprocess
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
+from contextlib import ExitStack
+import json
+import math
 from itertools import product
 from pathlib import Path
 
@@ -28,6 +32,38 @@ class PlainPeaks(Peaks):
 
     def forward(self, x):
         return super().forward(x, None)
+
+
+def test_free_output_lion_step():
+    from simcode.util.optim import make_optimizer
+    torch.manual_seed(17)
+    t, width, frame_ch = 3, 8, 4
+    head = EM.build_emitter(dict(readout='free', T=t, bf16=False, unet_ch=(8, 12, 16),
+                                 frame_ch=frame_ch, head_ch=width, unet_norm='batch'), False)
+    assert head.state_dict()['free_output_gain'].item() == 16
+    features = torch.randn(2, width + 1 + t * frame_ch, 21, 21)
+    photons = torch.rand(2, t, 21, 21) * 120
+    inputs = features, photons, torch.zeros(2, 2), photons[:, 0]
+    hidden = []
+    def capture(module, args):
+        hidden.append(args[0][0, 0].detach().clone())
+    with head.frame_readout.output.register_forward_pre_hook(capture):
+        before = head(*inputs)
+    mean, sigma = before['I'][0, 0], before['L'][0, 0, 0]
+    torch.testing.assert_close(mean, torch.tensor(90.))
+    torch.testing.assert_close(sigma, torch.tensor(10001.))
+    lr = 2e-5
+    opt = make_optimizer(head.parameters(), 'lion', lr, weight_decay=0.)
+    (sigma - mean).backward()
+    opt.step()
+    after = head(*inputs)
+    # The bias takes one signed step and each weight takes one along the feature's sign.
+    expected = 16 * lr * (1 + hidden[0].abs().sum())
+    limit = head.free_photon_limit
+    delta_mean = (after['I'][0, 0] / limit).logit() - (mean / limit).logit()
+    delta_sigma = ((after['L'][0, 0, 0] - 1) / limit).logit() - ((sigma - 1) / limit).logit()
+    torch.testing.assert_close(delta_mean, expected, atol=1e-6, rtol=0)
+    torch.testing.assert_close(delta_sigma, -expected, atol=1e-6, rtol=0)
 
 
 class TestDense(unittest.TestCase):
@@ -128,41 +164,206 @@ class TestDense(unittest.TestCase):
 
     def test_free_readout(self):
         from simcode.emitter.train import load_for_training
-        for trunk, t in [('dense', 3), ('unet1', 3), ('unet2', 6)]:
-            args = dict(emitter_arch='dense', trunk=trunk, readout='free', T=t, ch=8, unet_ch=(8, 16, 24), head_ch=8)
+        for t in (3, 6):
+            args = dict(emitter_arch='dense', trunk='unet2', readout='free', T=t,
+                        unet_ch=(8, 16, 24), head_ch=8)
             net = EM.build_emitter(args, False).cuda()
             self.assertFalse(any(k.startswith(('wmap.', 'dmap.')) for k in net.state_dict()))
-            bias = net.out.bias
+            bias = net.frame_readout.output.bias
             with torch.no_grad():
-                bias[:t].copy_(torch.linspace(-0.25, 0.75, t))
-                bias[-2*t:].fill_(0.2)
+                bias.copy_(torch.tensor([.75, -2.], device=bias.device) / 16)
             pt = self.pt[:, :t]
             fp = net.gather(net.window_features(self.frames[:, :t], self.nbr), self.b, self.iy, self.ix)
             out = net(fp, pt, self.off, pt[:, 0])
-            expected = (1000*bias[:t]).expand_as(out['I'])
-            torch.testing.assert_close(out['I'], expected, rtol=0, atol=0)
-            c = (expected.clamp_min(0).mean(1) + 9*out['bg'].clamp_min(0).mean(1)).sqrt().clamp_min(3)
-            torch.testing.assert_close(out['L'], torch.diag_embed((1.5*c[:, None]).expand_as(expected)))
-            torch.testing.assert_close(out['C'], (0.2*c[:, None, None]).expand_as(out['C']))
+            p = (16 * bias[0] + net.free_mean_bias).sigmoid()
+            expected = (net.free_photon_limit * p).expand_as(out['I'])
+            sigma = (1. + net.free_photon_limit * (16 * bias[1]).sigmoid()).expand_as(expected)
+            torch.testing.assert_close(out['I'], expected)
+            torch.testing.assert_close(out['L'], torch.diag_embed(sigma))
+            self.assertFalse(out['C'].any())
             self.assertFalse({'w', 'wt', 'I_lin'} & out.keys())
             other = net(fp, pt, self.off, pt[:, 0], psf=torch.full_like(pt[:, 0], float('nan')), compact=True)
             for k in out:
                 self.assertTrue(torch.equal(out[k], other[k]), k)
             out['I'].sum().backward()
-            torch.testing.assert_close(bias.grad[:t], torch.full_like(bias[:t], 1000*len(pt)))
-            with tempfile.TemporaryDirectory(dir='.') as tmp:
-                ck = Path(tmp)/'free.pt'
-                torch.save(dict(model=net.state_dict(), args=args), ck)
-                loaded = EM.load(ck)
-                self.assertEqual(loaded.readout_mode, 'free')
-                self.assertTrue(torch.equal(loaded(fp, pt, self.off, pt[:, 0])['I'], expected))
+            torch.testing.assert_close(bias.grad[0], 16 * net.free_photon_limit * p * (1-p) * expected.numel())
+            with patch.object(torch, 'load', return_value=dict(model=net.state_dict(), args=args)):
+                loaded = EM.load('in-memory.pt')
+                self.assertTrue(torch.equal(loaded(fp, pt, self.off, pt[:, 0])['I'], out['I']))
                 if t == 6:
-                    warm = load_for_training(ck, True, **{k:v for k,v in args.items() if k != 'T'})
-                    self.assertEqual(warm.readout_mode, 'free')
+                    warm = load_for_training('in-memory.pt', True, **{k:v for k,v in args.items() if k != 'T'})
                     self.assertEqual(torch.count_nonzero(warm.cin_il.weight).item(), 0)
                     compiled = torch.compile(loaded.forward, backend='eager', fullgraph=True, dynamic=False)
                     for k, v in compiled(fp, pt, self.off, pt[:, 0], compact=True).items():
                         self.assertTrue(torch.equal(v, out[k]), k)
+
+    def test_shared_frame_readout(self):
+        args = dict(trunk='unet2', readout='free', unet_ch=(8, 16, 24), head_ch=8, frame_ch=4,
+                    bf16=0)
+        net = EM.build_emitter(args, False).cuda().eval()
+        with torch.no_grad():
+            net.frame_readout.output.weight.normal_(std=.02)
+            out = self.call_dense(net)
+            with patch.object(torch, 'load', return_value=dict(args=args, model=net.state_dict())):
+                self.assertTrue(torch.equal(out['I'], self.call_dense(EM.load('in-memory.pt'))['I']))
+            frame = torch.randn(3,6,4,21,21,device='cuda')
+            photons = torch.randn(3,6,21,21,device='cuda')
+            context = torch.randn(3,256,device='cuda')
+            order = [4,1,0,5,3,2]
+            f = net.frame_readout
+            torch.testing.assert_close(f(frame[:,order],photons[:,order],context),f(frame,photons,context)[:,order])
+
+    @torch.no_grad()
+    def test_free_batch_norm_inference(self):
+        frames = torch.rand(1,3,185,193,device='cuda')*60
+        nbr = torch.rand_like(frames[:,:2])
+        args = dict(trunk='unet2', readout='free', T=3, unet_ch=(8,12,16), head_ch=8,
+                    frame_ch=4, head_blocks=3, bf16=0, unet_norm='batch')
+        net = EM.build_emitter(args, False).cuda()
+        norms = {n:type(m).__name__ for n,m in net.named_modules()
+                 if isinstance(m,(torch.nn.BatchNorm2d,torch.nn.LayerNorm,torch.nn.GroupNorm))}
+        print('free norm inventory', norms)
+        self.assertEqual(set(norms.values()), {'BatchNorm2d'})
+        self.assertEqual(sum(n.startswith('head_blocks.') for n in norms), 6)
+        self.assertEqual(sum(n.startswith('frame_readout.') for n in norms), 1)
+        net.out.weight.normal_(std=.01)
+        net.frame_readout.output.weight.normal_(std=.01)
+        b = torch.tensor([0,0],device='cuda')
+        y = torch.tensor([81,82],device='cuda'); x = torch.tensor([80,83],device='cuda')
+        pt = EM.extract_patches(frames,b,y,x)
+        def predict(head, window, neighbor, origin):
+            f = head.window_features(window,neighbor,origin=origin)
+            crops = head.gather(f,b,y-origin[1],x-origin[0])
+            return head(crops,pt,torch.zeros(2,2,device='cuda'),torch.zeros_like(pt[:,0]))
+        predict(net,frames,nbr,(0,0))
+        self.assertTrue(all(m.num_batches_tracked.item() for m in net.modules() if isinstance(m,torch.nn.BatchNorm2d)))
+        net.eval()
+        full = predict(net,frames,nbr,(0,0))
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / 'batch-norm.pt'
+            torch.save(dict(args=args, model=net.state_dict()), checkpoint)
+            loaded = EM.load(str(checkpoint))
+        self.assertFalse(any(m.training for m in loaded.modules()))
+        restored = predict(loaded,frames,nbr,(0,0))
+        crop = predict(loaded,frames[:,:,3:162,1:160],nbr[:,:,3:162,1:160],(1,3))
+        for key in ('I','L','dxy','z'):
+            torch.testing.assert_close(full[key],restored[key],atol=0,rtol=0)
+            torch.testing.assert_close(full[key],crop[key],atol=1e-5,rtol=3e-5)
+
+    def test_free_tail_and_loss_policy(self):
+        from simcode.emitter import train
+        for plain, limit, tail in ((False, 20000., 9689.), (True, 30000., 26572.)):
+            net = EM.build_emitter(dict(readout='free', plain=plain), False)
+            self.assertEqual(net.free_photon_limit.item(), limit)
+            initial = 680. if plain else 90.
+            torch.testing.assert_close(EM.free_mean(net, torch.tensor(0.)), torch.tensor(initial))
+            logit = ((torch.logit(torch.tensor(tail / limit)) - net.free_mean_bias) / 16).requires_grad_()
+            photons = EM.free_mean(net, logit)
+            torch.testing.assert_close(photons, torch.tensor(tail))
+            torch.testing.assert_close(torch.autograd.grad(photons, logit)[0], torch.tensor(16*tail*(1-tail/limit)))
+        for flags in ([], ['--cand_mix'], ['--aux_mix', '.05']):
+            with patch.object(train, 'train_pass1') as run:
+                train.main(['--readout','free','--calib','fixture','--out','fixture','--illum','0',
+                            '--w_mr','2','--w_slope','50', *flags])
+                args = run.call_args.args[0]
+                self.assertEqual((args.w_mr, args.w_slope), (0., 0.))
+        gt = torch.rand(3, 6)
+        out = {'I': torch.rand_like(gt, requires_grad=True), 'bg': torch.ones_like(gt, requires_grad=True)}
+        metrics = train.hard_regularizers(out, dict(Ig=gt, bgt_px=gt), torch.ones(3), torch.ones(3), 0., 0.)
+        self.assertEqual([v.requires_grad for v in metrics], [False, False, False, True])
+
+    def test_free_binned_modulation_metrics(self):
+        from simcode.emitter.monitor import modulation_metrics
+        truth = torch.tensor([[0., 100.], [100., 0.]])
+        pred = torch.tensor([[50., 50.], [100., 0.]])
+        metrics = modulation_metrics(pred, truth, torch.tensor([True, False]))
+        self.assertAlmostEqual(metrics['slope'], .5)
+        self.assertAlmostEqual(metrics['slope_iso'], 0.)
+        delta = (pred - truth) / (50. + 30.)**.5
+        expected = torch.nn.functional.huber_loss(delta, torch.zeros_like(delta), delta=3.)
+        self.assertAlmostEqual(metrics['mr'], expected.item())
+        self.assertEqual(metrics['frame_rel_med'], 0.)
+        self.assertIsNone(modulation_metrics(pred, truth, torch.zeros(2, dtype=torch.bool))['slope_iso'])
+
+    def test_free_training_and_front_without_templates(self):
+        from simcode.detector import model as detector
+        from simcode.emitter import train
+        from simcode.plain import train as plain
+
+        calib = 'models/m1809/calib_1809_2_psf_v4_axis.psf.zip'
+        def forbidden(*args, **kwargs):
+            raise AssertionError('free model used a PSF template')
+
+        class PeakDetector(torch.nn.Module):
+            illum = False
+            T = 3
+            def forward(self, frames):
+                score = frames[:, 1] / 20 - 2
+                return dict(logit=score, dxy=torch.zeros_like(frames[:, :2]))
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as guard:
+            for cls, names in ((EM.PSFCol, ('__init__', '__call__', 'fixed_z')),
+                               (plain.Template, ('__init__', '__call__', 'of_config')),
+                               (EM.EmitterNet, ('readout',)), (EM.EmitterNetDense, ('compact_readout',))):
+                for name in names:
+                    guard.enter_context(patch.object(cls, name, forbidden))
+            hold = train.make_pattern_hold
+            guard.enter_context(patch.object(train, 'make_pattern_hold',
+                                lambda gen, **kw: hold(gen, n=1, nb=2, **kw)))
+            # Capture trained tensors in memory. The smoke writes only transient metrics.
+            saved = {}
+            def capture(obj, path):
+                saved.update(obj)
+            guard.enter_context(patch.object(train, 'ckpt_save', capture))
+            for stage in (0, 1):
+                dest = str(Path(tmp) / str(stage))
+                train.main(['--illum', str(stage), '--detector', f'models/m1809/detector_pass{stage+1}.pt',
+                            '--out', dest, '--calib', calib, '--trunk', 'unet2', '--unet_ch', '8','12','16',
+                            '--frame_ch', '4', '--head_ch', '8', '--readout', 'free', '--init', '',
+                            '--steps', '1', '--eval_every', '1', '--log_every', '1', '--batch', '2',
+                            '--size', '32', '--dens', '0.015,0.025', '--hold', '',
+                            '--opt', 'lion', '--lr', '2e-5', '--sched', 'step', '--step_every', '8000'])
+                assert saved['args']['w_mr'] == saved['args']['w_slope'] == 0
+                assert saved['model']['out.weight'].abs().sum() > 0
+                rows = [json.loads(v) for v in (Path(dest)/'log.jsonl').read_text().splitlines()]
+                assert rows and all(math.isfinite(r['loss']) and {'mr','slope','slope_iso'} <= r.keys() for r in rows)
+                if stage == 0:
+                    with patch.object(torch, 'load', return_value=saved):
+                        trained = EM.load('in-memory.pt')
+                    front = QueuedFront(PlainPeaks(), {'h': trained}, forbidden)
+                    pred = front.run(self.frames[0], [0], 8, det_batch=1, emitter_batch=4)['emitters']['h']
+                    assert len(pred['I']) and torch.isfinite(pred['I']).all()
+                else:
+                    assert len(json.loads((Path(dest)/'eval.jsonl').read_text())) > 2
+
+            psf_path = str(Path('models/g13/calib_gauss1.3.psf.zip').resolve())
+            cfg_path = Path(tmp) / 'plain.json'
+            cfg_path.write_text(json.dumps(dict(psf=[psf_path], sim=dict(dens=[.012,.025]))))
+            guard.enter_context(patch.object(detector, 'load', return_value=(PeakDetector(), {})))
+            guard.enter_context(patch.object(plain, 'hold_batches', lambda sim,*args: [sim.scene(2)]))
+            dest = Path(tmp) / 'plain'
+            plain.main(['emitter', '--config', str(cfg_path), '--detector', 'fixture', '--out', str(dest),
+                        '--readout', 'free', '--unet_norm', 'batch', '--unet_ch', '8', '12', '16',
+                        '--frame_ch', '4', '--head_ch', '8', '--head_blocks', '1', '--batch', '2',
+                        '--size', '32', '--steps', '1', '--ckpt_every', '1', '--eval_every', '1',
+                        '--opt', 'lion', '--lr', '2e-5', '--sched', 'step', '--hold_steps', '12',
+                        '--step_every', '8'])
+            saved = torch.load(dest/'final.pt', weights_only=False)
+            e = saved['args']['config']['emitter']
+            assert e['hold_steps'] == 12 and e['batch'] == 2
+            assert saved['args']['w_mr'] == e['w_slope'] == 0
+            assert saved['model']['free_photon_limit'].item() == 30000
+            assert saved['model']['frame_readout.output.weight'].abs().sum() > 0
+            assert len(json.loads((dest/'eval.jsonl').read_text())) > 1
+            import numpy as np
+            from simcode.plain import run
+            movie = Path(tmp) / 'movie.npz'
+            np.savez(movie, frames=self.frames[0].cpu().numpy())
+            localized = Path(tmp) / 'inference'
+            run.main(['--config', str(cfg_path), '--model', f'fixture,{dest / "final.pt"}',
+                      '--sim', str(movie), '--out', str(localized)])
+            assert (localized / 'locs_plain.hdf5').is_file()
+            assert json.loads((localized / 'locs_plain_info.json').read_text())['n'] > 0
 
     @torch.no_grad()
     def test_free_queue_skips_template(self):
@@ -172,8 +373,10 @@ class TestDense(unittest.TestCase):
         starts = [0, 3, 6]
         windows = torch.stack([movie[i:i+6] for i in starts])
         for pass2 in (False, True):
-            net = EM.build_emitter(dict(trunk='unet2', readout='free', unet_ch=(8, 16, 24), bf16=0), pass2).cuda().eval()
+            net = EM.build_emitter(dict(trunk='unet2', readout='free', unet_ch=(8, 16, 24), bf16=0,
+                                        unet_norm='batch', head_blocks=1), pass2).cuda().eval()
             net.out.weight.normal_(0, 0.005)
+            net.frame_readout.output.weight.normal_(0, 0.005)
             det = Peaks() if pass2 else PlainPeaks()
             pw = torch.rand(3, 6, 5, device='cuda') if pass2 else None
             il = illum_maps(pw, 24, 24) if pass2 else None

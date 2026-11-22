@@ -10,10 +10,10 @@ simcode/plain/simulate.PlainSim; ONE localization set per frame t (the centre fr
              (bce_count_loss: unweighted BCE / n_pos + w_count x DECODE's count term + the same offset NLL), whose p is
              meant to be a calibrated probability (the focal loss gives under-confident p: gap diagnostics 2026-11-21).
   emitter    candidates of the trained detector (p >= 0.5, matched one-to-one < 1 px to the centre-frame GT); 21 x 21 x T
-             patches with the neighbour channels and the PSF template (the first PSF of the config at z = 0); targets:
+             patches with the neighbour channels and, for readout psf, the PSF template (the first PSF of the config at z = 0); targets:
              the matched emitter's photons in the T frames (0 where it is off), its x, y and z (px of the lateral pixel),
              the bg at its pixel. Loss = the 2D recipe's (emitter/train.loss_terms) with T frames: nll_joint / T + x, y
-             prior NLL + z | x, y NLL + 0.1 bg + w_mr anti-shrinkage + w_slope slope.
+             prior NLL + z | x, y NLL + 0.1 bg. Only the PSF readout adds the configured modulation penalties.
   held-out   fixed seeded simulated batches: detector recall at p >= 0.5 (1 px, one-to-one; centre-frame targets >= 200
              photons, interior) per nn / photon bin and FP per window; emitter: x, y, z RMSE (nm) and z-scores vs the
              predicted sigma per photon bin.
@@ -26,7 +26,7 @@ import numpy as np, torch
 import torch.nn.functional as F
 from simcode.util.checkpoint import save as ckpt_save
 from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, OPTIMIZERS, SCHEDULES
-from simcode.emitter.monitor import EmitterMonitor
+from simcode.emitter.monitor import EmitterMonitor, modulation_metrics
 from simcode.detector import model as dmodel
 from simcode.detector.train import loss_of, weights
 from simcode.detector.select import select_subpixel, select_points
@@ -199,13 +199,17 @@ def loss_terms(out, Ig, tx, ty, tz, bgt, nnd, wt, w_mr, w_slope):
     nll_p = (wt * (0.5 * (ex / ls[:, 0].exp()) ** 2 + ls[:, 0] + 0.5 * (ey / ls[:, 1].exp()) ** 2 + ls[:, 1])).mean()
     l_z = (wt * nll_z(out, tx, ty, tz)).mean()
     cn = (Ig.clamp(min=0).sum(1, keepdim=True) / T + 30).sqrt()
-    mr = ((out['I'] - out['I'].mean(1, keepdim=True)) - (Ig - Ig.mean(1, keepdim=True))) / cn
+    I_mr = out['I'] if w_mr else out['I'].detach()
+    mr = ((I_mr - I_mr.mean(1, keepdim=True)) - (Ig - Ig.mean(1, keepdim=True))) / cn
     l_mr = (wt[:, None] * F.huber_loss(mr, torch.zeros_like(mr), delta=3.0, reduction='none')).mean()
-    am = out['I'] - out['I'].mean(1, keepdim=True); gm = Ig - Ig.mean(1, keepdim=True)
+    I_slope = out['I'] if w_slope else out['I'].detach()
+    am = I_slope - I_slope.mean(1, keepdim=True); gm = Ig - Ig.mean(1, keepdim=True)
     slope_b = (am * gm * iso_w[:, None]).sum() / (gm * gm * iso_w[:, None]).sum().clamp(min=1e-6)
     l_sl = (1 - slope_b) ** 2
     l_bg = (wt[:, None] * ((out['bg'] - bgt) ** 2) / (bgt + 1.0)).mean()
-    loss = nll_I / T + nll_p + l_z + 0.1 * l_bg + w_mr * l_mr + w_slope * l_sl
+    loss = nll_I / T + nll_p + l_z + 0.1 * l_bg
+    if w_mr: loss = loss + w_mr * l_mr
+    if w_slope: loss = loss + w_slope * l_sl
     rec = dict(nll_I=nll_I.item(), nll_p=nll_p.item(), l_z=l_z.item(), bg=l_bg.item(), mr=l_mr.item(), slope_iso=slope_b.item(), n=len(Ig),
                zI=float((z ** 2).mean().sqrt()), pos_rmse=float(torch.sqrt((ex ** 2 + ey ** 2).mean() / 2)),
                zp_rms=float((zp ** 2).mean().sqrt()), z_rmse=float((out['z'] - tz).pow(2).mean().sqrt()))
@@ -270,6 +274,9 @@ def eval_emitter(head, det, sim, col, H, T, px_nm, halo=0):
             r['n'] += int(mm.sum()); r['e2'] += float((ex[mm] ** 2 + ey[mm] ** 2).sum() / 2)
             r['z2'] += float(((ex[mm] / sx[mm]) ** 2 + (ey[mm] / sy[mm]) ** 2).sum() / 2)
             r['ez2'] += float((ez[mm] ** 2).sum()); r['zz2'] += float((ez[mm] ** 2 / var_z[mm]).sum())
+            if getattr(head, 'readout_mode', 'psf') == 'free':
+                r.setdefault('pred', []).append(out['I'][mm].cpu())
+                r.setdefault('truth', []).append(q['Ig'][mm].cpu())
             r['eI'].append(((out['I'][mm, T // 2] - ph[mm]) / ph[mm]).cpu())
     if was: head.train()
     res = {}
@@ -278,6 +285,8 @@ def eval_emitter(head, det, sim, col, H, T, px_nm, halo=0):
         res[k] = dict(n=n, xy_rmse_nm=round(float(np.sqrt(r['e2'] / n)) * px_nm, 2), xy_zrms=round(float(np.sqrt(r['z2'] / n)), 3),
                       z_rmse_nm=round(float(np.sqrt(r['ez2'] / n)) * px_nm, 2), z_zrms=round(float(np.sqrt(r['zz2'] / n)), 3),
                       I_bias=round(float(eI.median()), 4))
+        if 'pred' in r:
+            res[k].update(modulation_metrics(torch.cat(r['pred']), torch.cat(r['truth']), torch.ones(n, dtype=torch.bool)))
     return res
 
 
@@ -285,6 +294,12 @@ def train_emitter(c, out, detector, init=''):
     from simcode.util.proctitle import set_title; set_title('plain-emitter')
     e = c['emitter']; T = c['window']
     os.makedirs(out, exist_ok=True)
+    if e.get('readout') == 'free':
+        e = dict(e, w_mr=0., w_slope=0.)
+        if e.get('arch', 'patch') == 'patch':
+            e['arch'] = 'dense'
+        e.setdefault('trunk', 'unet2')
+        c = dict(c, emitter=e)
     halo = e.get('halo', 0)
     args = dict(arch=EM_ARCH, emitter_arch=e.get('arch', 'patch'), halo=halo, T=T, ch=e['ch'], bf16=1,
                 readout=e.get('readout', 'psf'), trunk=e.get('trunk', 'dense'), unet_ch=e.get('unet_ch', UNET_CH), frame_ch=e.get('frame_ch', FRAME_CH),
@@ -299,9 +314,15 @@ def train_emitter(c, out, detector, init=''):
         raise ValueError(f'detector window {det.T} does not match config window {T}')
     if args['emitter_arch'] == 'dense_det':
         args['det_ch'] = det.head[-1].in_channels
+    if args['readout'] == 'free':
+        args.update(w_mr=0., w_slope=0.)
     head = build_emitter(args, illum=False).to(dev)
     json.dump(args, open(out + '/args.json', 'w'), indent=1)
-    if init: head.load_state_dict(torch.load(init, map_location=dev, weights_only=False)['model'])
+    if init:
+        state = torch.load(init, map_location=dev, weights_only=False)['model']
+        if args['readout'] == 'free' and 'free_photon_limit' in state and state['free_photon_limit'].item() != head.free_photon_limit.item():
+            raise ValueError('Free intensity range must match the initial checkpoint')
+        head.load_state_dict(state)
     col = Template(sim.psf, 0.5 * (sim.p['zr'][0] + sim.p['zr'][1])) if args['readout'] == 'psf' else None
     Hd = hold_batches(sim, 16, 16, 909)
     opt = make_optimizer(head.parameters(), e.get('opt', 'adamw'), e['lr'], e.get('wd'))
@@ -369,6 +390,10 @@ def main(argv=None):
     ap.add_argument('--wd', type=float, help='override of the optimizer weight decay (default: simcode/util/optim.WEIGHT_DECAY)')
     ap.add_argument('--sched', choices=SCHEDULES, help='learning-rate schedule (simcode/util/optim.make_scheduler)')
     ap.add_argument('--step_every', type=int, help='step schedule: steps between lr multiplications by gamma')
+    ap.add_argument('--batch', type=int, help='training windows per update')
+    ap.add_argument('--ckpt_every', type=int, help='updates between checkpoints')
+    ap.add_argument('--eval_every', type=int, help='updates between evaluations')
+    ap.add_argument('--hold_steps', type=int, help='first step using the reduced learning rate')
     ap.add_argument('--gamma', type=float, help='step schedule: lr factor (default 0.5)')
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
@@ -376,11 +401,12 @@ def main(argv=None):
         ap.error('emitter architecture and width options apply to the emitter')
     if a.net == 'emitter' and a.norm is not None:
         ap.error('--norm applies to the detector')
-    if a.net == 'emitter' and a.emitter_arch is None and (a.trunk is not None or (a.readout == 'free' and c['emitter']['arch'] == 'patch')):
+    if a.net == 'emitter' and a.emitter_arch is None and a.trunk is not None:
         a.emitter_arch = 'dense'
     for key, val in dict(arch=a.emitter_arch, readout=a.readout, trunk=a.trunk, unet_ch=a.unet_ch, unet_norm=a.unet_norm, frame_ch=a.frame_ch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
                          ch=a.ch, head_ch=a.head_ch, head_blocks=a.head_blocks, lr=a.lr, wd=a.wd, sched=a.sched,
-                         step_every=a.step_every, gamma=a.gamma).items():
+                         step_every=a.step_every, hold_steps=a.hold_steps, gamma=a.gamma, batch=a.batch,
+                         ckpt_every=a.ckpt_every, eval_every=a.eval_every).items():
         if val is not None:
             c[a.net][key] = val
     if a.steps is not None:

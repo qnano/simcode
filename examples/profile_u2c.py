@@ -5,9 +5,11 @@ import statistics
 
 import torch
 from torch import nn
+from types import SimpleNamespace
+from simcode import psf as psf_models
 
 from examples.u2c_study import ARMS, model_args
-from simcode.emitter.model import apply_to_candidates, build_emitter
+from simcode.emitter.model import PSFCol, apply_to_candidates, build_emitter
 
 
 PARTS = ('frame', 'context', 'projection_gather', 'head', 'readout')
@@ -36,10 +38,15 @@ def profile(arm, repeats):
     iy, ix = torch.randint(16, side - 16, (2, count), device='cuda')
     x, y = ix + torch.rand_like(ix, dtype=torch.float) - 0.5, iy + torch.rand_like(iy, dtype=torch.float) - 0.5
     p = torch.rand_like(x)
-    psf = torch.rand(count, 21, 21, device='cuda') / 300
+    calib = 'models/m1809/calib_1809_2_psf_v4_axis.psf.zip'
+    col = None
+    if net.readout_mode == 'psf':
+        # The spline renderer uses the knots' version counter to cache its volume.
+        with torch.inference_mode(False):
+            col = PSFCol(SimpleNamespace(psf=psf_models.calib_psf(calib, 21, device='cuda')))
 
     def forward():
-        return apply_to_candidates(net, lambda off: psf, fr, None, b, iy, ix, x, y, nbr, p)
+        return apply_to_candidates(net, col, fr, None, b, iy, ix, x, y, nbr, p)
 
     params = dict.fromkeys(PARTS, 0)
     mac = dict.fromkeys(PARTS, 0)
@@ -84,6 +91,8 @@ def profile(arm, repeats):
         stamps[5].record()
         return original_readout(*args)
     net.readout = readout
+    if net.readout_mode == 'free':
+        handles.append(net.out.register_forward_pre_hook(mark(5)))
     records = []
     for _ in range(repeats):
         stamps = [event() for _ in range(7)]
@@ -117,7 +126,7 @@ def profile(arm, repeats):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--arm', choices=ARMS, default='U2C')
+    parser.add_argument('--arm', choices=('U2C', *ARMS), default='U2C')
     parser.add_argument('--repeats', type=int, default=40)
     args = parser.parse_args()
     print(json.dumps(profile(args.arm, args.repeats)))

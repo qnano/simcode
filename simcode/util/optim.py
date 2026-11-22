@@ -8,7 +8,7 @@ Schedules (make_scheduler; config key sched):
   onecycle (default, unchanged): torch OneCycleLR(max_lr = lr, pct_start = pct): cosine warm-up from lr / 25, cosine decay to
            ~0 over the fixed run length; also cycles betas[0].
   step     (2026-11-22): the original SIMCODE schedule (smlmtorch StepLR, step_size 30 epochs, gamma 0.5): constant lr,
-           multiplied by gamma every step_every steps; no warm-up, no momentum cycling. The run can be stopped or extended
+           first multiplied by gamma at hold_steps (default step_every), then every step_every steps. The run can be stopped or extended
            at any halving."""
 import torch
 
@@ -47,5 +47,9 @@ def make_scheduler(opt, cfg, steps):
         return torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg['lr'], total_steps=steps + 1, pct_start=cfg['pct'])
     if name == 'step':
         every, gamma = int(cfg['step_every']), float(cfg.get('gamma', 0.5))
-        return torch.optim.lr_scheduler.LambdaLR(opt, lambda s: gamma ** (s // every))
+        hold = every if cfg.get('hold_steps') is None else int(cfg['hold_steps'])
+        if every <= 0 or hold < 0:
+            raise ValueError('step scheduling requires step_every > 0 and hold_steps >= 0')
+        return torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda s: 1.0 if s < hold else gamma ** (1 + (s - hold) // every))
     raise ValueError(f'unknown schedule {name!r}: one of {SCHEDULES}')

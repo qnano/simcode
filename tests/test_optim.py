@@ -3,7 +3,7 @@ weight decay and takes a step under the trainers' one-cycle schedule; both train
 import re, pathlib
 import pytest
 import torch
-from simcode.util.optim import check_emitter_divergence, make_optimizer, WEIGHT_DECAY, OPTIMIZERS
+from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler, WEIGHT_DECAY, OPTIMIZERS
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -38,6 +38,23 @@ def test_lion():
 def test_unknown():
     with pytest.raises(ValueError):
         make_optimizer([torch.nn.Parameter(torch.ones(1))], 'sgd', 1e-3)
+
+
+@pytest.mark.parametrize('hold,expected', [
+    (None, [1., 1., .5, .5, .25, .25, .125]),
+    (3, [1., 1., 1., .5, .5, .25, .25]),
+    (0, [.5, .5, .25, .25, .125, .125, .0625]),
+])
+def test_step_hold(hold, expected):
+    opt = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=1.)
+    cfg = dict(sched='step', step_every=2, gamma=.5)
+    if hold is not None:
+        cfg['hold_steps'] = hold
+    scheduler = make_scheduler(opt, cfg, steps=len(expected))
+    for lr in expected:
+        assert opt.param_groups[0]['lr'] == lr
+        opt.step()
+        scheduler.step()
 
 
 def test_emitter_divergence_at_log_boundary():
