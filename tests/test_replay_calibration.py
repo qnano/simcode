@@ -85,7 +85,7 @@ def test_retrain_recipe(tmp_path):
     from simcode.detector.train import parser as detector
     from simcode.emitter.train import parser as emitter
     c = photon_match.acquisition_config.load('simcode/pipeline/configs/1809_2_retrain.py')
-    assert not c['train']['bright_tail'] and c['train']['photon_scale'] is None
+    assert not c['train']['bright_tail'] and c['train']['photon_scale'] == .8
     assert c['train']['model'] is c['process']['model'] is None
     old = photon_match.acquisition_config.load('simcode/pipeline/configs/1809_2.py')
     for k in ('camera','movie','beads','psf','pattern','optics'):

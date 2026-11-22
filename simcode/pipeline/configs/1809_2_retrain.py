@@ -1,17 +1,19 @@
-"""1809/2 from scratch. Set PHOTON_SCALE from the pass-1 photon calibration.
+"""1809/2 from scratch. PHOTON_SCALE 0.8 (bright tail off): through the installed m1809 pass-1 model at p >= 0.63, detected
+window photons 5/25/50/75/95 % 389 / 575 / 772 / 1089 / 1783 against the real 1809/2 run's 401 / 585 / 780 / 1035 / 1546
+(examples/baselines/photon_match.py, 2026-11-22; 1.0: 431 / 639 / 886 / 1300 / 2176).
 
 Emitters: Tubulin's 204,142 emitter batches split between the two passes (16 x 64 x 64 supervised pixels each), Lion 1e-5
 held for half of each stage's budget, then halved every tenth, as the Tubulin emitter. Detectors: 40k updates each with
-the detector recipe of every published model (AdamW 1e-3, one-cycle), from scratch. Trainer steps are inclusive.
+Lion 1e-4 held for half, then halved every 4k (as the Tubulin detector), from scratch. Trainer steps are inclusive.
 """
 from pathlib import Path
 
 from simcode.util.config_dict import ConfigDict
 
-PHOTON_SCALE = None
+PHOTON_SCALE = 0.8
 
 base = ConfigDict.load(Path(__file__).with_name('1809_2.py'))
-det = '--opt adamw --lr 1e-3 --pct 0.05'
+det = '--opt lion --lr 1e-4 --wd .01 --sched step --hold_steps 20000 --step_every 4000 --gamma .5'
 em = ('--opt lion --lr 1e-5 --wd .01 --sched step --hold_steps 51036 --step_every 10207 '
       '--halo 16 --unet_norm batch --head_ch 64 --head_blocks 3')
 
