@@ -49,7 +49,7 @@ def main():
             np.savez(folder/f'{i:03}.npz', **out)
         if labels:
             quantiles = np.percentile(labels,[5,25,50,75,95]).tolist()
-            (ROOT/'protocol/label-scale.json').write_text(json.dumps(dict(quantiles=quantiles,limit=p.Scaling.phot_max)))
+            (ROOT/'protocol/label-scale.json').write_text(json.dumps(dict(quantiles=quantiles,limit=p.Scaling.phot_max,z_max=p.Scaling.z_max,z_range=list(p.Simulation.emitter_extent[2]))))
         print(split,blocks,flush=True)
 
 

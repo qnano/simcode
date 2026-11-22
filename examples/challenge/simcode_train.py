@@ -18,11 +18,14 @@ ROOT = Path(os.environ['R'])
 
 def configuration():
     scale=json.loads((ROOT/'protocol/label-scale.json').read_text())
+    # nm to the z unit of the network: px of 100 nm
+    z_sigma_max,z_sigma_start=emitter.z_sigma_scaling([z/100. for z in scale['z_range']],scale['z_max']/100.)
     d=dict(nnw=False,steps=40000,checkpoint_steps=[15259,30518],min_on=0.,min_phot=100.,ckpt_every=40000,eval_every=40000)
     e=dict(nnw=False,dxy_range=1.5,steps=204141,arch='dense',trunk='unet2',readout='free',unet_norm='batch',head_ch=64,head_blocks=3,
            size=64,halo=16,batch=16,opt='lion',lr=1e-5,wd=.01,sched='step',hold_steps=102071,step_every=20414,
            gamma=.5,free_photon_limit=scale['limit'],free_photon_start=scale['quantiles'][2],
-           checkpoint_steps=[21035,82070,102071,204141],ckpt_every=10000,eval_every=10000,
+           checkpoint_steps=[3000,6000,21035,82070,102071,204141],ckpt_every=10000,eval_every=10000,
+           frame_ch=48,unet_ch=[48,96,192],z_sigma_max=z_sigma_max,z_sigma_start=z_sigma_start,
            profile_steps=1000,w_mr=0.,w_slope=0.)
     return config.merge(config.DEFAULTS,dict(detector=d,emitter=e,pixel_nm=100.,camera=dict(adu_per_e=300/45,offset=100.,rn_adu=74.4/45),
         decode_challenge=dict(data='/mnt/data/decode-smlm',python=os.environ['DPY'])))

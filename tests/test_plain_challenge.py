@@ -169,3 +169,29 @@ def test_deterministic_upsampling_matches_native_bilinear():
                 torch.testing.assert_close(upsample_bilinear2(value), native, atol=1e-6, rtol=1e-6)
             finally:
                 torch.use_deterministic_algorithms(before)
+
+
+def test_sigma_z_starts_at_the_prior_and_keeps_its_gradient(tmp_path):
+    from simcode.emitter import model
+    args = dict(plain=True, readout='free', T=3, unet_ch=[4, 8, 12], frame_ch=4, bf16=False, head_ch=8)
+    smax, start = model.z_sigma_scaling([-7.5, 7.5], 9.)
+    assert smax == 27.
+    torch.testing.assert_close(torch.tensor(start), torch.tensor(433.0127 / 100))
+    old = build_emitter(args, False)
+    net = build_emitter(dict(args, z_sigma_max=smax, z_sigma_start=start), False)
+    assert set(old.state_dict()) == set(net.state_dict())
+    index = 3 + 6 + 4 + 3 + 1       # T + nt + xy outputs + background + the z mean
+    q = torch.zeros(3, net.out.out_features)
+    q[1, index], q[2, index] = 5., -5.
+    q.requires_grad_()
+    pt = torch.zeros(3, 3)
+    assert torch.equal(model._emitter_outputs(old, pt, q, pt)['lsz'], -4. + 5.5 * q[:, index].sigmoid())
+    lsz = model._emitter_outputs(net, pt, q, pt)['lsz']
+    torch.testing.assert_close(lsz[0].exp(), torch.tensor(start + smax / 3000.), atol=1e-5, rtol=1e-5)
+    assert lsz[1].exp() > 4.5 and lsz[2].exp() < .1
+    assert (torch.autograd.grad(lsz.sum(), q)[0][:, index] > 0).all()
+    path = tmp_path / 'emitter.pt'
+    torch.save(dict(args=dict(args, z_sigma_max=smax, z_sigma_start=start), model=net.state_dict()), path)
+    with patch.object(model, 'dev', 'cpu'):
+        loaded = model.load(str(path))
+    assert torch.equal(model._emitter_outputs(loaded, pt, q, pt)['lsz'], lsz)

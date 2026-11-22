@@ -128,6 +128,7 @@ class EmitterNet(nn.Module):
     with. z | x, y as above."""
     readout_mode = 'psf'
     dxy_range = 0.5
+    z_sigma_max = z_sigma_start = None      # None: the fixed range of log sigma z (0.018 .. 4.5 px)
     NZ = 4      # appended z outputs
     NC = 12     # appended joint-covariance outputs (C, T x 2, row-major) of the 6-frame networks (instances: self.NC = 2 T)
 
@@ -266,7 +267,11 @@ def _emitter_outputs(net, pt, q, bg, Ilin=None, w=None, wt=None):
     lsxy = -4.5 + 5.0 * torch.sigmoid(q[:, T + nt + 2:T + nt + 4])
     qz = q[:, k + T:k + T + net.NZ]
     z = qz[:, 0]                                                    # px, relative to the calibration's focal plane
-    lsz = -4.0 + 5.5 * torch.sigmoid(qz[:, 1])                      # log sd of z | x, y (px): 0.018 .. 4.5 px
+    if net.z_sigma_max is None:
+        lsz = -4.0 + 5.5 * torch.sigmoid(qz[:, 1])                  # log sd of z | x, y (px): 0.018 .. 4.5 px
+    else:
+        smax, s0 = net.z_sigma_max, net.z_sigma_start
+        lsz = torch.log(smax * torch.sigmoid(qz[:, 1] + math.log(s0 / (smax - s0))) + smax / 3000.)
     bz = qz[:, 2:4].clamp(-5.0, 5.0)                                # dz / dx, dz / dy of z | x, y
     out = dict(I=I, L=L, C=Cj, dxy=dxy, lsxy=lsxy, bg=bg, I_lin=Ilin, w=w, wt=wt, dI=dI, z=z, lsz=lsz, bz=bz)
     if Ilin is None:
@@ -697,11 +702,26 @@ def uses_psf(net):
     return getattr(net, 'readout_mode', 'psf') == 'psf'
 
 
+def z_sigma_scaling(z_range, z_max):
+    """(maximum, start) of sigma z for a training with z uniform over z_range, all in px. The maximum is DECODE's 3 z_max;
+    the start is the sd of z before anything is known. The fixed 4.5 px cap saturated for good at a z range of 15 px:
+    sigma started at 0.29 px, so Lion drove it through the cap, where the sigmoid has no gradient."""
+    low, high = z_range
+    return 3. * z_max, (high - low) / math.sqrt(12.)
+
+
 def build_emitter(args, illum, *, with_aux=True):
     net = _build_emitter(args, illum)
     net.dxy_range = float(args.get('dxy_range', 0.5))
     if not math.isfinite(net.dxy_range) or net.dxy_range <= 0:
         raise ValueError('dxy_range must be finite and positive')
+    if ('z_sigma_max' in args) != ('z_sigma_start' in args):
+        raise ValueError('z_sigma_max and z_sigma_start go together')
+    if 'z_sigma_max' in args:
+        smax, s0 = float(args['z_sigma_max']), float(args['z_sigma_start'])
+        if not 0 < s0 < smax or not math.isfinite(smax):
+            raise ValueError('sigma z scaling requires 0 < start < finite maximum')
+        net.z_sigma_max, net.z_sigma_start = smax, s0
     if with_aux and args.get('aux_mix', 0):
         if not isinstance(net, EmitterNetDense):
             raise ValueError('--aux_mix requires a dense emitter')

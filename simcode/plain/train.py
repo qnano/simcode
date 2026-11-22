@@ -331,6 +331,7 @@ def train_emitter(c, out, detector, init=''):
     if args['readout'] == 'free':
         args.update(w_mr=0., w_slope=0.)
         args.update({k: e[k] for k in ('free_photon_limit', 'free_photon_start') if k in e})
+    args.update({k: e[k] for k in ('z_sigma_max', 'z_sigma_start') if k in e})
     head = build_emitter(args, illum=False).to(dev)
     json.dump(args, open(out + '/args.json', 'w'), indent=1)
     if init:
