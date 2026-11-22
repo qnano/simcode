@@ -38,18 +38,22 @@ def front_out(F, o, il, col, pf_head=None):
     det, head, il_on = F
     fr = o['frames']
     ilx = il if il_on else torch.zeros_like(il)
-    c, nbr, lgm = EM.detect_candidates(det, fr, ilx)
+    reuse = any(isinstance(h, EM.EmitterNetDenseDet) for h in (head, pf_head))
+    dd = EM.detector_maps(det, fr, ilx, return_features=reuse)
+    c, nbr, lgm = EM.candidates_from_maps(dd)
     if len(c['b']) == 0: return None
+    features = EM.shared_features(head, fr, nbr, ilx, dd.get('features'))
+    pf_features = EM.shared_features(pf_head, fr, nbr, ilx, dd.get('features'))
     p = torch.sigmoid(c['logit'])
     outs = []
     for c0 in range(0, len(p), 4096):
         sl = slice(c0, c0 + 4096)
         args = (fr, ilx, c['b'][sl], c['iy'][sl], c['ix'][sl], c['x'][sl], c['y'][sl], nbr, p[sl])
-        oh = EM.apply_to_candidates(head, col, *args)
+        oh = EM.apply_to_candidates(head, col, *args, features=features)
         r = {k: oh[k].float() for k in ('I', 'L', 'C', 'x', 'y', 'lsxy', 'bg')}
         r.update(EM.emitter_z(head, oh))           # 3D networks: z, lsz, bz (NaN for 2D checkpoints)
         if pf_head is not None:
-            oa = EM.apply_to_candidates(pf_head, col, *args)
+            oa = EM.apply_to_candidates(pf_head, col, *args, features=pf_features)
             r.update(pf_x=oa['x'].float(), pf_y=oa['y'].float(), pf_lsxy=oa['lsxy'].float(), pf_I=oa['I'].float(), pf_L=oa['L'].float())
         outs.append(r)
     out = {k: torch.cat([q[k] for q in outs]) for k in outs[0]}

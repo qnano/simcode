@@ -200,6 +200,14 @@ class AcquisitionSim:
         # per-pixel read noise: the calibration's camera maps when it has them (2026-11-15, as its gain / offset), else the preset's
         self.rn_map = (self.sim.rn_map.float() if self.sim.rn_map is not None
                        else torch.tensor(np.load(self.p['cam'])['readnoise_e'], device=dev).float())
+        # Larger context windows (2026-11-21) can exceed the measured camera patch. Continue
+        # its read-noise amplitudes periodically and allow every original origin on a short axis.
+        # scene() still draws independent noise at each pixel and uses its original random crop.
+        mh, mw = self.rn_map.shape
+        if H > mh or W > mw:
+            eh = H + mh - 1 if H > mh else mh
+            ew = W + mw - 1 if W > mw else mw
+            self.rn_map = self.rn_map.repeat((eh+mh-1)//mh, (ew+mw-1)//mw)[:eh, :ew]
         # PSF bank (simcode.psf.calib_psf models; per-angle calibrations: a pair (angle 0, angle 1) per entry): the calibration's
         # PSF, then npsf - 1 jittered PSFs (psf_perturbation.build_psf: width, focus, Zernikes), drawn per emitter by scene()
         ang = self.sim.psf_angle is not None

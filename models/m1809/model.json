@@ -1,6 +1,6 @@
 {
  "m1809": {
-  "psf": "calib_1809_2_psf_v2.psf.zip",
+  "psf": "calib_1809_2_psf_v4_axis.psf.zip",
   "detector": "detector_pass1.pt",
   "emitter": "emitter_pass1.pt",
   "cal_sim": "calib/calib_emitter_pass1_sim.json",
@@ -9,9 +9,52 @@
   "cal_sim_pass2": "calib/calib_emitter_pass2_sim.json"
  },
  "_recipe": {
-  "trainer_chain": "/home/jc/simcode2/out/psf_v2/train/chain.sh m1809v2 (logs out/psf_v2/train/m1809v2/; frozen source src_da9fe7d, branch rename)",
-  "evaluation": "/home/jc/simcode2/out/psf_v2/eval/eval.sh m1809v2 (out/psf_v2/eval/m1809v2/accept_p*.txt, simcmp_*.txt, sigu_test_p*.txt)",
-  "note": "in-situ PSF + camera v2 (out/psf_v2/STATUS.md): full chain det 40k, hd 18k (3D), generic pass 2 (p2det 40k p_std 0.25 -> p2det_c 40k p_std 0.5; p2head 24k -> p2headL 50k -> p2headL2 50k); training heights from the calibration (non-pinned fitted heights, clipped 0-0.40 um), no TIRF brightness factor, the calibration camera read-noise map",
-  "joint_covariance_2026_11_17": "emitter_pass1.pt / emitter_pass2.pt = the recipe networks fine-tuned with the joint prior / intensity covariance (models/README.md; out/sigma_joint/train/m1809/p1, p2 final.pt; paper branch analysis/sigma_joint/train.sh)"
- }
+  "code": {
+   "simcode": "master b30fc125 (frozen snapshot out/train_v4/src_b30fc125)",
+   "torch_psf": "master 4b0ffc3 (out/train_v4/tpsf_4b0ffc3)",
+   "analysis": "paper_figures 54c6c32b (out/train_v4/ana_54c6c32b)"
+  },
+  "trainer_chain": "/home/jc/simcode2/out/train_v4/chain.sh m1809 (logs out/train_v4/runs/m1809/)",
+  "evaluation": "/home/jc/simcode2/out/train_v4/eval/eval.sh m1809 (out/train_v4/eval/m1809/accept_*.txt, sims_m1809.txt)",
+  "brightness_noise_training": "pass-1 stages c ~ U(0.05, 0.20) per batch; pass-2 stages c 0.055; c_a 0. Pass-2 training c = physical per-frame component estimate (with map), c_a 0; the solve's c is estimated per data set by the residual fit at inference.",
+  "note": "final in-situ PSF v4 (exact pixel integration, Zernike 5-21 + focus + photoselection, per pattern angle; calib_1809_2_psf_v4_axis.json / .psf.zip = the calibration next to the data), rendered as simcode.psf.calib_psf (integrated cubic B-spline, 4 knots / px); camera v2 (gain 0.4256, per-pixel read-noise map); training heights 0 - 0.4 um (the calibration quantiles of all refitted heights); brightness noise: see brightness_noise_training; recipe of the v3 retrain: detector 40k, emitter 18k, detector_pass2 (dedicated) 40k -> _mix 40k -> _cont 40k, emitter_pass2 24k -> _long 50k -> _final 50k, joint-covariance fine-tunes emitter_joint 12k / emitter_pass2_joint 20k; solve calibrations fitted on seed 202 of the v4 gate scenes"
+ },
+ "_files": {
+  "psf": {
+   "file": "calib_1809_2_psf_v4_axis.psf.zip",
+   "sha256": "63f4bef4482fd4990a9670f8d76ef032b56acc56442465de42acabfbef969367",
+   "bytes": 236242
+  },
+  "detector": {
+   "file": "detector_pass1.pt",
+   "sha256": "39e3c2cf2fcc1930131a92580938df8467548b389a26631d7bf894bbf02205d4",
+   "bytes": 7271525
+  },
+  "emitter": {
+   "file": "emitter_pass1.pt",
+   "sha256": "2ad2c2a3689c7084026effbeb9493e8dd352f0b9f4b0256fa2d706abaa078899",
+   "bytes": 5532177
+  },
+  "cal_sim": {
+   "file": "calib/calib_emitter_pass1_sim.json",
+   "sha256": "43df18d111b88bab9f069cbf56ca0d540d73206692a78a4750bb34f446cdcc37",
+   "bytes": 832
+  },
+  "detector_pass2": {
+   "file": "detector_pass2.pt",
+   "sha256": "957cce5431358c463d9e48eb8758743d7ae327ff393622453d06211c0e5e12b2",
+   "bytes": 7293859
+  },
+  "emitter_pass2": {
+   "file": "emitter_pass2.pt",
+   "sha256": "eb03017f7fc7d29d6ea81fd6224afa79fd653558684d748c682c5045e7d57fa5",
+   "bytes": 5573455
+  },
+  "cal_sim_pass2": {
+   "file": "calib/calib_emitter_pass2_sim.json",
+   "sha256": "6cd887c19deb872c8e1188b0222635ce438d1d72bf5f836414873689094b03bd",
+   "bytes": 831
+  }
+ },
+ "_installed": "2026-11-20: installed from out/train_v4/staging/model_m1809 (final retrain on the in-situ PSF v4); psf = the final per-axis v4 calibration next to the data as a small psf.zip (vectorial model only; simcode.psf.calib_psf builds the integrated cubic B-spline on load, bit-identical to the stored spline of the 16 MB zip next to the data and to the json: out/paper_v4/install/zips/small_zips_check.json); previous (PSF v3) model: models/archive_v3/m1809/ (not referenced)"
 }

@@ -20,6 +20,7 @@ pixel-level per-frame intensity fit, no wing subtraction, no pixel-level positio
                          = the pass-1 `out` detections.
 Coordinates: movie (camera) pixels.
 """
+from functools import partial
 import time
 import numpy as np, torch
 from simcode.psf import TiffMovie
@@ -41,7 +42,7 @@ class Pass1Front:
         self.EM = EM
         self.detector, _ = DM.load(detector)
         self.emitter = EM.load(emitter)
-        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev))
+        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev)) if EM.uses_psf(self.emitter) else None
         self.dev = dev
 
     @torch.no_grad()
@@ -62,28 +63,40 @@ class Pass1Front:
         starts = list(range(0, F - T + 1, T // 2))
         k_cand = int(640 * S * S / 64 ** 2)
         x0c, y0c, szc = crop
+        from simcode.emitter.frame_cache import FrameFeatureCache
+        from simcode.detector.model import crop_arguments
+        crop_kw = crop_arguments(self.emitter, (X0, Y0))
+        cache = (FrameFeatureCache(frames, starts, batch, T, partial(self.emitter.encode_frames, **crop_kw))
+                 if isinstance(self.emitter, EM.EmitterNetDenseFrame) else None)
         rows = []
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]; B = len(st)
             t_ = time.time()
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
-            with torch.autocast('cuda', dtype=torch.bfloat16):
-                dd = self.detector(x)
+            dd = EM.detector_maps(self.detector, x, return_features=isinstance(self.emitter, EM.EmitterNetDenseDet),
+                                  origin=(X0, Y0))
             lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
             c = select_subpixel(lgm, dd['dxy'].float(), k_cand, p_min=THR0, radius=0.7)
             keep = torch.isfinite(c['logit'])
             b, iy, ix, xs, ys, lg = (c[k][keep] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
             sync(); timing['detector'] = timing.get('detector', 0) + time.time() - t_
-            if len(b) == 0: continue
             t_ = time.time()
+            if cache is not None:
+                cache.advance()
+            if len(b) == 0: continue
             nbr = EM.nbr_map(dd['logit'].float(), b, iy, ix, xs, ys, lg)
             s5 = torch.sigmoid(lg) >= CAND_PMIN                 # stored-candidate cut (processing.common)
             b, iy, ix, xs, ys, lg = (v[s5] for v in (b, iy, ix, xs, ys, lg))
             if len(b) == 0: continue
+            if cache is not None:
+                context = self.emitter.window_context(x, nbr)
+                features = self.emitter.fuse_windows(cache.windows(), context, None, **crop_kw)
+            else:
+                features = EM.shared_features(self.emitter, x, nbr, None, dd.get('features'), origin=(X0, Y0))
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)
-                oh = EM.apply_to_candidates(self.emitter, self.col, x, None, b[sl], iy[sl], ix[sl], xs[sl], ys[sl], nbr=nbr, p=torch.sigmoid(lg[sl]))
+                oh = EM.apply_to_candidates(self.emitter, self.col, x, None, b[sl], iy[sl], ix[sl], xs[sl], ys[sl], nbr=nbr, p=torch.sigmoid(lg[sl]), features=features)
                 outs.append(dict({k: oh[k].float() for k in ('I', 'L', 'C', 'bg', 'x', 'y', 'lsxy')}, **EM.emitter_z(self.emitter, oh)))
             oh = {k: torch.cat([q[k] for q in outs]) for k in outs[0]}
             sync(); timing['head'] = timing.get('head', 0) + time.time() - t_

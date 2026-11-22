@@ -12,14 +12,14 @@ dev = 'cuda'
 S, P, h, R = CD.S, CD.P, CD.h, CD.R
 
 
-def iso_emitters(nb, T, zmax, Brange=(60.0, 1200.0), tau=50.0, min_on=3.0):
+def iso_emitters(nb, T, zmax, Brange=(60.0, 1200.0), tau=50.0, min_on=3.0, grid=None):
     """9 emitters per FOV on an 18 px grid (isolated), brightness log-uniform per emitter, exponential on-times."""
     g = lambda *s: torch.rand(*s, device=dev)
-    c = torch.tensor([14.0, 32.0, 50.0], device=dev)
+    c = torch.tensor([14.0, 32.0, 50.0], device=dev) if grid is None else grid
     cy, cx = torch.meshgrid(c, c, indexing='ij')
-    n = nb * 9
+    n = nb * c.numel()**2
     pos = torch.stack([cx.reshape(-1), cy.reshape(-1)], 1).repeat(nb, 1) + (g(n, 2) - 0.5)
-    fov = torch.arange(nb, device=dev).repeat_interleave(9)
+    fov = torch.arange(nb, device=dev).repeat_interleave(c.numel()**2)
     bright = torch.exp(math.log(Brange[0]) + (math.log(Brange[1]) - math.log(Brange[0])) * g(n))
     z = zmax * g(n) ** 1.5
     t0, t1 = kin_times(n, T, tau, min_on)
@@ -41,8 +41,8 @@ def kin_times(n, T, tau, min_on):
     return t0, t1
 
 
-def pair_emitters(nb, sep, T, zmax, B=150.0, tau=50.0, min_on=3.0):
-    em, role = CD.pair_emitters(nb, sep, '1:1', 'always-on', T, zmax)
+def pair_emitters(nb, sep, T, zmax, B=150.0, tau=50.0, min_on=3.0, grid=None):
+    em, role = CD.pair_emitters(nb, sep, '1:1', 'always-on', T, zmax, grid=grid)
     em['bright'] = torch.full_like(em['bright'], B)
     em['t0'], em['t1'] = kin_times(len(em['x']), T, tau, min_on)
     return em, role

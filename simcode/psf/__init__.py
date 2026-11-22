@@ -124,6 +124,22 @@ SPLINE = dict(z_range=(0.0, 0.4), roisize=41, xy_limit=2.0, oversample=4, dz_um=
 # B-spline of point samples of the PSF density, integrated exactly over each pixel (psf.zip type 'integrated_spline'). The
 # trained models (m1809, m25) use it: keep it until a retrain.
 SPLINE_KIND = dict(kernel='bspline', integrated=True, backend='sep')
+
+# The cc0ce45 pin accepts non-square pixels but only scalar TIFF preview spacing.
+# Newer torch-psf writes both axes itself.
+_zstack_tif_bytes = _pz.zstack_tif_bytes
+
+
+def _zstack_tif_bytes_pair(stack, z_um, sample_um=None, info=None):
+    try:
+        return _zstack_tif_bytes(stack, z_um, sample_um, info)
+    except TypeError:
+        if not isinstance(sample_um, (list, tuple)):
+            raise
+        return _zstack_tif_bytes(stack, z_um, float(sample_um[0]), info)
+
+
+_pz.zstack_tif_bytes = _zstack_tif_bytes_pair
 _SPLINES = {}                       # (file, mtime, size, device) -> the SplinePSF of calib_psf (built on load)
 
 
@@ -155,10 +171,10 @@ def integrated_spline(calib, device='cuda', **grid):
     return to_spline(vecs, **SPLINE_KIND, **g)
 
 
-def _zip_channel_type(path):
+def _zip_channel(path):
     import zipfile
     with zipfile.ZipFile(path) as z:
-        return json.loads(z.read('psf.json').decode('utf-8'))['channels'][0]['type']
+        return json.loads(z.read('psf.json').decode('utf-8'))['channels'][0]
 
 
 def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
@@ -166,9 +182,21 @@ def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
     angle `angle` (None = the mean of the angle images); from the psf.zip's integrated_spline channel, else built from the
     vectorial model (integrated_spline, cached per file / device); calib may also be a calib dict (built, not cached).
     z_range: heights (um) the spline must cover (default SPLINE's); one beyond the stored spline's range is built from the
-    vectorial model on the union of both ranges (e.g. heights below the coverslip). A Gaussian calibration: its GaussianPSF."""
-    c = calib if isinstance(calib, dict) else read_calib(calib)
+    vectorial model on the union of both ranges (e.g. heights below the coverslip). A Gaussian calibration: its GaussianPSF.
+    A psf.zip whose channel 0 is a measured spline table (type 'spline' / 'spline_table': the plain-SMLM PSFs of
+    simcode/plain/psf.py, no vectorial model) is returned as stored (resized to roisize; z_range must lie inside its range)."""
     P = SPLINE['roisize'] if roisize is None else int(roisize)
+    channel = _zip_channel(str(calib)) if not isinstance(calib, dict) and is_psf_zip(str(calib)) else {}
+    ctype = channel.get('type')
+    spline_types = ('spline', 'spline_table', 'cubic_spline', 'integrated_spline')
+    if ctype in spline_types and (channel.get('source') or {}).get('type') != 'vectorial':
+        spl = PSF.load(str(calib), device=device)
+        if z_range is not None and (z_range[0] < spl.z_range[0] - 1e-9 or z_range[1] > spl.z_range[1] + 1e-9):
+            raise ValueError(f'{calib}: z_range {z_range} beyond the stored spline {spl.z_range} (no vectorial source)')
+        if angle is not None and spl.n_angles:
+            spl = spl.for_angle(angle)
+        return spl if spl.roisize == P else spl.resized(P)
+    c = calib if isinstance(calib, dict) else read_calib(calib)
     if c.get('psf_gauss_sigma_um') is not None:
         return PSF.load(calib, roisize=P, device=device)
     zr = tuple(SPLINE['z_range']) if z_range is None else (float(z_range[0]), float(z_range[1]))
@@ -181,7 +209,7 @@ def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
         key = (path, st.st_mtime_ns, st.st_size, str(torch.device(device)), tuple(grid.get('z_range', ())))
         spl = _SPLINES.get(key)
         if spl is None:
-            if is_psf_zip(path) and _zip_channel_type(path) == 'integrated_spline':
+            if ctype in spline_types:
                 spl = PSF.load(path, device=device)
                 if not covers(spl.z_range):
                     spl = integrated_spline(path, device, z_range=(min(zr[0], spl.z_range[0]), max(zr[1], spl.z_range[1])))
@@ -205,11 +233,11 @@ def calib_from_psfjson(meta):
     psf_v2 / provenance_note from the provenance. Zips written before torch-psf 52c75c5 (pattern note in
     patterns['note'], camera scalars = map medians) read with these limits."""
     chans = meta['channels']
-    if len(chans) != 1 or chans[0]['type'] not in ('vectorial', 'gaussian', 'integrated_spline'):
+    if len(chans) != 1 or chans[0]['type'] not in ('vectorial', 'gaussian', 'integrated_spline', 'cubic_spline', 'spline', 'spline_table'):
         raise ValueError(f"SIMCODE calibration: a single-channel vectorial / gaussian / integrated_spline psf.zip expected "
                          f"({len(chans)} channels, types {sorted({c['type'] for c in chans})})")
     ch = chans[0]; c = {}
-    if ch['type'] == 'integrated_spline':          # the integrated spline (calib_psf) with the calibration's vectorial model as source
+    if ch['type'] not in ('vectorial', 'gaussian'):          # the integrated spline (calib_psf) with the calibration's vectorial model as source
         if (ch.get('source') or {}).get('type') != 'vectorial':
             raise ValueError('SIMCODE calibration: an integrated_spline channel needs its vectorial source')
         ch = dict(ch['source'], name=ch['name'])
@@ -281,17 +309,18 @@ def camera_maps(path, c=None):
         return {k: M[k] for k in M.files}
 
 
-def write_calib_zip(json_path, out=None, spline=True, **kw):
+def write_calib_zip(json_path, out=None, spline=True, grid=None, **kw):
     """psf.zip of a SIMCODE calib json (torch_psf.psfzip.convert_calibration: lossless; the json is kept in
     provenance.converted_from); out default <json without .json>.psf.zip; spline (default): channel 0 is the integrated
     spline of the calibration on the SPLINE grid (per pattern angle; the vectorial model as its source: read_calib reads the
     calibration from there), so that calib_psf reads the coefficients instead of building them (a Gaussian calibration
-    has none); kw (report=, provenance=, device=, ...) -> convert_calibration / save_zip. Returns the zip path."""
+    has none); grid: overrides of the SPLINE grid (e.g. z_range=(0, 1.6), oversample=2: the plain-SMLM calibrations of
+    heights up to 1.6 um); kw (report=, provenance=, device=, ...) -> convert_calibration / save_zip. Returns the zip path."""
     out = out or (os.path.splitext(str(json_path))[0] + '.psf.zip')
     with open(json_path) as f:
         gauss = json.load(f).get('psf_gauss_sigma_um') is not None
     if spline and not gauss:
-        kw['integrated_spline'] = dict(SPLINE, **SPLINE_KIND)
+        kw['integrated_spline'] = SPLINE | SPLINE_KIND | (grid or {})
     convert_calibration(json_path, out, **kw)
     return out
 

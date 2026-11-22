@@ -1,0 +1,204 @@
+"""
+Training / test simulator of the plain-SMLM mode (no illumination pattern; constant excitation): windows of T frames
+(3: the frame t and its two neighbours) of nb fields of view, H x W px.
+
+  emitters   blinking (dSTORM): Poisson on-events per FOV with continuous on-intervals [t0, t1) (exponential duration,
+             mean on-time tau frames), the exact per-frame on-fraction; a fraction p_reblink of the events blinks on again
+             at the same position after an exponential gap (mean gap_mean frames), so the context frames hold the same
+             emitter, a gap, or a different emitter at the same place; close pairs (pair_frac, 0.3 .. 3 px, own timing);
+             positions uniform or on smooth random filaments (microtubule-like; a share struct_frac of the FOVs);
+             z uniform over zr (um, the PSF's z: nominal stage position relative to the bead focus for the astigmatic
+             PSFs of simcode/plain/psf.py)
+  photons    per-FOV median log-uniform phot (photoelectrons per full frame), per-emitter log-normal (sd phot_sd), per-frame
+             jitter frame_sd
+  PSF        a bank of measured spline PSFs (simcode.psf.calib_psf of plain psf.zip files; per-emitter draw with the bank
+             weights) and a per-emitter extra Gaussian blur, sigma in blur_px (PSF-mismatch jitter)
+  background per-FOV level log-uniform bg (e-/px/frame), smooth spatial structure (bg_sd relative, two scales), per-frame
+             global AR(1) fluctuation (bg_fluct relative)
+  camera     EMCCD (excess noise): n ~ Poisson(mu) photoelectrons -> EM register Gamma(n, adu_per_e) ADU -> read noise
+             N(0, rn_adu) -> + offset, ADU rounding; per-FOV gain error (gain_err relative) and offset error (off_err ADU);
+             the frames are converted back to photoelectrons with the nominal gain / offset (as the real movie)
+Ground truth gt: fov, x, y (px, pixel-centre convention), z (um), bright, t0, t1, onf [N,T], phot [N,T] (actual photons).
+API: PlainSim(psfs, weights, H, W, T, **ranges).scene(nb, **overrides) -> dict(frames [nb,T,H,W] e-, bg [nb,T,H,W], gt, nb, rn)
+"""
+import math
+import torch
+import torch.nn.functional as F
+from simcode import psf as spsf
+
+dev = 'cuda'
+# defaults of the plain-SMLM training ranges (the Tubulin-A647-3D challenge movie: 110 detections / frame on 324 x 271 px,
+# photons 725 / 2482 / 6942 at 5 / 50 / 95 %, bg 10 / 23 / 56 e-/px, z -0.65 .. +0.35 um; out/plain_smlm/DESIGN.md)
+RANGES = dict(dens=(3e-4, 1.5e-2), tau=(0.7, 5.0), p_reblink=0.15, gap_mean=1.5, pair_frac=0.1, pair_sep=(0.3, 3.0),
+              struct_frac=0.5, fil_density=0.22, fil_w_nm=12.0, zr=(-0.75, 0.75), phot=(400.0, 6000.0), phot_sd=0.5,
+              phot_clip=(60.0, 60000.0), frame_sd=0.1, bg=(6.0, 80.0), bg_sd=0.25, bg_hp=0.04, bg_fluct=0.03,
+              blur_px=(0.0, 0.3), adu_per_e=17.0, offset=400.0, rn_adu=4.5, gain_err=0.04, off_err=1.5, pixel_nm=117.6)
+BLUR_LEVELS = 4                     # the blur jitter is applied in this many discrete levels over blur_px
+
+
+def lu(r, *n):
+    lo, hi = r
+    return torch.exp(math.log(lo) + (math.log(hi) - math.log(lo)) * torch.rand(*n, device=dev))
+
+
+def uni(r, *n):
+    return r[0] + (r[1] - r[0]) * torch.rand(*n, device=dev)
+
+
+def smooth_field(n, H, W, sig):
+    k = int(3 * sig); o = torch.arange(-k, k + 1, device=dev, dtype=torch.float32)
+    g = torch.exp(-0.5 * (o / sig) ** 2); g = g / g.sum()
+    x = torch.randn(n, 1, H + 2 * k, W + 2 * k, device=dev)
+    x = F.conv2d(F.conv2d(x, g.view(1, 1, 1, -1)), g.view(1, 1, -1, 1))[:, 0]
+    return (x - x.mean((1, 2), keepdim=True)) / x.std((1, 2), keepdim=True).clamp(min=1e-6)
+
+
+def gauss_blur(img, s):
+    """[N,R,R] blurred by a Gaussian of s px (s > 0), sum kept"""
+    k = max(1, int(math.ceil(3 * s))); o = torch.arange(-k, k + 1, device=img.device, dtype=torch.float32)
+    g = torch.exp(-0.5 * (o / s) ** 2); g = g / g.sum()
+    x = img[:, None]
+    x = F.conv2d(F.pad(x, (k, k, 0, 0), mode='replicate'), g.view(1, 1, 1, -1))
+    x = F.conv2d(F.pad(x, (0, 0, k, k), mode='replicate'), g.view(1, 1, -1, 1))
+    x = x[:, 0]
+    return x * (img.sum((1, 2), keepdim=True) / x.sum((1, 2), keepdim=True).clamp(min=1e-12))
+
+
+class PlainSim:
+    def __init__(self, psfs, weights=None, H=64, W=64, T=3, roi=23, **ranges):
+        unknown = set(ranges) - set(RANGES)
+        if unknown: raise ValueError(f'unknown PlainSim ranges {sorted(unknown)}')
+        self.p = dict(RANGES, **ranges)
+        self.H, self.W, self.T, self.R = H, W, T, roi
+        self.paths = list(psfs) if isinstance(psfs, (list, tuple)) else [psfs]
+        self.bank = [spsf.calib_psf(p, roi, device=dev, z_range=tuple(self.p['zr'])) for p in self.paths]
+        w = torch.tensor(weights if weights is not None else [1.0] * len(self.bank), dtype=torch.float32)
+        self.w = (w / w.sum()).to(dev)
+        self.psf = self.bank[0]
+
+    def z_px(self, z_um):
+        """z in px of the lateral pixel (the networks' z unit), from um"""
+        return z_um * 1000.0 / self.p['pixel_nm']
+
+    # ------------------------------------------------------------------------------------------------ emitters
+    def _filament_xy(self, nb, fov, margin):
+        p = self.p; H, W = self.H, self.W
+        L = 256.0; ns = 128
+        nfil = max(1, int(round(p['fil_density'] * (W + 2 * margin) * (H + 2 * margin) / L)))
+        p0 = torch.stack([-margin + (W + 2 * margin) * torch.rand(nb, nfil, device=dev),
+                          -margin + (H + 2 * margin) * torch.rand(nb, nfil, device=dev)], -1)
+        th0 = torch.rand(nb, nfil, device=dev) * 2 * math.pi
+        dth = torch.cumsum(torch.randn(nb, nfil, ns, device=dev) * 0.12, -1) + th0[..., None]
+        d = torch.stack([torch.cos(dth), torch.sin(dth)], -1) * (L / ns)
+        pts = p0[..., None, :] + torch.cumsum(d, -2) - L / 2 * torch.stack([torch.cos(th0), torch.sin(th0)], -1)[..., None, :]
+        N = len(fov)
+        fi = torch.randint(0, nfil, (N,), device=dev); s = torch.rand(N, device=dev) * (ns - 1)
+        si = s.floor().long(); fr = (s - si)[:, None]
+        P0 = pts[fov, fi, si]; P1 = pts[fov, fi, (si + 1).clamp(max=ns - 1)]
+        return P0 + (P1 - P0) * fr + torch.randn(N, 2, device=dev) * (p['fil_w_nm'] / p['pixel_nm'])
+
+    def emitters(self, nb, dens=None, tau=None, phot=None, margin=6):
+        p = self.p; H, W, T = self.H, self.W, self.T
+        d = lu(p['dens'], nb) if dens is None else torch.as_tensor(dens, device=dev, dtype=torch.float32).expand(nb).clone()
+        ta = lu(p['tau'], nb) if tau is None else torch.as_tensor(tau, device=dev, dtype=torch.float32).expand(nb).clone()
+        Bm = lu(p['phot'], nb) if phot is None else torch.as_tensor(phot, device=dev, dtype=torch.float32).expand(nb).clone()
+        area = (H + 2 * margin) * (W + 2 * margin)
+        t_lo = -6 * ta
+        n_ev = torch.poisson(d * area * (T - t_lo) / ta).long()
+        fov = torch.repeat_interleave(torch.arange(nb, device=dev), n_ev); N = len(fov)
+        t0 = t_lo[fov] + (T - t_lo[fov]) * torch.rand(N, device=dev)
+        t1 = t0 - torch.log(torch.rand(N, device=dev).clamp(min=1e-9)) * ta[fov]
+        x = -margin + (W + 2 * margin) * torch.rand(N, device=dev); y = -margin + (H + 2 * margin) * torch.rand(N, device=dev)
+        st = torch.rand(nb, device=dev) < p['struct_frac']
+        if st.any() and N:
+            q = self._filament_xy(nb, fov, margin)
+            use = st[fov] & (q[:, 0] > -margin) & (q[:, 0] < W + margin) & (q[:, 1] > -margin) & (q[:, 1] < H + margin) \
+                  & (torch.rand(N, device=dev) < 0.85)
+            x = torch.where(use, q[:, 0], x); y = torch.where(use, q[:, 1], y)
+        z = uni(p['zr'], N)
+        br = (Bm[fov] * torch.exp(p['phot_sd'] * torch.randn(N, device=dev))).clamp(*p['phot_clip'])
+        # re-blinks: a second on-interval of the same emitter after a gap
+        rb = torch.nonzero(torch.rand(N, device=dev) < p['p_reblink'])[:, 0]
+        if len(rb):
+            g0 = t1[rb] - torch.log(torch.rand(len(rb), device=dev).clamp(min=1e-9)) * p['gap_mean']
+            g1 = g0 - torch.log(torch.rand(len(rb), device=dev).clamp(min=1e-9)) * ta[fov[rb]]
+            fov = torch.cat([fov, fov[rb]]); x = torch.cat([x, x[rb]]); y = torch.cat([y, y[rb]]); z = torch.cat([z, z[rb]])
+            br = torch.cat([br, br[rb]]); t0 = torch.cat([t0, g0]); t1 = torch.cat([t1, g1])
+        # close pairs with their own timing
+        N = len(fov)
+        pi = torch.nonzero(torch.rand(N, device=dev) < p['pair_frac'])[:, 0]; M = len(pi)
+        if M:
+            sep = uni(p['pair_sep'], M); th = torch.rand(M, device=dev) * 2 * math.pi
+            tp = ta[fov[pi]]
+            pt0 = -tp + (T + tp) * torch.rand(M, device=dev); pt1 = pt0 + 0.3 - torch.log(torch.rand(M, device=dev).clamp(min=1e-9)) * tp
+            fov = torch.cat([fov, fov[pi]]); t0 = torch.cat([t0, pt0]); t1 = torch.cat([t1, pt1])
+            x = torch.cat([x, x[pi] + sep * torch.cos(th)]); y = torch.cat([y, y[pi] + sep * torch.sin(th)])
+            z = torch.cat([z, uni(p['zr'], M)])
+            br = torch.cat([br, (Bm[fov[-M:]] * torch.exp(p['phot_sd'] * torch.randn(M, device=dev))).clamp(*p['phot_clip'])])
+        keep = (t1 > 0) & (t0 < T) & (x > -margin) & (x < W + margin) & (y > -margin) & (y < H + margin)
+        return dict(fov=fov[keep], x=x[keep], y=y[keep], z=z[keep], bright=br[keep], t0=t0[keep], t1=t1[keep])
+
+    # ------------------------------------------------------------------------------------------------ render
+    def render(self, nb, em, margin=6):
+        """noise-free emitter images [nb,T,H,W] and the per-frame photons [N,T]"""
+        p = self.p; H, W, T, R = self.H, self.W, self.T, self.R
+        fov, x, y, z = em['fov'], em['x'], em['y'], em['z']; N = len(fov)
+        fr = torch.arange(T, device=dev, dtype=torch.float32)
+        onf = (torch.minimum(em['t1'][:, None], fr[None] + 1) - torch.maximum(em['t0'][:, None], fr[None])).clamp(0, 1)
+        phot = em['bright'][:, None] * onf * (1 + p['frame_sd'] * torch.randn(N, T, device=dev)).clamp(min=0.3)
+        hr = R // 2
+        img = torch.zeros(nb, T, H + 2 * (margin + hr) + 2, W + 2 * (margin + hr) + 2, device=dev)
+        if N:
+            pos = torch.stack([x - torch.round(x), y - torch.round(y), z], 1)
+            grp = torch.multinomial(self.w, N, replacement=True) if len(self.bank) > 1 else torch.zeros(N, dtype=torch.long, device=dev)
+            psf = torch.zeros(N, R, R, device=dev)
+            with torch.no_grad():
+                for gi, pm in enumerate(self.bank):
+                    m = grp == gi
+                    if m.any(): psf[m] = pm.render(pos[m])
+            b0, b1 = p['blur_px']
+            if b1 > 0:
+                lvl = torch.randint(0, BLUR_LEVELS, (N,), device=dev)
+                for li in range(BLUR_LEVELS):
+                    s = b0 + (b1 - b0) * li / (BLUR_LEVELS - 1)
+                    m = lvl == li
+                    if s > 0 and m.any(): psf[m] = gauss_blur(psf[m], s)
+            cx = torch.round(x).long() + margin + 1; cy = torch.round(y).long() + margin + 1
+            oy, ox = torch.meshgrid(torch.arange(R, device=dev), torch.arange(R, device=dev), indexing='ij')
+            iy = (cy[:, None, None] + oy).reshape(N, -1); ix = (cx[:, None, None] + ox).reshape(N, -1)
+            Hp, Wp = img.shape[-2:]
+            lin = fov[:, None, None] * T * Hp * Wp + torch.arange(T, device=dev)[None, :, None] * Hp * Wp + (iy * Wp + ix)[:, None, :]
+            img.view(-1).index_add_(0, lin.reshape(-1), (phot[:, :, None] * psf.reshape(N, 1, -1)).reshape(-1))
+        off = margin + hr + 1
+        return img[:, :, off:off + H, off:off + W], onf, phot
+
+    def background(self, nb, bg=None):
+        p = self.p; H, W, T = self.H, self.W, self.T
+        b0 = (lu(p['bg'], nb) if bg is None else torch.as_tensor(bg, device=dev, dtype=torch.float32).expand(nb)).reshape(nb, 1, 1)
+        st = (b0 * (1 + p['bg_sd'] * smooth_field(nb, H, W, 8.0) + p['bg_hp'] * smooth_field(nb, H, W, 2.5))).clamp(min=0.3 * b0)
+        a = 0.5; gl = torch.zeros(nb, T, device=dev); gl[:, 0] = torch.randn(nb, device=dev)
+        for t in range(1, T): gl[:, t] = a * gl[:, t - 1] + math.sqrt(1 - a * a) * torch.randn(nb, device=dev)
+        return st[:, None] * (1 + p['bg_fluct'] * gl)[..., None, None]
+
+    def camera(self, mu):
+        """EMCCD chain (module doc) -> frames in photoelectrons (nominal conversion)"""
+        p = self.p; nb = mu.shape[0]
+        G = p['adu_per_e'] * (1 + p['gain_err'] * torch.randn(nb, 1, 1, 1, device=dev))
+        n = torch.poisson(mu.clamp(min=0))          # (Catmull-Rom pixel tables can ring slightly below 0)
+        amp = torch.where(n > 0, torch._standard_gamma(n.clamp(min=1e-3)), torch.zeros_like(n)) * G
+        adu = torch.round(amp + p['rn_adu'] * torch.randn_like(mu) + p['offset']
+                          + p['off_err'] * torch.randn(nb, 1, 1, 1, device=dev)).clamp(0, 65535)
+        return (adu - p['offset']) / p['adu_per_e']
+
+    def scene(self, nb, em=None, bg=None, **kw):
+        em = self.emitters(nb, **kw) if em is None else em
+        img, onf, phot = self.render(nb, em)
+        b = self.background(nb, bg)
+        frames = self.camera(img + b)
+        gt = dict(em, onf=onf, phot=phot)
+        return dict(frames=frames, bg=b, gt=gt, nb=nb, rn=torch.full((1, 1, 1, 1), self.p['rn_adu'] / self.p['adu_per_e'], device=dev))
+
+
+def centre_gt(gt, t):
+    """the ground truth with onf / phot restricted to frame t (the detector targets: emitters ON in the centre frame)"""
+    return dict(gt, onf=gt['onf'][:, t:t + 1], phot=gt['phot'][:, t:t + 1])

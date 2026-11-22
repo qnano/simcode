@@ -4,7 +4,7 @@ simcode/pipeline/run_with_overrides.py for the in-memory preset overrides of a n
 
 Steps (resumable: a trainer whose <dir>/final.pt exists is skipped; quick mode = train.quick_steps per trainer, in its own
 directory 'quick/'):
-  detector -> emitter (init models/pretrain_emitter_pass1.pt) and detector_pass2 (zero-initialised from detector: the dedicated pass-2 detector, the
+  detector -> emitter (init train.init.emitter, default pretrain_emitter_pass1.pt; null = from scratch) and detector_pass2 (zero-initialised from detector: the dedicated pass-2 detector, the
   dataset's own pattern only) -> detector_pass2_mix (fine-tuned on the 50 / 50 mix of its own and generic patterns, lr 3e-4)
   -> detector_pass2_cont (the same mix, lr 1e-4); emitter_pass2 (detector = detector_pass2 at 25k steps, init emitter) ->
   emitter_pass2_long -> emitter_pass2_final (detector = detector_pass2). The pattern draw of the pass-2 stages is fixed in the
@@ -93,7 +93,8 @@ def run(ds):
     from simcode import config as SC
     det_init = Tc['init']['detector'] or (SC.resolve(SC.model_set(Tc['template_model'])['detector']) if quick else None)   # quick: a few steps on top of the template detector
     det = stage('detector', ['--init', det_init] if det_init else [])
-    emitter = stage('emitter', ['--detector', det, '--init', Tc['init']['emitter']] + (['--hold', hold] if hold else []))
+    em_init = Tc['init']['emitter']      # None: the pass-1 emitter from scratch (no --init)
+    emitter = stage('emitter', ['--detector', det] + (['--init', em_init] if em_init else []) + (['--hold', hold] if hold else []))
     det2 = stage('detector_pass2', ['--illum', '1', '--init', det])
     det2_mix = stage('detector_pass2_mix', ['--init', det2, '--pass1_ref', det])
     det2_cont = stage('detector_pass2_cont', ['--init', det2_mix, '--pass1_ref', det])
