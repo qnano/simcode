@@ -3,6 +3,8 @@ Emitter networks of pass 1 and pass 2, candidate inputs, signed PSF readout and 
 EmitterNet runs on each patch. EmitterNetDense (2026-11-21, opt-in) shares its four full-resolution residual blocks
 across candidates of a window. EmitterNetDenseFrame also shares frame features across overlapping windows.
 EmitterNetDenseDet reuses the frozen detector classifier's input once per window.
+The dense trunk can also use one window U-Net (unet1), or a cached photon-only frame U-Net
+followed by an ordered window U-Net (unet2). Both return the same projected stamp store.
 In each architecture the pass-2 network adds illumination inputs.
 
 Per candidate (detector point, detector/select.py), on a 21 x 21 x T patch at the candidate pixel. NO pixel fit:
@@ -245,6 +247,17 @@ def local_background(frames):
     return F.avg_pool2d(floor, 3, stride=1, padding=1, count_include_pad=False)
 
 
+def window_photons(frames, nbr):
+    level = local_background(frames)
+    return torch.cat([norm_photons(frames), norm_photons(frames.mean(1, keepdim=True)),
+                      (frames - level) / 100., nbr], 1)
+
+
+def frame_photons(frames):
+    photons = frames[:, None]
+    return torch.cat([norm_photons(photons), (photons - local_background(photons)) / 100.], 1)
+
+
 def dense_patch_indices(b, iy, ix, padded_height, padded_width, offsets):
     """One index per patch pixel into an NHWC window store, reused across all channels and stores."""
     start = (b * padded_height + iy) * padded_width + ix
@@ -287,14 +300,15 @@ class EmitterNetDense(EmitterNet):
 
     def window_features(self, frames, nbr, illum=None):
         """[B,T,H,W] photons -> zero-padded [B,head_ch+1,H+20,W+20] projection and full splat."""
-        level = local_background(frames)
-        x = torch.cat([norm_photons(frames), norm_photons(frames.mean(1, keepdim=True)),
-                       (frames - level) / 100., nbr], 1)
+        x = window_photons(frames, nbr)
         with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
             h = self.cin(x.contiguous(memory_format=torch.channels_last))
             if self.illum:
                 h = h + self.cin_il(illum.contiguous(memory_format=torch.channels_last))
             features = self.project(self.blk(F.gelu(h)))
+        return self.feature_store(features, nbr)
+
+    def feature_store(self, features, nbr):
         store = torch.cat([features, nbr[:, :1].to(features.dtype)], 1).contiguous(memory_format=torch.channels_last)
         return F.pad(store, (self.P // 2,) * 4)
 
@@ -382,22 +396,21 @@ class EmitterNetDenseFrame(EmitterNetDense):
         self.fusion_block = DenseResBlock(fusion_ch, 1)
         self.project = nn.Conv2d(fusion_ch, head_ch, 1)
 
-    def encode_frames(self, frames, batch_fn=None):
+    def encode_frames(self, frames, batch_fn=None, **crop):
         """[F,H,W] -> [F,K,H,W]. Fixed inference kernel shapes give identical features whether a
         frame is encoded for one window or for a detector batch. Tail slots contain zeros."""
         if self.training:
-            return self.encode_batch(frames)
+            return self.encode_batch(frames, **crop)
         encode = batch_fn or self.encode_batch
         block = 24  # divides the 48/192 new frames of stride-three detector batches of 16/64
         parts = []
         for fr in frames.split(block):
             x = F.pad(fr, (0, 0, 0, 0, 0, block - len(fr))) if len(fr) < block else fr
-            parts.append(encode(x)[:len(fr)])
+            parts.append(encode(x, **crop)[:len(fr)])
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def encode_batch(self, frames):
-        photons = frames[:, None]
-        x = torch.cat([norm_photons(photons), (photons - local_background(photons)) / 100.], 1)
+        x = frame_photons(frames)
         with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
             h = self.frame_in(x.contiguous(memory_format=torch.channels_last))
             return self.frame_out(self.frame_blocks(F.gelu(h)))
@@ -410,14 +423,109 @@ class EmitterNetDenseFrame(EmitterNetDense):
             if self.illum:
                 h = h + self.cin_il(illum.contiguous(memory_format=torch.channels_last))
             features = self.project(self.fusion_block(F.gelu(h)))
-        store = torch.cat([features, nbr[:, :1].to(features.dtype)], 1).contiguous(memory_format=torch.channels_last)
-        return F.pad(store, (self.P // 2,) * 4)
+        return self.feature_store(features, nbr)
 
-    def window_features(self, frames, nbr, illum=None):
+    def window_context(self, frames, nbr):
+        return nbr
+
+    def window_features(self, frames, nbr, illum=None, **crop):
         """Independent simulated windows: a single batched encoder call shares weights over all B*T frames."""
         b, t, h, w = frames.shape
-        encoded = self.encode_frames(frames.reshape(b * t, h, w))
-        return self.fuse_windows(encoded.reshape(b, t * self.frame_ch, h, w), nbr, illum)
+        encoded = self.encode_frames(frames.reshape(b * t, h, w), **crop)
+        return self.fuse_windows(encoded.reshape(b, t * self.frame_ch, h, w), self.window_context(frames, nbr), illum, **crop)
+
+
+UNET_CH = (48, 96, 160)
+FRAME_CH = 16
+
+
+class PixelUNet(nn.Module):
+    """Two stride-two levels with additive skips. One stage sees 53 or 57 input pixels along
+    each axis, depending on the output pixel modulo four. Two stages see 105 or 109 pixels,
+    before the radius-four photon background and the 21-pixel candidate gather."""
+    def __init__(self, inputs, widths, outputs):
+        super().__init__()
+        c0, c1, c2 = widths
+        self.input = nn.Conv2d(inputs, c0, 3, padding=1)
+        self.enc0 = DenseResBlock(c0, 1)
+        self.down1 = nn.Conv2d(c0, c1, 3, stride=2, padding=1)
+        self.enc1 = DenseResBlock(c1, 1)
+        self.down2 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
+        self.middle = DenseResBlock(c2, 1)
+        self.up1 = nn.Conv2d(c2, c1, 1)
+        self.dec1 = DenseResBlock(c1, 1)
+        self.up0 = nn.Conv2d(c1, c0, 1)
+        self.dec0 = DenseResBlock(c0, 1)
+        self.output = nn.Conv2d(c0, outputs, 1)
+
+    def forward(self, x, origin=(0, 0), illum=None, cin_il=None):
+        h, w = x.shape[-2:]
+        left, top = origin[0] % 4, origin[1] % 4
+        pad = (left, (-left-w) % 4, top, (-top-h) % 4)
+        if any(pad):
+            x = F.pad(x, pad, mode='replicate')
+            if cin_il is not None:
+                illum = F.pad(illum, pad, mode='replicate')
+        x = self.input(x.contiguous(memory_format=torch.channels_last))
+        if cin_il is not None:
+            x = x + cin_il(illum.contiguous(memory_format=torch.channels_last))
+        s0 = self.enc0(F.gelu(x))
+        s1 = self.enc1(self.down1(F.gelu(s0)))
+        x = self.middle(self.down2(F.gelu(s1)))
+        x = self.dec1(s1 + F.interpolate(self.up1(F.gelu(x)), scale_factor=2, mode='bilinear', align_corners=False))
+        x = self.dec0(s0 + F.interpolate(self.up0(F.gelu(x)), scale_factor=2, mode='bilinear', align_corners=False))
+        return self.output(x)[..., top:top+h, left:left+w]
+
+
+class _UNetWindow:
+    norm = 'pixel'  # crop_arguments supplies the movie-grid phase
+
+    def __init__(self, *, ch=UNET_CH, **kw):
+        super().__init__(ch=ch, **kw)
+
+    def _init_context(self, inputs, widths, head_ch):
+        del self.cin, self.blk  # inherited patch input layers
+        self.context = PixelUNet(inputs, widths, head_ch)
+        if self.illum:
+            self.cin_il = nn.Conv2d(2 * self.T, widths[0], 3, padding=1, bias=False)
+            nn.init.zeros_(self.cin_il.weight)
+
+    def context_store(self, x, nbr, illum, origin):
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            features = self.context(x, origin, illum, getattr(self, 'cin_il', None))
+        return self.feature_store(features, nbr)
+
+
+class EmitterNetUNet1(_UNetWindow, EmitterNetDense):
+    def _init_window_layers(self, widths, head_ch):
+        self._init_context(2 * self.T + 3, widths, head_ch)
+
+    def window_features(self, frames, nbr, illum=None, *, origin=(0, 0)):
+        x = window_photons(frames, nbr)
+        return self.context_store(x, nbr, illum, origin)
+
+
+class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
+    """Shared photon-only frame encoder, followed by a U-Net over the ordered window."""
+    def __init__(self, *, frame_ch=FRAME_CH, **kw):
+        self.frame_ch = frame_ch
+        super().__init__(**kw)
+
+    def _init_window_layers(self, widths, head_ch):
+        self.encoder = PixelUNet(2, widths, self.frame_ch)
+        self._init_context(self.T * self.frame_ch + 3, widths, head_ch)
+
+    def encode_batch(self, frames, *, origin=(0, 0)):
+        x = frame_photons(frames)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            return self.encoder(x, origin)
+
+    def window_context(self, frames, nbr):
+        return torch.cat([nbr, norm_photons(frames.mean(1, keepdim=True))], 1)
+
+    def fuse_windows(self, ordered, context, illum=None, *, origin=(0, 0)):
+        x = torch.cat([ordered, context.to(ordered.dtype)], 1)
+        return self.context_store(x, context, illum, origin)
 
 
 class EmitterNetDenseDet(EmitterNetDense):
@@ -444,8 +552,7 @@ class EmitterNetDenseDet(EmitterNetDense):
     def window_features(self, frames, nbr, illum=None, det_features=None):
         if det_features is None:
             raise ValueError('dense_det requires the feature map from the detector that processed these windows')
-        photons = torch.cat([norm_photons(frames), norm_photons(frames.mean(1, keepdim=True)),
-                             (frames - local_background(frames)) / 100., nbr], 1)
+        photons = window_photons(frames, nbr)
         dtype = self.amp_dtype if self.bf16 else self.cin.weight.dtype
         x = torch.cat([photons.to(dtype), det_features.detach().to(dtype)], 1)
         with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
@@ -453,16 +560,18 @@ class EmitterNetDenseDet(EmitterNetDense):
             if self.illum:
                 h = h + self.cin_il(illum.contiguous(memory_format=torch.channels_last))
             features = self.project(self.blk(F.gelu(h)))
-        store = torch.cat([features, nbr[:, :1].to(features.dtype)], 1).contiguous(memory_format=torch.channels_last)
-        return F.pad(store, (self.P // 2,) * 4)
+        return self.feature_store(features, nbr)
 
 
 def build_emitter(args, illum):
-    arch = args.get('emitter_arch', 'patch')
+    trunk = args.get('trunk', 'dense')
+    arch = args.get('emitter_arch', 'dense' if 'trunk' in args else 'patch')
     ch = args.get('ch')
     if ch is None:
         ch = 16 if arch in ('dense_frame', 'dense_det') else 96
     kw = dict(T=int(args.get('T', 6)), ch=ch, bf16=bool(args.get('bf16', 1)), illum=illum)
+    if trunk != 'dense' and arch != 'dense':
+        raise ValueError(f'trunk {trunk!r} requires --emitter_arch dense')
     if arch == 'patch':
         return EmitterNet(**kw)
     kw.update(head_ch=args.get('head_ch', 16), head_blocks=args.get('head_blocks', 0))
@@ -471,6 +580,15 @@ def build_emitter(args, illum):
     if arch == 'dense_frame':
         return EmitterNetDenseFrame(**kw)
     if arch == 'dense':
+        if trunk in ('unet1', 'unet2'):
+            kw['ch'] = args.get('unet_ch', UNET_CH)
+            if len(kw['ch']) != 3 or min(kw['ch']) < 1 or args.get('frame_ch', FRAME_CH) < 1:
+                raise ValueError('U-Net widths must be positive, with three values for --unet_ch')
+            if trunk == 'unet2':
+                return EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), **kw)
+            return EmitterNetUNet1(**kw)
+        if trunk != 'dense':
+            raise ValueError(f'Unknown trunk {trunk!r}')
         return EmitterNetDense(**kw)
     raise ValueError(f'Unknown emitter_arch {arch!r}')
 
@@ -627,12 +745,13 @@ def candidates_from_maps(dd, k=640):
     return cc, nbr, lgm
 
 
-def shared_features(net, frames, nbr, illum=None, det_features=None):
+def shared_features(net, frames, nbr, illum=None, det_features=None, *, origin=(0, 0)):
     """Build the window store once before iterating over candidate batches."""
     if isinstance(net, EmitterNetDenseDet):
         return net.window_features(frames, nbr, illum, det_features)
     if isinstance(net, EmitterNetDense):
-        return net.window_features(frames, nbr, illum)
+        from simcode.detector.model import crop_arguments
+        return net.window_features(frames, nbr, illum, **crop_arguments(net, origin))
 
 
 def apply_to_candidates(net, col, frames, illum, b, iy, ix, x, y, nbr, p, features=None, *, det_features=None):

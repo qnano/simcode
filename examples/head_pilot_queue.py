@@ -35,12 +35,14 @@ def free_gpu():
     return next(((index, uuid) for index, uuid in devices if uuid not in busy), None)
 
 
-def train_command(reference, arm, width, depth):
+def train_command(reference, arm, width, depth, *, output=OUTPUT, **overrides):
     # Read only CLI fields. P1 also saved derived quantities like heights and z_range_um.
-    args = {k: v for k, v in reference.items() if k in vars(parser().parse_args([])) and v is not None}
-    args.update(out=str(OUTPUT / arm), init='', size=64, halo=16, steps=8000, ckpt_every=1000,
+    cli_fields = vars(parser().parse_args([]))
+    args = {k: v for k, v in reference.items() if k in cli_fields and v is not None}
+    args.update(out=str(output / arm), init='', size=64, halo=16, steps=8000, ckpt_every=1000,
                 eval_every=1000, head_ch=width, head_blocks=depth,
                 detector=str(REPO / 'models/m1809/detector_pass1.pt'))
+    args.update(overrides)
     # Relative P1 paths are relative to the source repository. Keep its input assets read-only.
     def input_path(name):
         path = Path(name).expanduser()
@@ -57,7 +59,8 @@ def train_command(reference, arm, width, depth):
         args['hold'] = input_path(args['hold'])
     cmd = [sys.executable, '-u', '-m', 'simcode.emitter.train']
     for key, value in args.items():
-        cmd.extend([f'--{key}', str(value)])
+        cmd.append(f'--{key}')
+        cmd.extend(map(str, value if isinstance(value, (list, tuple)) else [value]))
     return cmd
 
 

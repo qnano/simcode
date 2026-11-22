@@ -56,6 +56,7 @@ import numpy as np, torch
 import torch.nn.functional as F
 from simcode.psf import TiffMovie
 from simcode.layers.blocks import gather_patches
+from simcode.detector.model import crop_arguments
 from simcode.emitter.frame_cache import FrameFeatureCache
 from simcode.emitter.model import EmitterNetDense, EmitterNetDenseFrame, EmitterNetDenseDet, own_stamp, dense_patch_indices, gather_dense_pixels
 from simcode.processing.common import region, pattern_frames, CAND_PMIN
@@ -335,11 +336,12 @@ class QueuedFront:
                     columns[nm][k].append(o[k][:take].float())
         return _DenseFIFO(batch, emit)
 
-    def _frame_caches(self, frames, starts, det_batch):
-        return {nm: FrameFeatureCache(frames, starts, det_batch, self.emitters[nm].T, encode)
+    def _frame_caches(self, frames, starts, det_batch, origin=(0, 0)):
+        return {nm: FrameFeatureCache(frames, starts, det_batch, self.emitters[nm].T,
+                                      functools.partial(encode, **crop_arguments(self.emitters[nm], origin)))
                 for nm, encode in self._frame.items()}
 
-    def _dense_piece(self, frames, nbr, illum, piece, first, det_batch, batch, possible, outs, fifo=None, frame_caches=None, det_features=None):
+    def _dense_piece(self, frames, nbr, illum, piece, first, det_batch, batch, possible, outs, fifo=None, frame_caches=None, det_features=None, origin=(0, 0)):
         """Gather this detector batch before releasing its maps (2026-11-21). Queue pass-1 crops in fifo.
         For pass 2, run the fixed-size heads here to retain the slot within this piece when pruning."""
         if frame_caches:
@@ -373,7 +375,9 @@ class QueuedFront:
                 if nm in self._det_features:
                     features[nm] = fn(pad_batch(inputs), pad_batch(nbr), il, pad_batch(det_features))
                 else:
-                    features[nm] = fn(pad_batch(inputs), pad_batch(nbr), il)
+                    net = self.emitters[nm]
+                    context = net.window_context(frames, nbr) if nm in self._frame else nbr
+                    features[nm] = fn(pad_batch(inputs), pad_batch(context), il, **crop_arguments(net, origin))
         pad = (PP // 2,) * 4
         photons = F.pad(frames.contiguous(memory_format=torch.channels_last), pad)
         height, width = photons.shape[-2:]
@@ -434,7 +438,6 @@ class QueuedFront:
         w (window index), iy, ix, x_det, y_det, logit + per head {name: {out: tensor}}. With the pass-2 predicate
         possible(w, x, y), only the head outputs at out['possible'] are defined."""
         from simcode.detector.select import select_subpixel
-        from simcode.detector.model import crop_arguments
         det_kwargs = crop_arguments(self.detector, origin)
         dev = self.dev; ev = ev or _Ev()
         _, S, _ = frames.shape; h = PP // 2
@@ -487,7 +490,7 @@ class QueuedFront:
             pend.clear()
             npend = 0
 
-        frame_caches = self._frame_caches(frames, starts, det_batch)
+        frame_caches = self._frame_caches(frames, starts, det_batch, origin)
         dense_masks = []
         previous_head = None
         # Pass 2 keeps the per-piece slot assignment used by its pruning oracle. Pass 1 stores all rows.
@@ -554,7 +557,7 @@ class QueuedFront:
                     del dd
                     for v in (x, nb, il, det_features, *piece.values()):
                         if v is not None: v.record_stream(s_head)
-                    cols = self._dense_piece(x, nb, il, piece, bi, det_batch, emitter_batch, mask, outs, fifo, frame_caches, det_features)
+                    cols = self._dense_piece(x, nb, il, piece, bi, det_batch, emitter_batch, mask, outs, fifo, frame_caches, det_features, origin)
                     del det_features
                     if fifo is None:
                         for nm, d in cols.items():

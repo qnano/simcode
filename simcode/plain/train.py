@@ -29,7 +29,7 @@ from simcode.util.optim import make_optimizer, OPTIMIZERS
 from simcode.detector import model as dmodel
 from simcode.detector.train import loss_of, weights
 from simcode.detector.select import select_subpixel, select_points
-from simcode.emitter.model import (ARCH as EM_ARCH, PP, NBR_PMIN, EmitterNetDenseDet, apply_to_candidates,
+from simcode.emitter.model import (ARCH as EM_ARCH, UNET_CH, FRAME_CH, PP, NBR_PMIN, EmitterNetDenseDet, apply_to_candidates,
                                   build_emitter, detector_maps, mod_slope, nbr_map, nll_joint, nll_z)
 from simcode.simulate.targets import assign, candidate_count, gt_nn, interior, nn_weights, match_gt
 from simcode.plain import config as pconf
@@ -286,6 +286,7 @@ def train_emitter(c, out, detector, init=''):
     os.makedirs(out, exist_ok=True)
     halo = e.get('halo', 0)
     args = dict(arch=EM_ARCH, emitter_arch=e.get('arch', 'patch'), halo=halo, T=T, ch=e['ch'], bf16=1,
+                trunk=e.get('trunk', 'dense'), unet_ch=e.get('unet_ch', UNET_CH), frame_ch=e.get('frame_ch', FRAME_CH),
                 head_ch=e.get('head_ch', 16), head_blocks=e.get('head_blocks', 0),
                 z3d=1, plain=1, config=c, detector=os.path.abspath(detector), init=init)
     torch.manual_seed(e['seed'])
@@ -344,6 +345,9 @@ def main(argv=None):
     ap.add_argument('--opt', default=None, choices=OPTIMIZERS, help='override of the config optimizer (detector / emitter opt: adamw | lion; '
                     'simcode/util/optim.py; Lion: pass lr / 3 in the config)')
     ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_det'))
+    ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
+    ap.add_argument('--unet_ch', type=int, nargs=3)
+    ap.add_argument('--frame_ch', type=int)
     ap.add_argument('--norm', choices=('group', 'pixel'), help='detector normalization')
     ap.add_argument('--halo', type=int, help='simulated context on each side of the supervised square')
     ap.add_argument('--size', type=int, help='side of the supervised square')
@@ -353,11 +357,13 @@ def main(argv=None):
     ap.add_argument('--steps', type=int, default=None, help='override of the config steps (smoke runs)')
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
-    if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks)):
-        ap.error('--emitter_arch, --ch, --head_ch and --head_blocks apply to the emitter')
+    if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks, a.trunk, a.unet_ch, a.frame_ch)):
+        ap.error('emitter architecture and width options apply to the emitter')
     if a.net == 'emitter' and a.norm is not None:
         ap.error('--norm applies to the detector')
-    for key, val in dict(arch=a.emitter_arch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
+    if a.net == 'emitter' and a.emitter_arch is None and a.trunk is not None:
+        a.emitter_arch = 'dense'
+    for key, val in dict(arch=a.emitter_arch, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
                          ch=a.ch, head_ch=a.head_ch, head_blocks=a.head_blocks).items():
         if val is not None:
             c[a.net][key] = val

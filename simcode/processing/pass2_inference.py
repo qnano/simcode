@@ -16,6 +16,7 @@ intensities). Then per 6-frame window (stride 3, the pass-1 grid):
   (z_conditioning.pass1_z_columns).
 Reference implementation (test oracle of simcode/processing/inference_fast.Pass2FrontFast, which the pipeline uses).
 """
+from functools import partial
 import json, time
 import numpy as np, torch
 from simcode.psf import TiffMovie
@@ -64,7 +65,9 @@ class Pass2Front:
         k_cand = int(640 * S * S / 64 ** 2)
         x0c, y0c, szc = crop
         from simcode.emitter.frame_cache import FrameFeatureCache
-        cache = (FrameFeatureCache(frames, starts, batch, T, self.emitter.encode_frames)
+        from simcode.detector.model import crop_arguments
+        crop_kw = crop_arguments(self.emitter, (X0, Y0))
+        cache = (FrameFeatureCache(frames, starts, batch, T, partial(self.emitter.encode_frames, **crop_kw))
                  if isinstance(self.emitter, EM.EmitterNetDenseFrame) else None)
         rows = []
         for bi in range(0, len(starts), batch):
@@ -86,9 +89,10 @@ class Pass2Front:
             if len(b) == 0: continue
             p = torch.sigmoid(lg)
             if cache is not None:
-                features = self.emitter.fuse_windows(cache.windows(), nbr, il)
+                context = self.emitter.window_context(x, nbr)
+                features = self.emitter.fuse_windows(cache.windows(), context, il, **crop_kw)
             else:
-                features = EM.shared_features(self.emitter, x, nbr, il, dd.get('features'))
+                features = EM.shared_features(self.emitter, x, nbr, il, dd.get('features'), origin=(X0, Y0))
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)

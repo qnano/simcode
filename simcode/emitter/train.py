@@ -36,7 +36,7 @@ import torch.nn.functional as F
 from simcode.util.optim import make_optimizer
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
-from simcode.emitter.model import (build_emitter, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
+from simcode.emitter.model import (build_emitter, UNET_CH, FRAME_CH, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
                                    mod_slope, detect_candidates, detector_maps, candidates_from_maps,
                                    EmitterNetDenseDet, apply_to_candidates, is_pass2)
 from simcode.simulate.targets import candidate_count, nn_weights, match_gt, emitter_targets
@@ -71,17 +71,20 @@ def z_metrics(out, tx, ty, tz, ph):
     return r
 
 
-def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_ch=16, det_ch=48, head_blocks=0):
+def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_ch=16, det_ch=48, head_blocks=0,
+                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH):
     """network to train from checkpoint ck (2D checkpoints get the zero z rows). illum: a pass-2 network; from a pass-1
     checkpoint its illumination weights are zero (it starts exactly at that network), from a pass-2 one it continues"""
     from simcode.config import resolve
     h = build_emitter(dict(ch=ch, bf16=bf16, emitter_arch=emitter_arch, head_ch=head_ch,
-                           det_ch=det_ch, head_blocks=head_blocks), illum).to(dev)
+                           det_ch=det_ch, head_blocks=head_blocks, trunk=trunk, unet_ch=unet_ch, frame_ch=frame_ch), illum).to(dev)
     if not ck:
         return h
     checkpoint = torch.load(resolve(ck), map_location=dev, weights_only=False)
     source_args = checkpoint.get('args') or {}
     source_arch = source_args.get('emitter_arch', 'patch')
+    if source_args.get('trunk', 'dense') != trunk:
+        raise ValueError(f'{ck}: --trunk must match the initial checkpoint')
     if source_arch != emitter_arch:
         raise ValueError(f'{ck}: {source_arch} weights cannot initialize a {emitter_arch} emitter')
     if source_arch != 'patch' and source_args.get('head_blocks', 0) != head_blocks:
@@ -193,7 +196,10 @@ def parser():
     ap.add_argument('--ckpt_every', type=int, default=None)
     ap.add_argument('--w_mr', type=float, default=2.0)
     ap.add_argument('--w_slope', type=float, default=50.0)
-    ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_frame', 'dense_det'), default='patch')
+    ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_frame', 'dense_det'))
+    ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
+    ap.add_argument('--unet_ch', type=int, nargs=3, default=UNET_CH, help='full, half and quarter resolution widths')
+    ap.add_argument('--frame_ch', type=int, default=FRAME_CH, help='cached features per frame for unet2')
     ap.add_argument('--head_ch', type=int, default=16, help='dense projection and candidate width')
     ap.add_argument('--head_blocks', type=int, default=0, help='candidate residual blocks after the dense conditioning conv')
     ap.add_argument('--ch', type=int, help='trunk width (patch/dense: 96, dense_frame/dense_det: 16)')
@@ -234,6 +240,11 @@ def infer_illum(a):
 
 def main(argv=None):
     a = parser().parse_args(argv)
+    if a.emitter_arch is None:
+        a.emitter_arch = 'patch' if a.trunk is None else 'dense'
+    a.trunk = a.trunk or 'dense'
+    if a.trunk != 'dense' and a.emitter_arch != 'dense':
+        raise SystemExit('--trunk unet1/unet2 requires a dense emitter')
     if a.halo < 0: raise SystemExit('--halo must be nonnegative')
     if a.size < 1: raise SystemExit('--size must be positive')
     if a.check: return check()
@@ -267,7 +278,7 @@ def train_pass1(a):
     args.update(heights=gen.heights())
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, False, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
-                             args.get('det_ch', 48), head_blocks=a.head_blocks)
+                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch)
     col = PSFCol(gen.rs['0.5nM'].sim)
     cols = [PSFCol(r['0.5nM'].sim) for r in gen.rsm] if getattr(gen, 'calibs', None) else None
     Hd = torch.load(a.hold, weights_only=False) if a.hold else None
@@ -358,7 +369,7 @@ def train_pass2(a):
         args['det_ch'] = det.head[-1].in_channels
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, True, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
-                             args.get('det_ch', 48), head_blocks=a.head_blocks)
+                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch)
     col = PSFCol(gen.rs['0.5nM'].sim)
     if getattr(gen, 'calibs', None): col = [PSFCol(r['0.5nM'].sim) for r in gen.rsm]    # per-calib template columns
     cols = col

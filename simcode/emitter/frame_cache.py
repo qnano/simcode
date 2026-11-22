@@ -18,11 +18,14 @@ def _indices(rows):
 
 
 class FrameFeatureCache:
-    def __init__(self, frames, starts, batch, t, encode):
+    def __init__(self, frames, starts, batch, t, encode, *, frame_count=None):
         self.frames, self.encode = frames, encode
         if torch.is_tensor(starts):
             starts = starts.detach().cpu().numpy()
         windows = np.asarray(starts, dtype=np.int64)[:, None] + np.arange(t)
+        if frame_count is not None:
+            # Plain SMLM repeats the end frames of the movie for centred windows.
+            windows = windows.clip(0, frame_count - 1)
         batches = [windows[i:i + batch] for i in range(0, len(windows), batch)]
         used = [np.unique(rows) for rows in batches]
         last = {f: i for i, ids in enumerate(used) for f in ids}
@@ -44,14 +47,16 @@ class FrameFeatureCache:
         self.store = None
         self.step = -1
 
-    def advance(self):
-        """Encode new physical frames, including across a batch with no selected candidates."""
+    def advance(self, frames=None, first=0):
+        """Encode new physical frames. A streamed block may supply the pixels starting at first."""
         self.step += 1
         source, dest, _, _ = self.steps[self.step]
+        if frames is None:
+            frames = self.frames
         if isinstance(source, slice):
-            frames = self.frames[source]
+            frames = frames[source.start - first:source.stop - first]
         elif source.numel():
-            frames = self.frames.index_select(0, source.to(self.frames.device, non_blocking=True))
+            frames = frames.index_select(0, (source - first).to(frames.device, non_blocking=True))
         else:
             return
         features = self.encode(frames)

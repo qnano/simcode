@@ -11,9 +11,43 @@ from statistics import median
 import torch
 
 from simcode.detector.model import Detector
-from simcode.emitter.model import PSFCol, build_emitter
+from simcode.emitter.model import EmitterNetDense, EmitterNetDenseFrame, EmitterNetDenseDet, PSFCol, build_emitter
 from simcode.simulate.simulator import Simulator
 from simcode.processing.inference_fast import QueuedFront, _Ev
+
+
+def emitter_macs(head, side=128):
+    """Convolution and linear MACs for one physical frame, one fusion, and one candidate (pass 1)."""
+    frames = head.out.weight.new_zeros(1, head.T, side, side)
+    nbr, pt = frames[:, :2], frames[..., :head.P, :head.P]
+    off = frames.new_zeros(1, 2)
+    macs = 0
+
+    def count(layer, inputs, output):
+        nonlocal macs
+        macs += output.numel() * layer.weight[0].numel()
+
+    hooks = [m.register_forward_hook(count) for m in head.modules()
+             if isinstance(m, (torch.nn.Conv2d, torch.nn.Linear))]
+    frame = window = 0
+    try:
+        if isinstance(head, EmitterNetDenseFrame):
+            encoded = head.encode_batch(frames[:, 0])
+            frame, macs = macs, 0
+            store = head.fuse_windows(encoded.repeat(1, head.T, 1, 1), head.window_context(frames, nbr))
+        elif isinstance(head, EmitterNetDenseDet):
+            store = head.window_features(frames, nbr, det_features=frames.new_zeros(1, head.det_ch, side, side))
+        elif isinstance(head, EmitterNetDense):
+            store = head.window_features(frames, nbr)
+        if isinstance(head, EmitterNetDense):
+            window, macs = macs, 0
+            head(store[..., :head.P, :head.P], pt, off, pt[:, 0], compact=True)
+        else:
+            head(pt, None, off, nbrp=pt[:, :2])
+        return frame, window, macs
+    finally:
+        for hook in hooks:
+            hook.remove()
 
 
 def detector_profile(det, frames):
@@ -66,10 +100,14 @@ def benchmark(batches, densities, windows, repeats, calib, streams=True, norms=(
     frames = torch.rand(windows * 3 + 3, 128, 128, device='cuda') * 100
     starts = list(range(0, 3 * windows, 3))
     col = PSFCol(Simulator(calib, H=32, W=32, T=6, device='cuda'))
-    heads = {a: build_emitter(dict(emitter_arch=a, head_ch=head_ch, head_blocks=head_blocks), False).cuda().eval()
-             for a in architectures}
+    heads = {}
+    for arch in architectures:
+        args = dict(trunk=arch) if arch in ('unet1', 'unet2') else dict(emitter_arch=arch)
+        heads[arch] = build_emitter(dict(args, head_ch=head_ch, head_blocks=head_blocks), False).cuda().eval()
     fronts = {(norm, arch): QueuedFront(det, {'h': head}, col)
               for norm, det in detectors.items() for arch, head in heads.items()}
+    for arch, head in heads.items():
+        print(arch, 'MAC/frame, MAC/window, MAC/candidate:', *emitter_macs(head), flush=True)
     print(torch.cuda.get_device_name(), f'eager bf16, {windows} windows, 128x128, head batch 4096, '
           f'{repeats} timed replays after warm-up, norms={norms}, streams={streams}, PSF={calib}, '
           f'head_ch={head_ch}, head_blocks={head_blocks}', flush=True)
@@ -118,7 +156,7 @@ if __name__ == '__main__':
     ap.add_argument('--calib', default='models/m1809/calib_1809_2_psf_v4_axis.psf.zip')
     ap.add_argument('--serial', action='store_true', help='measure detector/head service times without stream contention')
     ap.add_argument('--norm', nargs='+', choices=('group', 'pixel'), default=['group'])
-    ap.add_argument('--architectures', nargs='+', choices=('patch', 'dense', 'dense_frame', 'dense_det'),
+    ap.add_argument('--architectures', nargs='+', choices=('patch', 'dense', 'dense_frame', 'dense_det', 'unet1', 'unet2'),
                     default=['patch', 'dense', 'dense_frame', 'dense_det'])
     a = ap.parse_args()
     if min(*a.det_batches, *a.densities, a.repeats) < 1 or a.windows < max(a.det_batches):

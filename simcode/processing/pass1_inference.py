@@ -20,6 +20,7 @@ pixel-level per-frame intensity fit, no wing subtraction, no pixel-level positio
                          = the pass-1 `out` detections.
 Coordinates: movie (camera) pixels.
 """
+from functools import partial
 import time
 import numpy as np, torch
 from simcode.psf import TiffMovie
@@ -63,7 +64,9 @@ class Pass1Front:
         k_cand = int(640 * S * S / 64 ** 2)
         x0c, y0c, szc = crop
         from simcode.emitter.frame_cache import FrameFeatureCache
-        cache = (FrameFeatureCache(frames, starts, batch, T, self.emitter.encode_frames)
+        from simcode.detector.model import crop_arguments
+        crop_kw = crop_arguments(self.emitter, (X0, Y0))
+        cache = (FrameFeatureCache(frames, starts, batch, T, partial(self.emitter.encode_frames, **crop_kw))
                  if isinstance(self.emitter, EM.EmitterNetDenseFrame) else None)
         rows = []
         for bi in range(0, len(starts), batch):
@@ -86,9 +89,10 @@ class Pass1Front:
             b, iy, ix, xs, ys, lg = (v[s5] for v in (b, iy, ix, xs, ys, lg))
             if len(b) == 0: continue
             if cache is not None:
-                features = self.emitter.fuse_windows(cache.windows(), nbr, None)
+                context = self.emitter.window_context(x, nbr)
+                features = self.emitter.fuse_windows(cache.windows(), context, None, **crop_kw)
             else:
-                features = EM.shared_features(self.emitter, x, nbr, None, dd.get('features'))
+                features = EM.shared_features(self.emitter, x, nbr, None, dd.get('features'), origin=(X0, Y0))
             outs = []
             for c0 in range(0, len(b), 4096):
                 sl = slice(c0, c0 + 4096)
