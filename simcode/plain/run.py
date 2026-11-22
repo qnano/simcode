@@ -92,7 +92,7 @@ def process(c, model, reader, out, frames=None, to_e=None, log=print):
     from simcode.dataset import Dataset
     os.makedirs(out, exist_ok=True)
     det, head = load_model(model)
-    col = Template.of_config(c)
+    col = Template.of_config(c) if emodel.uses_psf(head) else None
     T = c['window']; h = T // 2; r = c['run']
     f0, f1 = frames or (0, reader.n)
     cam = c['camera']

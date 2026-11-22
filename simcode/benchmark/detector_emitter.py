@@ -89,7 +89,7 @@ def detector_profile(det, frames):
 
 @torch.no_grad()
 def benchmark(batches, densities, windows, repeats, calib, streams=True, norms=('group',),
-              architectures=('patch', 'dense', 'dense_frame', 'dense_det'), head_ch=16, head_blocks=0):
+              architectures=('patch', 'dense', 'dense_frame', 'dense_det'), head_ch=16, head_blocks=0, readouts=('psf',)):
     torch.manual_seed(307)
     detectors = {}
     for norm in norms:
@@ -103,7 +103,9 @@ def benchmark(batches, densities, windows, repeats, calib, streams=True, norms=(
     heads = {}
     for arch in architectures:
         args = dict(trunk=arch) if arch in ('unet1', 'unet2') else dict(emitter_arch=arch)
-        heads[arch] = build_emitter(dict(args, head_ch=head_ch, head_blocks=head_blocks), False).cuda().eval()
+        for readout in readouts:
+            label = arch if readout == 'psf' else f'{arch}-{readout}'
+            heads[label] = build_emitter(dict(args, head_ch=head_ch, head_blocks=head_blocks, readout=readout), False).cuda().eval()
     fronts = {(norm, arch): QueuedFront(det, {'h': head}, col)
               for norm, det in detectors.items() for arch, head in heads.items()}
     for arch, head in heads.items():
@@ -150,6 +152,7 @@ if __name__ == '__main__':
     ap.add_argument('--det-batches', nargs='+', type=int, default=[16, 64])
     ap.add_argument('--densities', nargs='+', type=int, default=[100, 300, 500])
     ap.add_argument('--windows', type=int, default=128)
+    ap.add_argument('--readout', nargs='+', choices=('psf', 'free'), default=['psf'])
     ap.add_argument('--head_ch', type=int, default=16)
     ap.add_argument('--head_blocks', type=int, default=0)
     ap.add_argument('--repeats', type=int, default=2)
@@ -162,4 +165,4 @@ if __name__ == '__main__':
     if min(*a.det_batches, *a.densities, a.repeats) < 1 or a.windows < max(a.det_batches):
         ap.error('positive counts and at least one full detector batch are required')
     benchmark(a.det_batches, a.densities, a.windows, a.repeats, a.calib, streams=not a.serial,
-              norms=a.norm, architectures=a.architectures, head_ch=a.head_ch, head_blocks=a.head_blocks)
+              norms=a.norm, architectures=a.architectures, head_ch=a.head_ch, head_blocks=a.head_blocks, readouts=a.readout)

@@ -286,7 +286,7 @@ def train_emitter(c, out, detector, init=''):
     os.makedirs(out, exist_ok=True)
     halo = e.get('halo', 0)
     args = dict(arch=EM_ARCH, emitter_arch=e.get('arch', 'patch'), halo=halo, T=T, ch=e['ch'], bf16=1,
-                trunk=e.get('trunk', 'dense'), unet_ch=e.get('unet_ch', UNET_CH), frame_ch=e.get('frame_ch', FRAME_CH),
+                readout=e.get('readout', 'psf'), trunk=e.get('trunk', 'dense'), unet_ch=e.get('unet_ch', UNET_CH), frame_ch=e.get('frame_ch', FRAME_CH),
                 head_ch=e.get('head_ch', 16), head_blocks=e.get('head_blocks', 0),
                 z3d=1, plain=1, config=c, detector=os.path.abspath(detector), init=init)
     torch.manual_seed(e['seed'])
@@ -300,7 +300,7 @@ def train_emitter(c, out, detector, init=''):
     head = build_emitter(args, illum=False).to(dev)
     json.dump(args, open(out + '/args.json', 'w'), indent=1)
     if init: head.load_state_dict(torch.load(init, map_location=dev, weights_only=False)['model'])
-    col = Template(sim.psf, 0.5 * (sim.p['zr'][0] + sim.p['zr'][1]))
+    col = Template(sim.psf, 0.5 * (sim.p['zr'][0] + sim.p['zr'][1])) if args['readout'] == 'psf' else None
     Hd = hold_batches(sim, 16, 16, 909)
     opt = make_optimizer(head.parameters(), e.get('opt', 'adamw'), e['lr'])
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=e['lr'], total_steps=e['steps'] + 1, pct_start=e['pct'])
@@ -345,6 +345,7 @@ def main(argv=None):
     ap.add_argument('--opt', default=None, choices=OPTIMIZERS, help='override of the config optimizer (detector / emitter opt: adamw | lion; '
                     'simcode/util/optim.py; Lion: pass lr / 3 in the config)')
     ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_det'))
+    ap.add_argument('--readout', choices=('psf', 'free'))
     ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
     ap.add_argument('--unet_ch', type=int, nargs=3)
     ap.add_argument('--frame_ch', type=int)
@@ -357,13 +358,13 @@ def main(argv=None):
     ap.add_argument('--steps', type=int, default=None, help='override of the config steps (smoke runs)')
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
-    if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks, a.trunk, a.unet_ch, a.frame_ch)):
+    if a.net == 'detector' and any(v is not None for v in (a.emitter_arch, a.ch, a.head_ch, a.head_blocks, a.trunk, a.unet_ch, a.frame_ch, a.readout)):
         ap.error('emitter architecture and width options apply to the emitter')
     if a.net == 'emitter' and a.norm is not None:
         ap.error('--norm applies to the detector')
-    if a.net == 'emitter' and a.emitter_arch is None and a.trunk is not None:
+    if a.net == 'emitter' and a.emitter_arch is None and (a.trunk is not None or (a.readout == 'free' and c['emitter']['arch'] == 'patch')):
         a.emitter_arch = 'dense'
-    for key, val in dict(arch=a.emitter_arch, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
+    for key, val in dict(arch=a.emitter_arch, readout=a.readout, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, norm=a.norm, halo=a.halo, size=a.size, opt=a.opt,
                          ch=a.ch, head_ch=a.head_ch, head_blocks=a.head_blocks).items():
         if val is not None:
             c[a.net][key] = val

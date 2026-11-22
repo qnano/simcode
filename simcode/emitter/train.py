@@ -72,12 +72,12 @@ def z_metrics(out, tx, ty, tz, ph):
 
 
 def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_ch=16, det_ch=48, head_blocks=0,
-                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH):
+                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH, readout='psf'):
     """network to train from checkpoint ck (2D checkpoints get the zero z rows). illum: a pass-2 network; from a pass-1
     checkpoint its illumination weights are zero (it starts exactly at that network), from a pass-2 one it continues"""
     from simcode.config import resolve
     h = build_emitter(dict(ch=ch, bf16=bf16, emitter_arch=emitter_arch, head_ch=head_ch,
-                           det_ch=det_ch, head_blocks=head_blocks, trunk=trunk, unet_ch=unet_ch, frame_ch=frame_ch), illum).to(dev)
+                           det_ch=det_ch, head_blocks=head_blocks, trunk=trunk, unet_ch=unet_ch, frame_ch=frame_ch, readout=readout), illum).to(dev)
     if not ck:
         return h
     checkpoint = torch.load(resolve(ck), map_location=dev, weights_only=False)
@@ -85,6 +85,8 @@ def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_
     source_arch = source_args.get('emitter_arch', 'patch')
     if source_args.get('trunk', 'dense') != trunk:
         raise ValueError(f'{ck}: --trunk must match the initial checkpoint')
+    if source_args.get('readout', 'psf') != readout:
+        raise ValueError(f'{ck}: --readout must match the initial checkpoint')
     if source_arch != emitter_arch:
         raise ValueError(f'{ck}: {source_arch} weights cannot initialize a {emitter_arch} emitter')
     if source_arch != 'patch' and source_args.get('head_blocks', 0) != head_blocks:
@@ -197,6 +199,7 @@ def parser():
     ap.add_argument('--w_mr', type=float, default=2.0)
     ap.add_argument('--w_slope', type=float, default=50.0)
     ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_frame', 'dense_det'))
+    ap.add_argument('--readout', choices=('psf', 'free'), default='psf')
     ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
     ap.add_argument('--unet_ch', type=int, nargs=3, default=UNET_CH, help='full, half and quarter resolution widths')
     ap.add_argument('--frame_ch', type=int, default=FRAME_CH, help='cached features per frame for unet2')
@@ -241,7 +244,7 @@ def infer_illum(a):
 def main(argv=None):
     a = parser().parse_args(argv)
     if a.emitter_arch is None:
-        a.emitter_arch = 'patch' if a.trunk is None else 'dense'
+        a.emitter_arch = 'patch' if a.trunk is None and a.readout == 'psf' else 'dense'
     a.trunk = a.trunk or 'dense'
     if a.trunk != 'dense' and a.emitter_arch != 'dense':
         raise SystemExit('--trunk unet1/unet2 requires a dense emitter')
@@ -278,9 +281,9 @@ def train_pass1(a):
     args.update(heights=gen.heights())
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, False, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
-                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch)
-    col = PSFCol(gen.rs['0.5nM'].sim)
-    cols = [PSFCol(r['0.5nM'].sim) for r in gen.rsm] if getattr(gen, 'calibs', None) else None
+                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, readout=a.readout)
+    col = PSFCol(gen.rs['0.5nM'].sim) if a.readout == 'psf' else None
+    cols = [PSFCol(r['0.5nM'].sim) for r in gen.rsm] if col is not None and getattr(gen, 'calibs', None) else None
     Hd = torch.load(a.hold, weights_only=False) if a.hold else None
     if Hd is not None: validate_halo(Hd, a.halo)
     sc5 = Hd is not None and (os.path.basename(a.hold) == HOLD5_NAME or 'rs25p' in Hd)
@@ -312,7 +315,7 @@ def train_pass1(a):
             p_own = torch.sigmoid(lgm[m['b'], m['iy'], m['ix']])
         out = apply_to_candidates(head, col, fr, None, m['b'], m['iy'], m['ix'], m['x'], m['y'],
                                   nbr, p_own, det_features=dd.get('features'))
-        tz = z_target_px(o['gt']['z'][m['g']], gen.rsm[o['calib_i']]['0.5nM'].sim if cols is not None else gen.rs['0.5nM'].sim)
+        tz = z_target_px(o['gt']['z'][m['g']], gen.rsm[o['calib_i']]['0.5nM'].sim if getattr(gen, 'calibs', None) else gen.rs['0.5nM'].sim)
         loss, rec = loss_terms(out, t, m, wt, tz, a.w_mr, a.w_slope)
         step_log(head, opt, sched, loss, rec, out, t, tz, acc, IS, GS)
         if step % a.log_every == 0 or step == a.steps:
@@ -369,10 +372,10 @@ def train_pass2(a):
         args['det_ch'] = det.head[-1].in_channels
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, True, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
-                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch)
+                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, readout=a.readout)
     col = PSFCol(gen.rs['0.5nM'].sim)
     if getattr(gen, 'calibs', None): col = [PSFCol(r['0.5nM'].sim) for r in gen.rsm]    # per-calib template columns
-    cols = col
+    cols = col if a.readout == 'psf' else None
     Hd = make_pattern_hold(gen, pert_model=a.pert_model, halo=a.halo)
     Hv1 = make_pattern_hold(gen, n=a.hold_v1, seed=919, halo=a.halo) if a.hold_v1 else None
     ilon = not a.no_illum

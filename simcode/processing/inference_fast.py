@@ -58,7 +58,7 @@ from simcode.psf import TiffMovie
 from simcode.layers.blocks import gather_patches
 from simcode.detector.model import crop_arguments
 from simcode.emitter.frame_cache import FrameFeatureCache
-from simcode.emitter.model import EmitterNetDense, EmitterNetDenseFrame, EmitterNetDenseDet, own_stamp, dense_patch_indices, gather_dense_pixels
+from simcode.emitter.model import uses_psf, EmitterNetDense, EmitterNetDenseFrame, EmitterNetDenseDet, own_stamp, dense_patch_indices, gather_dense_pixels
 from simcode.processing.common import region, pattern_frames, CAND_PMIN
 
 T = 6
@@ -268,8 +268,9 @@ class QueuedFront:
     def __init__(self, detector, emitters, col, dev='cuda', compile_emitter='off', compile_mode=None, precision=None,
                  compile_detector='off'):
         from simcode.util import compile as UC
-        self.detector, self.col, self.dev = detector, col, dev
+        self.detector, self.dev = detector, dev
         self.emitters = dict(emitters)
+        self.col = col if any(uses_psf(net) for net in self.emitters.values()) else None
         self.precision = precision or 'bf16'
         if self.precision not in PRECISIONS:
             raise ValueError(f'emitter precision {precision!r}: one of {", ".join(PRECISIONS)}')
@@ -648,7 +649,7 @@ class Pass1FrontFast:
         self.EM = EM
         self.detector, _ = DM.load(detector)
         self.emitter = EM.load(emitter)
-        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev))
+        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev)) if EM.uses_psf(self.emitter) else None
         self.dev = dev
         self.front = QueuedFront(self.detector, {'h': self.emitter}, self.col, dev, **opts)     # opts: QueuedFront inference options
 
@@ -771,7 +772,7 @@ class Pass2FrontFast:
         self.ZC = ZC
         self.detector, _ = DM.load(detector)        # a pattern-free (pass-1) detector or network also works (detector-only pass 2)
         self.emitter = EM.load(emitter)
-        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev))
+        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev)) if EM.uses_psf(self.emitter) else None
         self.dev = dev
         self.front = QueuedFront(self.detector, dict(h=self.emitter), self.col, dev, **opts)    # opts: QueuedFront inference options
         self.compile = compile          # pattern solve LM step

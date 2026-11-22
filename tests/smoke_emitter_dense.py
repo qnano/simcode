@@ -19,7 +19,7 @@ from simcode.emitter import train
 from simcode.simulate.batches import TrainingBatches
 
 
-def smoke(out, arch='dense', trunk='dense', head_ch=16, head_blocks=0):
+def smoke(out, arch='dense', trunk='dense', head_ch=16, head_blocks=0, readout='psf'):
     out.mkdir(parents=True, exist_ok=True)
     args = dict(ch=[8, 16, 24], stem_ch=4)
     detector = build(args)
@@ -36,7 +36,7 @@ def smoke(out, arch='dense', trunk='dense', head_ch=16, head_blocks=0):
     torch.save(dict(model=detector.state_dict(), args=args), path)
     calib = config.resolve('g13/calib_gauss1.3.psf.zip')
     train.main(['--out', str(out), '--calib', calib, '--detector', str(path), '--illum', '0',
-                '--emitter_arch', arch, '--trunk', trunk, '--head_ch', str(head_ch), '--head_blocks', str(head_blocks), '--steps', '60', '--batch', '2', '--dens', '0.004,0.018',
+                '--emitter_arch', arch, '--trunk', trunk, '--readout', readout, '--head_ch', str(head_ch), '--head_blocks', str(head_blocks), '--steps', '60', '--batch', '2', '--dens', '0.004,0.018',
                 '--lr', '0.0005', '--seed', '8', '--hold', '', '--log_every', '10'])
 
     torch.manual_seed(97)
@@ -53,5 +53,6 @@ if __name__ == '__main__':
     parser.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'), default='dense')
     parser.add_argument('--head_ch', type=int, default=16)
     parser.add_argument('--head_blocks', type=int, default=0)
+    parser.add_argument('--readout', choices=('psf', 'free'), default='psf')
     args = parser.parse_args()
-    smoke(args.out, args.emitter_arch, args.trunk, args.head_ch, args.head_blocks)
+    smoke(args.out, args.emitter_arch, args.trunk, args.head_ch, args.head_blocks, args.readout)

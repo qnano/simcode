@@ -100,6 +100,91 @@ class TestDense(unittest.TestCase):
                 for k, v in self.call_dense(loaded).items():
                     self.assertTrue(torch.equal(v, out[k]), k)
 
+    @torch.no_grad()
+    def test_psf_readout_matches_committed_unet(self):
+        root = Path(__file__).resolve().parents[1]
+        path = 'simcode/emitter/model.py'
+        source = subprocess.check_output(['git', '-c', f'safe.directory={root.as_posix()}', '-C', str(root),
+                                          'show', f'd34bd8f:{path}'])
+        legacy = types.ModuleType('legacy_unet')
+        exec(compile(source, path, 'exec'), legacy.__dict__)
+        args = dict(trunk='unet2', unet_ch=(8, 16, 24), head_ch=8, head_blocks=3)
+        torch.manual_seed(47)
+        ref = legacy.build_emitter(args, False).cuda().eval()
+        for layer in (ref.wmap[-1], ref.dmap[-1], ref.out):
+            layer.weight.normal_(0, 0.015)
+        def inputs(net):
+            features = net.window_features(self.frames, self.nbr)
+            return net.gather(features, self.b, self.iy, self.ix), self.pt, self.off, self.pt[:, 0]/50, self.pt[:, 0]/100
+        for mode in ({}, {'readout': 'psf'}):
+            net = EM.build_emitter(dict(args, **mode), False).cuda().eval()
+            net.load_state_dict(ref.state_dict(), strict=True)
+            for compact in (False, True):
+                expected = ref(*inputs(ref), compact=compact)
+                actual = net(*inputs(net), compact=compact)
+                self.assertEqual(actual.keys(), expected.keys())
+                for k in expected:
+                    self.assertTrue(torch.equal(actual[k], expected[k]), k)
+
+    def test_free_readout(self):
+        from simcode.emitter.train import load_for_training
+        for trunk, t in [('dense', 3), ('unet1', 3), ('unet2', 6)]:
+            args = dict(emitter_arch='dense', trunk=trunk, readout='free', T=t, ch=8, unet_ch=(8, 16, 24), head_ch=8)
+            net = EM.build_emitter(args, False).cuda()
+            self.assertFalse(any(k.startswith(('wmap.', 'dmap.')) for k in net.state_dict()))
+            bias = net.out.bias
+            with torch.no_grad():
+                bias[:t].copy_(torch.linspace(-0.25, 0.75, t))
+                bias[-2*t:].fill_(0.2)
+            pt = self.pt[:, :t]
+            fp = net.gather(net.window_features(self.frames[:, :t], self.nbr), self.b, self.iy, self.ix)
+            out = net(fp, pt, self.off, pt[:, 0])
+            expected = (1000*bias[:t]).expand_as(out['I'])
+            torch.testing.assert_close(out['I'], expected, rtol=0, atol=0)
+            c = (expected.clamp_min(0).mean(1) + 9*out['bg'].clamp_min(0).mean(1)).sqrt().clamp_min(3)
+            torch.testing.assert_close(out['L'], torch.diag_embed((1.5*c[:, None]).expand_as(expected)))
+            torch.testing.assert_close(out['C'], (0.2*c[:, None, None]).expand_as(out['C']))
+            self.assertFalse({'w', 'wt', 'I_lin'} & out.keys())
+            other = net(fp, pt, self.off, pt[:, 0], psf=torch.full_like(pt[:, 0], float('nan')), compact=True)
+            for k in out:
+                self.assertTrue(torch.equal(out[k], other[k]), k)
+            out['I'].sum().backward()
+            torch.testing.assert_close(bias.grad[:t], torch.full_like(bias[:t], 1000*len(pt)))
+            with tempfile.TemporaryDirectory(dir='.') as tmp:
+                ck = Path(tmp)/'free.pt'
+                torch.save(dict(model=net.state_dict(), args=args), ck)
+                loaded = EM.load(ck)
+                self.assertEqual(loaded.readout_mode, 'free')
+                self.assertTrue(torch.equal(loaded(fp, pt, self.off, pt[:, 0])['I'], expected))
+                if t == 6:
+                    warm = load_for_training(ck, True, **{k:v for k,v in args.items() if k != 'T'})
+                    self.assertEqual(warm.readout_mode, 'free')
+                    self.assertEqual(torch.count_nonzero(warm.cin_il.weight).item(), 0)
+                    compiled = torch.compile(loaded.forward, backend='eager', fullgraph=True, dynamic=False)
+                    for k, v in compiled(fp, pt, self.off, pt[:, 0], compact=True).items():
+                        self.assertTrue(torch.equal(v, out[k]), k)
+
+    @torch.no_grad()
+    def test_free_queue_skips_template(self):
+        def forbidden(_):
+            self.fail('free readout rendered a template')
+        movie = self.frames.flatten(0, 1)
+        starts = [0, 3, 6]
+        windows = torch.stack([movie[i:i+6] for i in starts])
+        for pass2 in (False, True):
+            net = EM.build_emitter(dict(trunk='unet2', readout='free', unet_ch=(8, 16, 24), bf16=0), pass2).cuda().eval()
+            net.out.weight.normal_(0, 0.005)
+            det = Peaks() if pass2 else PlainPeaks()
+            pw = torch.rand(3, 6, 5, device='cuda') if pass2 else None
+            il = illum_maps(pw, 24, 24) if pass2 else None
+            front = QueuedFront(det, {'h': net}, forbidden)
+            actual = front.run(movie, starts, 8, pw, det_batch=2, emitter_batch=4)['emitters']['h']
+            cand, nbr, _ = EM.detect_candidates(det, windows, il, k=8)
+            ref = EM.apply_to_candidates(net, forbidden, windows, il, *(cand[k] for k in ('b','iy','ix','x','y')),
+                                         nbr, cand['logit'].sigmoid())
+            for k, v in actual.items():
+                torch.testing.assert_close(v, ref[k], atol=3e-4, rtol=1e-4)
+
     def test_interior_is_invariant_to_window_size(self):
         self.check_window_invariance(EM.EmitterNetDense, 32)
 

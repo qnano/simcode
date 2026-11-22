@@ -185,7 +185,10 @@ def emitter_targets(o, m, col=None):
     px = torch.round(tx).long().clamp(0, width-1)
     rn2 = (rn ** 2)[G['fov'][g], 0, py, px]
     bgt_px = o['bg'][G['fov'][g], :, py, px]
-    rn2p = extract_patches((rn ** 2).float(), m['b'], m['iy'], m['ix'])
-    C = ref_var(G['phot'][g], col(torch.stack([tx - m['ix'].float(), ty - m['iy'].float()], 1)), bgp, rn2p)
+    # The direct intensity loss has no template-based reference variance.
+    C = None
+    if col is not None:
+        rn2p = extract_patches((rn ** 2).float(), m['b'], m['iy'], m['ix'])
+        C = ref_var(G['phot'][g], col(torch.stack([tx - m['ix'].float(), ty - m['iy'].float()], 1)), bgp, rn2p)
     return dict(C=C, Ig=G['phot'][g], tx=tx, ty=ty, pt=o['patt'][G['fov'][g]], t0=G['t0'][g], t1=G['t1'][g], bgp=bgp,
                 rn2=rn2[:, None], bgt_px=bgt_px)

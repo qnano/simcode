@@ -16,7 +16,7 @@ import numpy as np, torch
 from simcode import config
 from simcode.layers.blocks import extract_patches
 from simcode.simulate.targets import candidate_count, interior
-from simcode.emitter.model import EmitterNetDense, EmitterNetDenseDet, detector_maps, shared_features, own_stamp, PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
+from simcode.emitter.model import uses_psf, EmitterNetDense, EmitterNetDenseDet, detector_maps, shared_features, own_stamp, PSFCol, NBR_PMIN, nbr_map, nbr_patches, nll_joint, mod_slope
 
 dev = 'cuda'
 HOLD = os.path.join('simcode_out', 'emitter_heldout', 'heldout4.pt')      # default file of set 4 (stage 'prep' output; not shipped: 0.2-0.3 GB)
@@ -158,7 +158,8 @@ def _heldout_outputs(head, D, chunk, detector=None):
                 b, iy, ix, p = (group[k][pos:stop].to(dev) for k in ('b', 'iy', 'ix', 'p'))
                 off = D['off'][sl].to(dev)
                 st = own_stamp(off, p, iy, ix, *frames.shape[-2:])
-                yield sl, head(head.gather(features, b, iy, ix), D['pt'][sl].to(dev).float(), off, st, D['psf'][sl].to(dev))
+                psf = D['psf'][sl].to(dev) if uses_psf(head) else None
+                yield sl, head(head.gather(features, b, iy, ix), D['pt'][sl].to(dev).float(), off, st, psf)
             start += len(group['b'])
     else:
         for pos in range(0, len(D['Ig']), chunk):
@@ -179,12 +180,14 @@ def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False, detector=None)
     was = head.training; head.eval()
     R = {}
     for sc, D in H.items():
-        outs = {k: [] for k in ('I', 'Ilin', 'Sn', 'px', 'py', 'sp', 'nll')}
+        outs = {k: [] for k in ('I', 'Sn', 'px', 'py', 'sp', 'nll')}
         for sl, o in _heldout_outputs(head, D, chunk, detector):
             zp = torch.stack([D['tx'][sl].to(dev) - D['x'][sl].to(dev) - o['dxy'][:, 0], D['ty'][sl].to(dev) - D['y'][sl].to(dev) - o['dxy'][:, 1]], 1) / o['lsxy'].exp()
             nll, _ = nll_joint(D['Ig'][sl].to(dev), o['I'].float(), o['L'].float(), o['C'].float(), zp)   # given the prior error
             Lf, Cf = o['L'].float(), o['C'].float()
-            outs['I'].append(o['I'].float()); outs['Ilin'].append(o['I_lin'].float()); outs['Sn'].append(Lf @ Lf.transpose(1, 2) + Cf @ Cf.transpose(1, 2))
+            outs['I'].append(o['I'].float()); outs['Sn'].append(Lf @ Lf.transpose(1, 2) + Cf @ Cf.transpose(1, 2))
+            if 'I_lin' in o:
+                outs.setdefault('Ilin', []).append(o['I_lin'].float())
             outs['px'].append(D['x'][sl].to(dev) + o['dxy'][:, 0]); outs['py'].append(D['y'][sl].to(dev) + o['dxy'][:, 1])
             outs['sp'].append(o['lsxy'].exp()); outs['nll'].append(nll)
         A = {k: torch.cat(v) for k, v in outs.items()}
@@ -206,10 +209,11 @@ def eval_hold(head, H, chunk=4096, band=(500, 5000), extra=False, detector=None)
             if m.sum() < 30: continue
             mo = m & on
             r = dict(n=int(m.sum()), nll_I=float(A['nll'][m].mean()), slope=mod_slope(A['I'][m], Ig[m]),
-                     ilin_ratio=float((A['Ilin'][m].sum(1) / Ig[m].sum(1)).median()),
-                     dI_rel=float(((A['I'][m] - A['Ilin'][m]).abs().sum(1) / Ig[m].sum(1)).median()),
                      prior_rmse=float(ep[m].pow(2).mean().sqrt()), prior_zrms=float(ez[m].pow(2).mean().sqrt()),
                      prior_z3=float((ez[m].abs() > 3).any(1).float().mean()))
+            if 'Ilin' in A:
+                r['ilin_ratio'] = float((A['Ilin'][m].sum(1) / Ig[m].sum(1)).median())
+                r['dI_rel'] = float(((A['I'][m] - A['Ilin'][m]).abs().sum(1) / Ig[m].sum(1)).median())
             if mo.sum() >= 30:
                 b = mod_slope(A['I'][mo], Ig[mo])
                 I = A['I'][mo]; Ic = I.mean(1, keepdim=True) + (I - I.mean(1, keepdim=True)) / max(b, 0.3)

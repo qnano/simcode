@@ -36,7 +36,7 @@ class Pass2Front:
         from simcode.simulate.simulator import Simulator
         self.detector, _ = DM.load(detector)
         self.emitter = EM.load(emitter)      # a pattern-free (pass-1) network also works (detector-only pass 2)
-        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev))
+        self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev)) if EM.uses_psf(self.emitter) else None
         self.dev = dev
 
     @torch.no_grad()

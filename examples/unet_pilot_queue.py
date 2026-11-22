@@ -1,4 +1,6 @@
-"""Run from the U-Net checkout in P1's Python environment: python -m examples.unet_pilot_queue."""
+"""Run from the U-Net checkout in P1's Python environment: python -m examples.unet_pilot_queue.
+UNET_PILOT_ARMS selects a comma-separated subset (default: U2C,U2T,U1C,U2F).
+"""
 import csv
 import json
 import os
@@ -13,7 +15,29 @@ from simcode.emitter.heldout import default_path
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 OUTPUT = REPO / 'out/unet_pilot'
-ARMS = [('U2C', 'unet2', 64, 3), ('U2T', 'unet2', 16, 0), ('U1C', 'unet1', 64, 3)]
+ARMS = [('U2C', 'unet2', 64, 3, 'psf'), ('U2T', 'unet2', 16, 0, 'psf'),
+        ('U1C', 'unet1', 64, 3, 'psf'), ('U2F', 'unet2', 64, 3, 'free')]
+
+
+def selected_arms():
+    selection = os.environ.get('UNET_PILOT_ARMS')
+    if selection is None:
+        return ARMS
+    names = {s.strip() for s in selection.split(',')}
+    unknown = names - {arm[0] for arm in ARMS}
+    if unknown:
+        raise ValueError(f'Unknown arm in UNET_PILOT_ARMS: {sorted(unknown)}')
+    return [arm for arm in ARMS if arm[0] in names]
+
+
+def running_arm(pid):
+    """Both queues redirect stdout to the arm log, even when setproctitle replaces argv."""
+    try:
+        log = Path(os.readlink(f'/proc/{pid}/fd/1'))
+    except OSError:
+        return None
+    if log.name == 'train.log' and log.parent.parent == OUTPUT.resolve() and log.parent.name in {arm[0] for arm in ARMS}:
+        return log.parent.name
 
 
 def query(table, fields):
@@ -29,8 +53,8 @@ def main():
         raise ValueError(f'Expected a seeded dense pass-1 recipe in {path}')
     if not reference.get('hold'):
         reference['hold'] = default_path(4, windows=True, halo=16)
-    pending = [(arm, train_command(reference, arm, width, depth, output=OUTPUT, trunk=trunk))
-               for arm, trunk, width, depth in ARMS]
+    pending = [(arm, train_command(reference, arm, width, depth, output=OUTPUT, trunk=trunk, readout=readout))
+               for arm, trunk, width, depth, readout in selected_arms()]
     OUTPUT.mkdir(parents=True, exist_ok=True)
     for arm, _ in pending:
         if (OUTPUT / arm).exists():
@@ -53,17 +77,21 @@ def main():
                        if idx in allowed]
             if {idx for idx, _, _ in devices} != allowed:
                 raise ValueError(f'Unknown GPU in HEAD_PILOT_GPUS={sorted(allowed)}')
-            clients = query('compute-apps', 'gpu_uuid,pid,used_gpu_memory')
+            uuids = {uuid for _, uuid, _ in devices}
+            clients = [(u, int(pid), mib) for u, pid, mib in query('compute-apps', 'gpu_uuid,pid,used_gpu_memory')
+                       if u in uuids]
+            arms = {pid: jobs[pid][1] if pid in jobs else running_arm(pid) for _, pid, _ in clients}
             # U2C has both the frame encoder and the large head. Measure its footprint through
             # its first evaluation/checkpoint before placing a second trainer on the same card.
             for _, pid, mib in clients:
-                if int(pid) in jobs and jobs[int(pid)][1] == 'U2C' and mib.isdigit():
+                if arms[pid] == 'U2C' and mib.isdigit():
                     peak = max(peak, int(mib))
             measured = peak and (OUTPUT / 'U2C/ckpt_1000.pt').is_file()
-            resident = {int(pid): int(mib) for _, pid, mib in clients if mib.isdigit()}
+            resident = {pid: int(mib) for _, pid, mib in clients if mib.isdigit()}
             slots = []
             for idx, uuid, free in devices:
-                active = [pid for pid, (_, _, u) in jobs.items() if u == uuid]
+                active = {pid for pid, (_, _, u) in jobs.items() if u == uuid}
+                active.update(pid for u, pid, _ in clients if u == uuid and arms[pid])
                 busy = any(u == uuid for u, _, _ in clients)
                 # A just-started process may have allocated little or no GPU memory yet.
                 reserve = sum(max(0, peak - resident.get(pid, 0)) for pid in active)

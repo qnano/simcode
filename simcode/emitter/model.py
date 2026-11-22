@@ -5,6 +5,7 @@ across candidates of a window. EmitterNetDenseFrame also shares frame features a
 EmitterNetDenseDet reuses the frozen detector classifier's input once per window.
 The dense trunk can also use one window U-Net (unet1), or a cached photon-only frame U-Net
 followed by an ordered window U-Net (unet2). Both return the same projected stamp store.
+Dense heads with readout='free' predict signed intensities directly at 1000 photons per MLP unit.
 In each architecture the pass-2 network adds illumination inputs.
 
 Per candidate (detector point, detector/select.py), on a 21 x 21 x T patch at the candidate pixel. NO pixel fit:
@@ -35,6 +36,7 @@ from simcode.util.legacy_names import EMITTER_ARCH_TAGS
 dev = 'cuda'
 PP = 21                 # patch size (px)
 ARCH = 'emitter_net'    # architecture tag of the checkpoints of this network (training args 'arch')
+FREE_PHOTON_SCALE = 1000.0  # photons per unit of the direct per-frame MLP output
 NBR_PMIN = 0.2          # candidates in the neighbour splat (= the gate detection threshold THR0)
 SIG_SPLAT = 0.5
 OFFS = torch.arange(-3, 4)
@@ -96,6 +98,7 @@ class EmitterNet(nn.Module):
     C z_p, z_p = e_p / (sx, sy). The NLL factorizes into the x, y prior NLL + the conditional intensity NLL (nll_joint). A
     checkpoint without these rows loads with zero rows (pad_out): C = 0 = the independent prior / intensity model it was trained
     with. z | x, y as above."""
+    readout_mode = 'psf'
     NZ = 4      # appended z outputs
     NC = 12     # appended joint-covariance outputs (C, T x 2, row-major) of the 6-frame networks (instances: self.NC = 2 T)
 
@@ -190,26 +193,33 @@ class EmitterNet(nn.Module):
         D = d * w0.amax((1, 2), keepdim=True)[:, None]                         # [n,T,P,P] in units of the template peak
         D = D - ((D * g[:, None]).sum((2, 3), keepdim=True) / gg[:, None]) * g[:, None]
         wt = w[:, None] + D
-        nt = T * (T + 1) // 2
-        k = T + nt + 4
-        bg = b0 + q[:, k:k + T] * (b0.abs() + 1).sqrt()
+        bg = _predicted_bg(q, b0)
         Ilin = (wt.reshape(n, T, -1) * (flat - bg[..., None])).sum(-1)
         return _emitter_outputs(self, pt, q, bg, Ilin, w, wt)
 
 
-def _emitter_outputs(net, pt, q, bg, Ilin, w, wt):
-    """Common fp32 output parameterization after photon integration (patch and dense emitters)."""
+def _predicted_bg(q, b0):
+    T = b0.shape[1]
+    k = T + T * (T + 1) // 2 + 4
+    return b0 + q[:, k:k + T] * (b0.abs() + 1).sqrt()
+
+
+def _emitter_outputs(net, pt, q, bg, Ilin=None, w=None, wt=None):
+    """Common fp32 covariance and priors. Free readout predicts signed photons directly."""
     n, T = pt.shape[:2]
     nt = T * (T + 1) // 2
     k = T + nt + 4
-    c = (Ilin.clamp(min=0).sum(1, keepdim=True) / T + bg.clamp(min=0).mean(1, keepdim=True) * 9).sqrt().clamp(min=3.0)
     dI = q[:, :T]
+    signal = FREE_PHOTON_SCALE * dI if Ilin is None else Ilin
+    variance = signal.clamp(min=0).sum(1, keepdim=True) / T + bg.clamp(min=0).mean(1, keepdim=True) * 9
+    # Floor before sqrt in the free branch so the zero-initialized direct prediction has a finite gradient at zero bg.
+    c = variance.clamp(min=9.).sqrt() if Ilin is None else variance.sqrt().clamp(min=3.0)
     ld = q[:, T:2 * T]; od = q[:, 2 * T:T + nt]
     L = torch.zeros(n, T, T, device=pt.device)
     ar, t0, t1 = net._diag_idx(pt.device)
     L[:, ar, ar] = c * torch.exp(ld.clamp(-4, 4)) * 1.5
     L[:, t0, t1] = c * od
-    I = Ilin + c * dI
+    I = signal if Ilin is None else Ilin + c * dI
     dxy = 0.5 * torch.tanh(q[:, T + nt:T + nt + 2])
     lsxy = -4.5 + 5.0 * torch.sigmoid(q[:, T + nt + 2:T + nt + 4])
     qz = q[:, k + T:k + T + net.NZ]
@@ -217,7 +227,10 @@ def _emitter_outputs(net, pt, q, bg, Ilin, w, wt):
     lsz = -4.0 + 5.5 * torch.sigmoid(qz[:, 1])                      # log sd of z | x, y (px): 0.018 .. 4.5 px
     bz = qz[:, 2:4].clamp(-5.0, 5.0)                                # dz / dx, dz / dy of z | x, y
     Cj = c[:, :, None] * q[:, k + T + net.NZ:k + T + net.NZ + net.NC].reshape(n, T, 2)      # joint covariance block C
-    return dict(I=I, L=L, C=Cj, dxy=dxy, lsxy=lsxy, bg=bg, I_lin=Ilin, w=w, wt=wt, dI=dI, z=z, lsz=lsz, bz=bz)
+    out = dict(I=I, L=L, C=Cj, dxy=dxy, lsxy=lsxy, bg=bg, I_lin=Ilin, w=w, wt=wt, dI=dI, z=z, lsz=lsz, bz=bz)
+    if Ilin is None:
+        del out['I_lin'], out['w'], out['wt']
+    return out
 
 
 class DenseResBlock(nn.Module):
@@ -280,10 +293,16 @@ class EmitterNetDense(EmitterNet):
     With ch=96, head_ch=16 the convolutions and linear layers cost 2.78 G MAC/window (64x64, pass 1)
     plus 6.32 M MAC/candidate, versus 337.47 M/candidate for the patch emitter.
     """
-    def __init__(self, ch=96, head_ch=16, bf16=True, illum=False, T=6, head_blocks=0):
+    def __init__(self, ch=96, head_ch=16, bf16=True, illum=False, T=6, head_blocks=0, readout='psf'):
         if head_ch < 1 or head_blocks < 0:
             raise ValueError('head_ch must be positive and head_blocks must be nonnegative')
         super().__init__(T=T, ch=head_ch, nblk=0, bf16=bf16)
+        if readout not in ('psf', 'free'):
+            raise ValueError(f'Unknown readout {readout!r}')
+        self.readout_mode = readout
+        if readout == 'free':
+            # Construct the inherited layers in their usual order to match all shared initial weights at a given seed.
+            del self.wmap, self.dmap
         self.illum = bool(illum)
         self._init_window_layers(ch, head_ch)
         self.condition = nn.Conv2d(head_ch + 1 + self.T + 3, head_ch, 3, padding=1)
@@ -331,9 +350,13 @@ class EmitterNetDense(EmitterNet):
                        cx[..., None], cy[..., None], stamp[..., None].to(features.dtype)], -1).permute(0, 3, 1, 2)
         with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
             h = self.head_blocks(F.gelu(self.condition(x)))
-            m1, d1 = F.gelu(self.wmap[0](h)), F.gelu(self.dmap[0](h))
+            if self.readout_mode == 'psf':
+                m1, d1 = F.gelu(self.wmap[0](h)), F.gelu(self.dmap[0](h))
             sc = torch.cat([norm_photons(b0), off, torch.zeros_like(b0)], 1)
             hm = self.mlp(torch.cat([self.down(h).flatten(1), sc], 1))
+        if self.readout_mode == 'free':
+            q = self.out(hm.float())
+            return _emitter_outputs(self, pt, q, _predicted_bg(q, b0))
         if compact:
             return self.compact_readout(pt, off, psf, b0, m1, d1, hm)
         return self.readout(pt, off, psf, b0, m1, d1, hm)
@@ -343,12 +366,10 @@ class EmitterNetDense(EmitterNet):
         One small matrix contains the dot products with g and the background-subtracted frames.
         Its diagonal supplies each frame's own residual. This applies the same PSF projection as readout
         without materializing D, wt, or the pixelwise weighted-photon product."""
-        n, T, P, _ = pt.shape
         q = self.out(hm.float())
-        bg_start = T + T * (T + 1) // 2 + 4
-        bg = b0 + q[:, bg_start:bg_start + T] * (b0.abs() + 1).sqrt()
+        bg = _predicted_bg(q, b0)
         if psf is None:
-            dx, dy = self._dxy(off, P, pt.device)
+            dx, dy = self._dxy(off, pt.shape[-1], pt.device)
             g = torch.exp(-0.5 * (dx.square() + dy.square()) / 1.3 ** 2)
             g = 0.7 * g / g.sum((1, 2), keepdim=True)
         else:
@@ -380,8 +401,8 @@ class EmitterNetDenseFrame(EmitterNetDense):
     At 128x128: 233.31 M encoder MAC/frame, 336.59 M fusion MAC/window (342.88 M with illumination)
     and 6.32 M MAC/candidate. Stride three adds three new frames per window after the first.
     """
-    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, T=6, head_blocks=0):
-        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum, head_blocks=head_blocks)
+    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, T=6, head_blocks=0, readout='psf'):
+        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum, head_blocks=head_blocks, readout=readout)
 
     def _init_window_layers(self, ch, head_ch):
         self.frame_ch = max(1, ch // 2)
@@ -537,9 +558,9 @@ class EmitterNetDenseDet(EmitterNetDense):
     At 128x128 with 48 detector channels and width 16, this adds 96.21 M MAC/window in pass 1,
     plus 6.324 M MAC/candidate. Detector GroupNorm and the downsampling grid affect crop sensitivity.
     """
-    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, det_ch=48, T=6, head_blocks=0):
+    def __init__(self, ch=16, head_ch=16, bf16=True, illum=False, det_ch=48, T=6, head_blocks=0, readout='psf'):
         self.det_ch = det_ch
-        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum, head_blocks=head_blocks)
+        super().__init__(T=T, ch=ch, head_ch=head_ch, bf16=bf16, illum=illum, head_blocks=head_blocks, readout=readout)
 
     def _init_window_layers(self, ch, head_ch):
         self.cin = nn.Conv2d(self.det_ch + 2 * self.T + 3, ch, 1)
@@ -563,6 +584,10 @@ class EmitterNetDenseDet(EmitterNetDense):
         return self.feature_store(features, nbr)
 
 
+def uses_psf(net):
+    return getattr(net, 'readout_mode', 'psf') == 'psf'
+
+
 def build_emitter(args, illum):
     trunk = args.get('trunk', 'dense')
     arch = args.get('emitter_arch', 'dense' if 'trunk' in args else 'patch')
@@ -573,8 +598,10 @@ def build_emitter(args, illum):
     if trunk != 'dense' and arch != 'dense':
         raise ValueError(f'trunk {trunk!r} requires --emitter_arch dense')
     if arch == 'patch':
+        if args.get('readout', 'psf') != 'psf':
+            raise ValueError('the patch emitter requires --readout psf')
         return EmitterNet(**kw)
-    kw.update(head_ch=args.get('head_ch', 16), head_blocks=args.get('head_blocks', 0))
+    kw.update(head_ch=args.get('head_ch', 16), head_blocks=args.get('head_blocks', 0), readout=args.get('readout', 'psf'))
     if arch == 'dense_det':
         return EmitterNetDenseDet(det_ch=args.get('det_ch', 48), **kw)
     if arch == 'dense_frame':
@@ -761,7 +788,7 @@ def apply_to_candidates(net, col, frames, illum, b, iy, ix, x, y, nbr, p, featur
     + x, y (prior position, px), x_det, y_det (the detector point)"""
     off = torch.stack([x - ix.float(), y - iy.float()], 1)
     pt = extract_patches(frames, b, iy, ix)
-    psf = col(off) if col is not None else None
+    psf = col(off) if col is not None and uses_psf(net) else None
     if isinstance(net, EmitterNetDense):
         if features is None:
             features = shared_features(net, frames, nbr, illum, det_features)
