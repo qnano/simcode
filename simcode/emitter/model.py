@@ -528,12 +528,13 @@ class EmitterNetUNet1(_UNetWindow, EmitterNetDense):
 
 class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
     """Shared photon-only frame encoder, followed by a U-Net over the ordered window."""
-    def __init__(self, *, frame_ch=FRAME_CH, **kw):
+    def __init__(self, *, frame_ch=FRAME_CH, frame_unet_ch=None, **kw):
         self.frame_ch = frame_ch
+        self.frame_unet_ch = frame_unet_ch
         super().__init__(**kw)
 
     def _init_window_layers(self, widths, head_ch):
-        self.encoder = PixelUNet(2, widths, self.frame_ch)
+        self.encoder = PixelUNet(2, widths if self.frame_unet_ch is None else self.frame_unet_ch, self.frame_ch)
         self._init_context(self.T * self.frame_ch + 3, widths, head_ch)
 
     def encode_batch(self, frames, *, origin=(0, 0)):
@@ -612,7 +613,10 @@ def build_emitter(args, illum):
             if len(kw['ch']) != 3 or min(kw['ch']) < 1 or args.get('frame_ch', FRAME_CH) < 1:
                 raise ValueError('U-Net widths must be positive, with three values for --unet_ch')
             if trunk == 'unet2':
-                return EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), **kw)
+                frame_widths = args.get('frame_unet_ch')
+                if frame_widths is not None and (len(frame_widths) != 3 or min(frame_widths) < 1):
+                    raise ValueError('expected three positive widths for --frame_unet_ch')
+                return EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), frame_unet_ch=frame_widths, **kw)
             return EmitterNetUNet1(**kw)
         if trunk != 'dense':
             raise ValueError(f'Unknown trunk {trunk!r}')

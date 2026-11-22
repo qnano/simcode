@@ -33,7 +33,7 @@ import argparse, json, os, time
 import numpy as np, torch
 import torch.nn as nn
 import torch.nn.functional as F
-from simcode.util.optim import make_optimizer
+from simcode.util.optim import make_optimizer, make_scheduler, SCHEDULES
 from simcode.util.checkpoint import save as ckpt_save     # atomic checkpoint write with a disk guard
 from simcode import config
 from simcode.emitter.model import (build_emitter, UNET_CH, FRAME_CH, ARCH, PSFCol, NBR_PMIN, nbr_map, nll_joint, nll_z, pad_out,
@@ -72,12 +72,13 @@ def z_metrics(out, tx, ty, tz, ph):
 
 
 def load_for_training(ck, illum, ch=None, bf16=True, emitter_arch="patch", head_ch=16, det_ch=48, head_blocks=0,
-                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH, readout='psf'):
+                      trunk='dense', unet_ch=UNET_CH, frame_ch=FRAME_CH, readout='psf', frame_unet_ch=None):
     """network to train from checkpoint ck (2D checkpoints get the zero z rows). illum: a pass-2 network; from a pass-1
     checkpoint its illumination weights are zero (it starts exactly at that network), from a pass-2 one it continues"""
     from simcode.config import resolve
     h = build_emitter(dict(ch=ch, bf16=bf16, emitter_arch=emitter_arch, head_ch=head_ch,
-                           det_ch=det_ch, head_blocks=head_blocks, trunk=trunk, unet_ch=unet_ch, frame_ch=frame_ch, readout=readout), illum).to(dev)
+                           det_ch=det_ch, head_blocks=head_blocks, trunk=trunk, unet_ch=unet_ch, frame_ch=frame_ch,
+                           frame_unet_ch=frame_unet_ch, readout=readout), illum).to(dev)
     if not ck:
         return h
     checkpoint = torch.load(resolve(ck), map_location=dev, weights_only=False)
@@ -193,6 +194,7 @@ def parser():
     ap.add_argument('--lr', type=float, default=None)
     ap.add_argument('--pct', type=float, default=None)          # OneCycle pct_start
     ap.add_argument('--seed', type=int, default=None)
+    ap.add_argument('--data_seed', type=int, help='optional independent seed at the start of the simulated training stream')
     ap.add_argument('--eval_every', type=int, default=None)
     ap.add_argument('--log_every', type=int, default=200)
     ap.add_argument('--ckpt_every', type=int, default=None)
@@ -202,6 +204,7 @@ def parser():
     ap.add_argument('--readout', choices=('psf', 'free'), default='psf')
     ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
     ap.add_argument('--unet_ch', type=int, nargs=3, default=UNET_CH, help='full, half and quarter resolution widths')
+    ap.add_argument('--frame_unet_ch', type=int, nargs=3, help='unet2 frame encoder widths (default follows --unet_ch)')
     ap.add_argument('--frame_ch', type=int, default=FRAME_CH, help='cached features per frame for unet2')
     ap.add_argument('--head_ch', type=int, default=16, help='dense projection and candidate width')
     ap.add_argument('--head_blocks', type=int, default=0, help='candidate residual blocks after the dense conditioning conv')
@@ -216,6 +219,10 @@ def parser():
     ap.add_argument('--bnoise', default='')
     # optimizer (simcode/util/optim.py): adamw (default, wd 1e-4) | lion (wd 1e-3, betas 0.9 / 0.99; pass a smaller --lr, e.g. / 3-10)
     ap.add_argument('--opt', default='adamw', choices=('adamw', 'lion'))
+    ap.add_argument('--wd', type=float, help='override optimizer weight decay')
+    ap.add_argument('--sched', choices=SCHEDULES, default='onecycle')
+    ap.add_argument('--step_every', type=int, help='steps between learning rate reductions with --sched step')
+    ap.add_argument('--gamma', type=float, default=0.5, help='learning rate multiplier with --sched step')
     # training ranges 'lo,hi': ON-emitter density (/px^2) and mean on-time (frames); pass 2 '' = the batch defaults (g13: 3,80)
     ap.add_argument('--dens', default=None)
     ap.add_argument('--tau', default=None)
@@ -246,6 +253,10 @@ def main(argv=None):
     if a.emitter_arch is None:
         a.emitter_arch = 'patch' if a.trunk is None and a.readout == 'psf' else 'dense'
     a.trunk = a.trunk or 'dense'
+    if a.frame_unet_ch is not None and a.trunk != 'unet2':
+        raise SystemExit('--frame_unet_ch requires --trunk unet2')
+    if a.sched == 'step' and (not a.step_every or a.step_every < 1 or not 0 < a.gamma <= 1):
+        raise SystemExit('--sched step requires positive --step_every and 0 < --gamma <= 1')
     if a.trunk != 'dense' and a.emitter_arch != 'dense':
         raise SystemExit('--trunk unet1/unet2 requires a dense emitter')
     if a.halo < 0: raise SystemExit('--halo must be nonnegative')
@@ -281,7 +292,8 @@ def train_pass1(a):
     args.update(heights=gen.heights())
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, False, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
-                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, readout=a.readout)
+                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch,
+                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout)
     col = PSFCol(gen.rs['0.5nM'].sim) if a.readout == 'psf' else None
     cols = [PSFCol(r['0.5nM'].sim) for r in gen.rsm] if col is not None and getattr(gen, 'calibs', None) else None
     Hd = torch.load(a.hold, weights_only=False) if a.hold else None
@@ -289,10 +301,11 @@ def train_pass1(a):
     sc5 = Hd is not None and (os.path.basename(a.hold) == HOLD5_NAME or 'rs25p' in Hd)
     tau_r = tuple(float(v) for v in a.tau.split(','))
     dens = tuple(float(v) for v in a.dens.split(',')); med = tuple(float(v) for v in a.med.split(','))
-    opt = make_optimizer(head.parameters(), a.opt, a.lr)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
+    opt = make_optimizer(head.parameters(), a.opt, a.lr, a.wd)
+    sched = make_scheduler(opt, vars(a), a.steps)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
     t0 = time.time(); acc = {}; IS, GS = [], []
+    if a.data_seed is not None: torch.manual_seed(a.data_seed)
     for step in range(a.steps + 1):
         with torch.no_grad():
             o = gen.emitter_batch(a.batch, dens=dens, med_photons=med, pair_frac=a.pair_frac, pair_curr=True, paper=True, tau_r=tau_r,
@@ -372,7 +385,8 @@ def train_pass2(a):
         args['det_ch'] = det.head[-1].in_channels
     os.makedirs(a.out, exist_ok=True); json.dump(args, open(a.out + '/args.json', 'w'), indent=1)
     head = load_for_training(a.init, True, a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
-                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch, frame_ch=a.frame_ch, readout=a.readout)
+                             args.get('det_ch', 48), head_blocks=a.head_blocks, trunk=a.trunk, unet_ch=a.unet_ch,
+                             frame_ch=a.frame_ch, frame_unet_ch=a.frame_unet_ch, readout=a.readout)
     col = PSFCol(gen.rs['0.5nM'].sim)
     if getattr(gen, 'calibs', None): col = [PSFCol(r['0.5nM'].sim) for r in gen.rsm]    # per-calib template columns
     cols = col if a.readout == 'psf' else None
@@ -386,10 +400,11 @@ def train_pass2(a):
     if Hv1: ref['init_v1'] = eval_pattern_hold(det, head, col, Hv1, ilon, halo=a.halo)
     del det1
     json.dump(ref, open(a.out + '/eval_ref.json', 'w'), indent=1)
-    opt = make_optimizer(head.parameters(), a.opt, a.lr)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps + 1, pct_start=a.pct)
+    opt = make_optimizer(head.parameters(), a.opt, a.lr, a.wd)
+    sched = make_scheduler(opt, vars(a), a.steps)
     log = open(a.out + '/log.jsonl', 'a'); elog = open(a.out + '/eval.jsonl', 'a')
     t0 = time.time(); acc = {}; IS, GS = [], []
+    if a.data_seed is not None: torch.manual_seed(a.data_seed)
     for step in range(a.steps + 1):
         with torch.no_grad():
             o = gen.illumination_batch(a.batch, mix='paper', pair_curr=True, pert_model=a.pert_model, **psub)
