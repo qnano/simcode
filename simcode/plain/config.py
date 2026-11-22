@@ -31,9 +31,9 @@ DEFAULTS = dict(
     psf=[], psf_weights=None, pixel_nm=117.6, pixel_nm_y=None, window=3,
     camera=dict(adu_per_e=17.0, offset=400.0, rn_adu=4.5),
     sim={},
-    detector=dict(norm='group', halo=0, steps=30000, batch=16, size=64, lr=1e-3, pct=0.05, w_off=1.0, seed=0, min_on=0.5, min_phot=100.0,
+    detector=dict(nnw=True, norm='group', halo=0, steps=30000, batch=16, size=64, lr=1e-3, pct=0.05, w_off=1.0, seed=0, min_on=0.5, min_phot=100.0,
                   ckpt_every=5000, eval_every=2500, loss='focal', w_count=1.0, opt='adamw'),
-    emitter=dict(arch='patch', halo=0, steps=40000, batch=16, size=64, lr=5e-4, pct=0.05, seed=1, ch=None, w_mr=2.0, w_slope=50.0, ckpt_every=10000,
+    emitter=dict(nnw=True, dxy_range=0.5, arch='patch', halo=0, steps=40000, batch=16, size=64, lr=5e-4, pct=0.05, seed=1, ch=None, w_mr=2.0, w_slope=50.0, ckpt_every=10000,
                  eval_every=4000, opt='adamw'),
     run=dict(p_min=0.5, batch=24, k=1024, crop=None, dedupe_px=0.0),
 )
@@ -63,7 +63,7 @@ def load(path=None, **over):
         base = os.path.dirname(os.path.abspath(path))
         c['psf'] = [p if os.path.isabs(p) else os.path.join(base, p) for p in c.get('psf', [])]
     c = merge(merge(DEFAULTS, c), over)
-    if not c['psf']: raise ValueError('plain config: psf (list of plain psf.zip files) is required')
+    if not c['psf'] and not c.get('decode_challenge'): raise ValueError('plain config: psf (list of plain psf.zip files) is required')
     return c
 
 

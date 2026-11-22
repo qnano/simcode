@@ -48,11 +48,14 @@ def dedupe_rows(b, x, y, p, r):
 
 
 @torch.no_grad()
-def localize(det, head, col, win, f_idx, p_min, chunk=16384, dedupe_px=0.0, *, frame_cache=None):
+def localize(det, head, col, win, f_idx, p_min, chunk=16384, dedupe_px=0.0, *, frame_cache=None, proposal_floor=None):
     """win [B,T,H,W] photoelectrons, f_idx [B] frame of each window -> dict of numpy columns"""
     T = win.shape[1]; tc = T // 2
     dd = emodel.detector_maps(det, win, return_features=isinstance(head, emodel.EmitterNetDenseDet))
     cc, nbr, _ = plain_candidates(dd)
+    if proposal_floor is not None:
+        from simcode.detector.select import select_subpixel
+        cc = select_subpixel(dd['logit'].float(), dd['dxy'].float(), 1024, p_min=proposal_floor, radius=.7)
     kp = torch.isfinite(cc['logit']) & (torch.sigmoid(cc['logit']) >= p_min)
     b, iy, ix, x, y, lg = (cc[k][kp] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
     p = torch.sigmoid(lg.float())
@@ -119,7 +122,7 @@ def process(c, model, reader, out, frames=None, to_e=None, log=print):
             log(f'frames {s}-{e} / {f1}: {n} rows, {time.time() - t0:.0f} s')
     C = {k: np.concatenate([q[k] for q in R]) for k in R[0]}
     meta = dict(px_nm=c['pixel_nm'], **({'pixel_nm_y': c['pixel_nm_y']} if c.get('pixel_nm_y') else {}), tag='plain_smlm', kind='plain', window_context=T, model=os.path.abspath(model),
-                psf=c['psf'][0], p_min=r['p_min'], dedupe_px=float(r.get('dedupe_px') or 0.0), z_unit='px of the lateral pixel; z_um = z * pixel_nm / 1000 (PSF z: nominal stage z)',
+                psf=c['psf'][0] if c['psf'] else c['decode_challenge']['data'] + '/spline_calibration_3d_as_3dcal.mat', p_min=r['p_min'], dedupe_px=float(r.get('dedupe_px') or 0.0), z_unit='px of the lateral pixel; z_um = z * pixel_nm / 1000 (PSF z: nominal stage z)',
                 image_size=list(reader.shape), frames=[int(f0), int(f1)])
     ds = Dataset.from_columns(C, meta, window=1)
     path = os.path.join(out, 'locs_plain.hdf5')

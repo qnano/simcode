@@ -83,6 +83,31 @@ def nbr_patches(nbr, b, iy, ix, x, y, p):
 
 
 # ------------------------------------------------------------------------------------------------ network
+def lower_median(x):
+    """x.median(-1).values. CUDA's median has no deterministic implementation; sort gives the same value."""
+    if torch.are_deterministic_algorithms_enabled():
+        return x.sort(-1).values[..., (x.shape[-1] - 1) // 2]
+    return x.median(-1).values
+
+
+class RepeatableAvgPool2d(nn.AdaptiveAvgPool2d):
+    """AdaptiveAvgPool2d, whose CUDA gradient is not repeatable. In deterministic mode: the same windows as fixed weights."""
+    def forward(self, x):
+        if not torch.are_deterministic_algorithms_enabled():
+            return super().forward(x)
+        size = (self.output_size, self.output_size) if isinstance(self.output_size, int) else self.output_size
+        weights = []
+        for n, m in zip(x.shape[-2:], size):
+            w = torch.zeros(m, n, device=x.device)
+            for i in range(m):
+                a, b = i * n // m, -(-(i + 1) * n // m)
+                w[i, a:b] = 1. / (b - a)
+            weights.append(w)
+        with torch.autocast(x.device.type, enabled=False):
+            out = weights[0] @ x.float() @ weights[1].T
+        return out.to(x.dtype)
+
+
 class EmitterNet(nn.Module):
     """The emitter network (module doc); illum = True: the pass-2 network with the illumination patch inputs (cin_il).
     3D position prior (2026-11-14): x, y, z with a 3 x 3 covariance. Output layer q = [dI T | log diag L_I T | off-diag L_I |
@@ -101,6 +126,7 @@ class EmitterNet(nn.Module):
     checkpoint without these rows loads with zero rows (pad_out): C = 0 = the independent prior / intensity model it was trained
     with. z | x, y as above."""
     readout_mode = 'psf'
+    dxy_range = 0.5
     NZ = 4      # appended z outputs
     NC = 12     # appended joint-covariance outputs (C, T x 2, row-major) of the 6-frame networks (instances: self.NC = 2 T)
 
@@ -117,7 +143,7 @@ class EmitterNet(nn.Module):
         self.dmap = nn.Sequential(nn.Conv2d(ch, 32, 3, padding=1), nn.GELU(), nn.Conv2d(32, T, 1))
         nn.init.zeros_(self.dmap[-1].weight); nn.init.zeros_(self.dmap[-1].bias)
         self.down = nn.Sequential(nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(), nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(),
-                                  nn.AdaptiveAvgPool2d(4))
+                                  RepeatableAvgPool2d(4))
         nsc = 2 * T + 2
         self.mlp = nn.Sequential(nn.Linear(ch * 16 + nsc, 256), nn.GELU(), nn.Linear(256, 256), nn.GELU())
         nt = T * (T + 1) // 2
@@ -161,7 +187,7 @@ class EmitterNet(nn.Module):
         """the fp32 network input channels x [n, 2T+6, P, P] and the per-frame border median b0 [n, T]"""
         n, T, P, _ = pt.shape
         border = torch.cat([pt[:, :, 0], pt[:, :, -1], pt[:, :, 1:-1, 0], pt[:, :, 1:-1, -1]], -1)
-        b0 = border.median(-1).values
+        b0 = lower_median(border)
         lvl = b0.mean(1)[:, None, None, None]
         dx, dy = self._dxy(off, P, pt.device)
         cx = dx.expand(n, P, P) / (P // 2); cy = dy.expand(n, P, P) / (P // 2)
@@ -232,7 +258,10 @@ def _emitter_outputs(net, pt, q, bg, Ilin=None, w=None, wt=None):
         L[:, t0, t1] = c * od
         I = Ilin + c * dI
         Cj = c[:, :, None] * raw_C
-    dxy = 0.5 * torch.tanh(q[:, T + nt:T + nt + 2])
+    raw_xy = q[:, T + nt:T + nt + 2]
+    if net.dxy_range != 0.5:
+        raw_xy = raw_xy * (0.5 / net.dxy_range)
+    dxy = net.dxy_range * torch.tanh(raw_xy)
     lsxy = -4.5 + 5.0 * torch.sigmoid(q[:, T + nt + 2:T + nt + 4])
     qz = q[:, k + T:k + T + net.NZ]
     z = qz[:, 0]                                                    # px, relative to the calibration's focal plane
@@ -361,7 +390,7 @@ class EmitterNetDense(EmitterNet):
             width = self.condition.out_channels + 1
             features, frame_features = features[:, :width], features[:, width:]
         border = torch.cat([pt[:, :, 0], pt[:, :, -1], pt[:, :, 1:-1, 0], pt[:, :, 1:-1, -1]], -1)
-        b0 = border.median(-1).values
+        b0 = lower_median(border)
         lin = (pt - b0.mean(1)[:, None, None, None]) / 100.
         dx, dy = self._dxy(off, P, pt.device)
         cx = (dx / (P // 2)).to(features.dtype).expand(n, P, P)
@@ -667,9 +696,12 @@ def uses_psf(net):
     return getattr(net, 'readout_mode', 'psf') == 'psf'
 
 
-def build_emitter(args, illum):
+def build_emitter(args, illum, *, with_aux=True):
     net = _build_emitter(args, illum)
-    if args.get('aux_mix', 0):
+    net.dxy_range = float(args.get('dxy_range', 0.5))
+    if not math.isfinite(net.dxy_range) or net.dxy_range <= 0:
+        raise ValueError('dxy_range must be finite and positive')
+    if with_aux and args.get('aux_mix', 0):
         if not isinstance(net, EmitterNetDense):
             raise ValueError('--aux_mix requires a dense emitter')
         with torch.random.fork_rng(devices=[]):
@@ -718,7 +750,15 @@ def _build_emitter(args, illum):
                 frame_widths = args.get('frame_unet_ch')
                 if frame_widths is not None and (len(frame_widths) != 3 or min(frame_widths) < 1):
                     raise ValueError('expected three positive widths for --frame_unet_ch')
-                return EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), frame_unet_ch=frame_widths, plain=args.get('plain', False), **kw)
+                model = EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), frame_unet_ch=frame_widths, plain=args.get('plain', False), **kw)
+                if free and ('free_photon_limit' in args or 'free_photon_start' in args):
+                    limit = float(args.get('free_photon_limit', model.free_photon_limit.item()))
+                    start = float(args.get('free_photon_start', 680. if args.get('plain') else 90.))
+                    if not 0 < start < limit or not math.isfinite(limit):
+                        raise ValueError('free photon scaling requires 0 < start < finite limit')
+                    model.free_photon_limit.fill_(limit)
+                    model.free_mean_bias.fill_(math.log(start / (limit - start)))
+                return model
             return EmitterNetUNet1(**kw)
         if trunk != 'dense':
             raise ValueError(f'Unknown trunk {trunk!r}')
@@ -936,7 +976,7 @@ def load(ck):
         return fourpi.load(resolve(ck))[0]
     if EMITTER_ARCH_TAGS.get(a.get('arch', ARCH), a.get('arch', ARCH)) != ARCH:
         raise ValueError(f"{ck}: emitter network arch {a.get('arch')!r} is not supported (only the neighbour-aware {ARCH!r} network)")
-    net = _build_emitter(a, is_pass2(c['model'])).to(dev)
+    net = build_emitter(a, is_pass2(c['model']), with_aux=False).to(dev)
     if isinstance(net, EmitterNetDenseDet):
         net.detector_checkpoint = a.get('detector')
     net.z3d = is_3d(c['model'], net.T)
