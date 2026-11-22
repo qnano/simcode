@@ -21,6 +21,7 @@ Training / test simulator of the plain-SMLM mode (no illumination pattern; const
 Ground truth gt: fov, x, y (px, pixel-centre convention), z (um), bright, t0, t1, onf [N,T], phot [N,T] (actual photons).
 API: PlainSim(psfs, weights, H, W, T, **ranges).scene(nb, **overrides) -> dict(frames [nb,T,H,W] e-, bg [nb,T,H,W], gt, nb, rn)
 """
+from simcode.util.repeatable import cumsum, multinomial
 import math
 import torch
 import torch.nn.functional as F
@@ -88,9 +89,9 @@ class PlainSim:
         p0 = torch.stack([-margin + (W + 2 * margin) * torch.rand(nb, nfil, device=dev),
                           -margin + (H + 2 * margin) * torch.rand(nb, nfil, device=dev)], -1)
         th0 = torch.rand(nb, nfil, device=dev) * 2 * math.pi
-        dth = torch.cumsum(torch.randn(nb, nfil, ns, device=dev) * 0.12, -1) + th0[..., None]
+        dth = cumsum(torch.randn(nb, nfil, ns, device=dev) * 0.12, -1) + th0[..., None]
         d = torch.stack([torch.cos(dth), torch.sin(dth)], -1) * (L / ns)
-        pts = p0[..., None, :] + torch.cumsum(d, -2) - L / 2 * torch.stack([torch.cos(th0), torch.sin(th0)], -1)[..., None, :]
+        pts = p0[..., None, :] + cumsum(d, -2) - L / 2 * torch.stack([torch.cos(th0), torch.sin(th0)], -1)[..., None, :]
         N = len(fov)
         fi = torch.randint(0, nfil, (N,), device=dev); s = torch.rand(N, device=dev) * (ns - 1)
         si = s.floor().long(); fr = (s - si)[:, None]
@@ -150,7 +151,7 @@ class PlainSim:
         img = torch.zeros(nb, T, H + 2 * (margin + hr) + 2, W + 2 * (margin + hr) + 2, device=dev)
         if N:
             pos = torch.stack([x - torch.round(x), y - torch.round(y), z], 1)
-            grp = torch.multinomial(self.w, N, replacement=True) if len(self.bank) > 1 else torch.zeros(N, dtype=torch.long, device=dev)
+            grp = multinomial(self.w, N) if len(self.bank) > 1 else torch.zeros(N, dtype=torch.long, device=dev)
             psf = torch.zeros(N, R, R, device=dev)
             with torch.no_grad():
                 for gi, pm in enumerate(self.bank):

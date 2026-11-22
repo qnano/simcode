@@ -46,6 +46,7 @@ FOV, measured on the real movies (archive-2026-11-15:analysis/evalproto/envmap.p
 geometric mean 1 over the 5-115 px crop (multiply emitter brightness by it); env_bg = fraction of the static bg that follows
 the envelope (background(): st x (1 - env_bg + env_bg En), En = envelope normalized to mean 1 over the crop; FOV-mean bg kept).
 """
+from simcode.util.repeatable import cumsum, multinomial
 import json, math
 import numpy as np, torch
 from simcode.simulate.simulator import Simulator
@@ -262,9 +263,9 @@ class AcquisitionSim:
             nfil = max(1, int(round(p.get('fil_density', 0.22) * (W + 2 * margin) * (H + 2 * margin) / L)))
             p0 = torch.stack([-margin + (W + 2 * margin) * g(nb, nfil), -margin + (H + 2 * margin) * g(nb, nfil)], -1)
             th0 = g(nb, nfil) * 2 * math.pi
-            dth = torch.cumsum(torch.randn(nb, nfil, ns, device=dev) * 0.12, -1) + th0[..., None]
+            dth = cumsum(torch.randn(nb, nfil, ns, device=dev) * 0.12, -1) + th0[..., None]
             step = L / ns
-            pts = p0[..., None, :] + torch.cumsum(torch.stack([torch.cos(dth), torch.sin(dth)], -1) * step, -2) - L / 2 * torch.stack([torch.cos(th0), torch.sin(th0)], -1)[..., None, :]
+            pts = p0[..., None, :] + cumsum(torch.stack([torch.cos(dth), torch.sin(dth)], -1) * step, -2) - L / 2 * torch.stack([torch.cos(th0), torch.sin(th0)], -1)[..., None, :]
             if fil_pts_in is not None:
                 pts = fil_pts_in.to(dev); nfil = pts.shape[1]; ns = pts.shape[2]
             fi = torch.randint(0, nfil, (N,), device=dev); s = g(N) * (ns - 1)
@@ -370,11 +371,11 @@ class AcquisitionSim:
         else:
             sa = torch.full((M,), -1e9, device=dev); sb = torch.full((M,), 1e9, device=dev)
         # per-FOV weighted site draw (cumulative weights, offset by the FOV's first site), rejection on activity at t0
-        first = torch.cumsum(n_s, 0) - n_s
+        first = cumsum(n_s, 0) - n_s
         cw = torch.zeros(M, device=dev)
         for b in range(nb):
             a_, c_ = int(first[b]), int(first[b] + n_s[b])
-            cw[a_:c_] = torch.cumsum(w[a_:c_], 0) / w[a_:c_].sum()
+            cw[a_:c_] = cumsum(w[a_:c_], 0) / w[a_:c_].sum()
         site = torch.full((N,), -1, dtype=torch.long, device=dev)
         t0c = t0.clamp(0, T)
         for it in range(200):
@@ -430,7 +431,7 @@ class AcquisitionSim:
         rg = rg / rg.mean(1, keepdim=True)
         T = steps.shape[1]; ar = torch.arange(T, device=dev)
         pr = torch.tensor(G['order'], device=dev, dtype=torch.float32)
-        mode = torch.multinomial(pr / pr.sum(), nb, replacement=True)                            # 0 cycle, 1 perm, 2 inter
+        mode = multinomial(pr / pr.sum(), nb)                            # 0 cycle, 1 perm, 2 inter
         roll = torch.randint(0, 6, (nb, 1), device=dev)
         s_cyc = (roll + ar[None]) % 6
         s_perm = torch.argsort(g(nb, 6), 1)[:, :T]
@@ -464,9 +465,9 @@ class AcquisitionSim:
         angle = steps // 3
         kk = k[torch.arange(nb, device=dev)[:, None], angle]                                    # [nb,T,2]
         if gen:   # drift 0.25 nm / frame converted with each frame's own |k| (not the fixed 2.07 px pitch)
-            eps = torch.cumsum(torch.randn(nb, T, device=dev), 1) * (0.25 / PX_NM) * kk.norm(dim=-1)
+            eps = cumsum(torch.randn(nb, T, device=dev), 1) * (0.25 / PX_NM) * kk.norm(dim=-1)
         else:
-            eps = torch.cumsum(torch.randn(nb, T, device=dev), 1) * (0.25 / PX_NM * 2 * math.pi / 2.07)   # drift (rad)
+            eps = cumsum(torch.randn(nb, T, device=dev), 1) * (0.25 / PX_NM * 2 * math.pi / 2.07)   # drift (rad)
         ph = phi.gather(1, steps) + eps; mm = m.gather(1, steps); rr = rel.gather(1, steps)
         patt = torch.stack([kk[..., 0], kk[..., 1], ph, mm, rr], -1)                             # [nb,T,5]
         # estimate errors

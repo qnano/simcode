@@ -92,5 +92,48 @@ localization set per frame t). The position is the emitter network's position pr
   -> `<dir>/locs_plain.hdf5` (`Dataset.load`; one row per localization and frame, `n_frames` 1; fields pos (x, y, z px,
   z in px of the lateral pixel), crlb (sx, sy, sz), cov, photons (frame t), sphot, intensities (the 3 window frames), bg,
   score (detector p)).
-- **Pipeline**: acquisition config `setup: plain` with a `plain` section (stages train, process, report;
+- **Pipeline**: acquisition config `setup: plain` with a `plain` section (stages psf, train, process, report;
   `plain.model` = an existing model folder skips training): `python -m simcode.pipeline <config>`.
+
+### Training from an acquisition
+
+```sh
+python -m simcode.pipeline simcode/pipeline/configs/tubulin_a647_3d.py --data <TIFF-folder> --work <work-folder>
+python -m simcode.pipeline simcode/pipeline/configs/1809_2.yaml
+```
+
+Append `--show` to inspect a resolved recipe. The Tubulin config expects the real TIFF stacks and
+`<work-folder>/psf/tub3d_bead.psf.zip`. It trains on bead-PSF simulations and localizes the central frame
+of each three-frame movie window. The 1809 config estimates the PSF, trains both six-frame passes, fits
+the solve calibrations and localizes the movie with the new networks. Edit the acquisition paths for
+your installation. Set `psf.file` to supply an existing calibration (for widefield, a SIM calibration
+with its camera and pattern). For a plain acquisition with raw
+beads, supply `beads.stacks` and the instrument optics instead.
+
+Both set-ups use the same detector and emitter objectives. Set their options in the acquisition's `train` section.
+
+- `deterministic` enables strict deterministic PyTorch operations. `nnw: false` gives equal weights
+  to matched labels in either pass. `all_labels: true` includes faint detector proposals (p ≥ 0.02),
+  matches remaining labels within `dxy_range` and seeds a training row for each remaining label.
+  The emitter log records the label, second-pass and seeded counts. Labels use each source's photon and on-time cuts. The plain source tests the centre frame and the
+  pattern source tests the window. The candidate-mixture objective has its own assignment rule.
+- `derive_scaling` sets the initial z uncertainty to the standard deviation of a uniform distribution
+  over the training range and its maximum to three times the largest absolute z in network pixels.
+  The free readout starts at the median positive per-frame photon label and uses a limit of 1.2 times
+  the largest positive label in 64 independently seeded sample windows. Set `frame_ch`, `unet_ch`
+  and `frame_unet_ch` to configure the free readout. The widefield solve requires the joint covariance
+  provided by the PSF readout.
+- `grad_steps: [1, 10]` records per-channel gradient maxima, zero-channel indices and the fraction of
+  zero gradients in the stage's `log.jsonl`. Steps are zero-based.
+- New networks start from scratch. Supply `train.init.detector` or `train.init.emitter` for an explicit
+  initialization. `train.continue_stages: true` selects the historical sequence of widefield continuations.
+  Full training requires a clean Git tree. A completed stage can be reused when its recorded code,
+  config, environment, input hashes and checkpoint match. Find the acquisition record and individual
+  stage records in `train/provenance.json`. Use `--quick` for a pipeline smoke test.
+
+Set `train.export_scenes` to a directory to give another interpreter the exact batches consumed by each
+trainer. Under each stage, `stream.json` gives the completed batch count. Read numbered packets in order
+with `numpy.load(path, allow_pickle=False)`. Each packet contains `frames` and `bg` in photoelectrons,
+the original `gt_*` arrays (including `gt_fov`, `gt_phot` and `gt_z` in µm), the supervised
+`gt_label` mask, `gt_z_px` in network pixels, zero-based `target_frames`, and the illumination input
+when used. A baseline can consume these packets without importing SIMCODE or recreating its RNG state.

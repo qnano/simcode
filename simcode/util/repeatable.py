@@ -17,3 +17,18 @@ def upsample_bilinear2(x):
         after = torch.cat((out.narrow(dim, 1, n - 1), out.narrow(dim, n - 1, 1)), dim)
         out = torch.stack((.75 * out + .25 * before, .75 * out + .25 * after), dim + 1).flatten(dim, dim + 1)
     return out.to(x.dtype).contiguous(memory_format=torch.channels_last if last else torch.contiguous_format)
+
+
+def _strict_cuda(x):
+    return x.is_cuda and torch.are_deterministic_algorithms_enabled() and not torch.is_deterministic_algorithms_warn_only_enabled()
+
+
+def cumsum(x, dim):
+    """CUDA has no strict deterministic floating-point prefix sum on supported PyTorch versions."""
+    return torch.cumsum(x.cpu(), dim).to(x.device) if x.is_floating_point() and _strict_cuda(x) else torch.cumsum(x, dim)
+
+
+def multinomial(weights, n):
+    """Sampling with replacement also uses a floating-point prefix sum on CUDA."""
+    device_weights = weights.cpu() if _strict_cuda(weights) else weights
+    return torch.multinomial(device_weights, n, replacement=True).to(weights.device)

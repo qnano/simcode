@@ -122,7 +122,7 @@ def process(c, model, reader, out, frames=None, to_e=None, log=print):
             log(f'frames {s}-{e} / {f1}: {n} rows, {time.time() - t0:.0f} s')
     C = {k: np.concatenate([q[k] for q in R]) for k in R[0]}
     meta = dict(px_nm=c['pixel_nm'], **({'pixel_nm_y': c['pixel_nm_y']} if c.get('pixel_nm_y') else {}), tag='plain_smlm', kind='plain', window_context=T, model=os.path.abspath(model),
-                psf=c['psf'][0] if c['psf'] else c['decode_challenge']['data'] + '/spline_calibration_3d_as_3dcal.mat', p_min=r['p_min'], dedupe_px=float(r.get('dedupe_px') or 0.0), z_unit='px of the lateral pixel; z_um = z * pixel_nm / 1000 (PSF z: nominal stage z)',
+                psf=c['psf'][0], p_min=r['p_min'], dedupe_px=float(r.get('dedupe_px') or 0.0), z_unit='px of the lateral pixel; z_um = z * pixel_nm / 1000 (PSF z: nominal stage z)',
                 image_size=list(reader.shape), frames=[int(f0), int(f1)])
     ds = Dataset.from_columns(C, meta, window=1)
     path = os.path.join(out, 'locs_plain.hdf5')

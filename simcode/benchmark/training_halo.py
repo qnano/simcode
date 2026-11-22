@@ -34,7 +34,7 @@ def fixture(path):
 
 def measure(a):
     with tempfile.TemporaryDirectory(dir='.') as tmp:
-        args = ['--out', tmp, '--batch', str(a.batch), '--steps', str(a.warmup+a.samples-1),
+        args = ['--smoke', '--out', tmp, '--batch', str(a.batch), '--steps', str(a.warmup+a.samples-1),
                 '--calib', a.calib, '--halo', str(a.halo), '--bnoise', '0.05:0.20,0', '--illum', '0']
         if a.arch == 'detector':
             trainer, generate = detector_train, 'detector_batch'

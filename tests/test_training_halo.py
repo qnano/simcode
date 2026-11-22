@@ -23,9 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = '7d37a16'
 
 
-def legacy(name):
+def legacy(name, revision=BASE):
     file = name.replace('.', '/') + '.py'
-    cmd = ['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT), 'show', f'{BASE}:{file}']
+    cmd = ['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT), 'show', f'{revision}:{file}']
     mod = types.ModuleType(name)
     exec(compile(subprocess.check_output(cmd), file, 'exec'), mod.__dict__)
     return mod
@@ -44,7 +44,10 @@ def record(trainer, batches, folder, out, halo_args, is_detector, pass2):
     if pass2: method = 'illumination_batch'
     generate = getattr(batches, method)
     loss_name = 'loss_of' if is_detector else 'loss_terms'
-    criterion = getattr(trainer, loss_name)
+    owner = trainer
+    if hasattr(trainer, 'loop'):
+        owner = trainer.loop.losses if is_detector else trainer.loop.emitter
+    criterion = getattr(owner, loss_name)
 
     def draw(*args, **kw):
         batch = generate(*args, **kw)
@@ -66,19 +69,23 @@ def record(trainer, batches, folder, out, halo_args, is_detector, pass2):
         detector_ck = folder/('p2det.pt' if pass2 else 'det.pt')
         if pass2: args += ['--init', str(folder/'head.pt')]
         args += ['--detector', str(detector_ck), '--emitter_arch', 'dense_det', '--hold', '', '--dens', '0.004,0.018']
-    with patch.object(batches, method, draw), patch.object(trainer, loss_name, loss), \
+    if hasattr(trainer, 'loop'): args.append('--smoke')
+    with patch.object(batches, method, draw), patch.object(owner, loss_name, loss), \
          patch.object(trainer, 'make_pattern_hold', small_hold(trainer.make_pattern_hold)), \
          patch.object(config, 'DETECTOR', str(folder/'det.pt')), patch.object(config, 'EMITTER', str(folder/'head.pt')):
         trainer.main(args)
-    return samples, losses
+    state = torch.load(out/'final.pt', map_location='cpu', weights_only=False)['model']
+    import hashlib
+    digest = {k:hashlib.sha256(v.contiguous().numpy().tobytes()).hexdigest() for k,v in state.items()}
+    return samples, losses, digest
 
 
-def exact_replay():
+def exact_replay(revision=BASE):
     # Reproducible scatter accumulation and GEMMs on the same GPU. Use a fresh process so that the
     # cuBLAS workspace setting takes effect even when the test runner already initialized CUDA.
     # CUDA warns for the simulator's short cumsum even in a seeded replay. Assert bit equality below.
     torch.use_deterministic_algorithms(True, warn_only=True)
-    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+    with tempfile.TemporaryDirectory() as d:
         folder = Path(d)
         fixture(folder/'det.pt')
         det2 = detector.load_for_training(str(folder/'det.pt'), True)
@@ -90,13 +97,14 @@ def exact_replay():
                                                              'simcode.simulate.targets', 'simcode.emitter.heldout')}
             try:
                 for name in modules:
-                    sys.modules[name] = legacy(name)
-                old = legacy(trainer.__name__)
-                expected, old_losses = record(old, sys.modules['simcode.simulate.batches'].TrainingBatches,
+                    sys.modules[name] = legacy(name, revision)
+                old = legacy(trainer.__name__, revision)
+                expected, old_losses, old_state = record(old, sys.modules['simcode.simulate.batches'].TrainingBatches,
                                               folder, folder/'baseline', [], is_detector, pass2)
             finally:
                 sys.modules.update(modules)
-            actual, new_losses = record(trainer, TrainingBatches, folder, folder/'current', ['--halo', '0'], is_detector, pass2)
+            actual, new_losses, new_state = record(trainer, TrainingBatches, folder, folder/f'current-{is_detector}-{pass2}', ['--halo', '0'], is_detector, pass2)
+            assert old_state == new_state, 'checkpoint tensors differ'
             assert len(actual) == len(expected) == 3 + int(pass2)  # includes the seeded held-out batch
             assert len(old_losses) == len(new_losses) == 3
             for a, b in zip(actual, expected):
@@ -109,6 +117,10 @@ class TestTrainingHalo(unittest.TestCase):
         self.assertEqual(detector.parser().parse_args([]).halo, 0)
         self.assertEqual(emitter.parser().parse_args([]).halo, 0)
         subprocess.run([sys.executable, __file__, '--replay'], cwd=ROOT, check=True,
+                       env=dict(os.environ, CUBLAS_WORKSPACE_CONFIG=':4096:8'))
+
+    def test_master_training_exact(self):
+        subprocess.run([sys.executable, __file__, '--replay', '4f3e051'], cwd=ROOT, check=True,
                        env=dict(os.environ, CUBLAS_WORKSPACE_CONFIG=':4096:8'))
 
     def test_target_camera_coordinates(self):
@@ -127,12 +139,12 @@ class TestTrainingHalo(unittest.TestCase):
         torch.testing.assert_close(t['rn2'], expected.square().reshape(1, 1))
 
     def test_pass2_trainers(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             det, head = d/'det.pt', d/'head.pt'
             fixture(det)
             torch.save(dict(args=dict(emitter_arch='dense_det'), model=EmitterNetDenseDet().state_dict()), head)
-            common = ['--illum', '1', '--batch', '2', '--steps', '1', '--eval_every', '1', '--halo', '24',
+            common = ['--smoke', '--illum', '1', '--batch', '2', '--steps', '1', '--eval_every', '1', '--halo', '24',
                       '--calib', 'models/g13/calib_gauss1.3.psf.zip', '--lr', '0.000001']
 
             with patch.object(detector, 'make_pattern_hold', small_hold(detector.make_pattern_hold)):
@@ -148,7 +160,7 @@ class TestTrainingHalo(unittest.TestCase):
 
     def test_halo_heldout_windows(self):
         from simcode.detector.model import load
-        with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        with tempfile.TemporaryDirectory() as d:
             ck = Path(d)/'det.pt'
             fixture(ck)
             path = Path(d)/'heldout.pt'
@@ -193,6 +205,6 @@ class TestTrainingHalo(unittest.TestCase):
 
 if __name__ == '__main__':
     if '--replay' in sys.argv:
-        exact_replay()
+        exact_replay(sys.argv[2] if len(sys.argv) > 2 else BASE)
     else:
         unittest.main()

@@ -22,7 +22,7 @@ when its settings, its output files, an earlier stage's outputs or its input fil
 stops the run unless --force."""
 import argparse, glob, json, os, re, shutil, subprocess, sys, time
 # as runs/psfmatch/env.sh: triton needs the env's bin/ (ptxas) on PATH; no native-JIT kernels (set before torch is imported)
-os.environ['PATH'] = os.path.dirname(sys.executable) + ':' + os.environ.get('PATH', '')
+os.environ['PATH'] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get('PATH', '')
 os.environ.setdefault('TORCH_DISABLE_NATIVE_JIT', '1')
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 import numpy as np
@@ -71,11 +71,16 @@ class LocalizationPipeline:
         self.stages = self.setup.stages(self.c)
         if gpus is not None: self.c['gpus'] = list(gpus)
         if quick is not None: self.c['train']['quick'] = bool(quick)
+        if self.c['train']['deterministic']:
+            os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
         self.out = self.c['out']
         os.makedirs(self.out, exist_ok=True)
         link = os.path.join(REPO, 'out', 'auto', self.c['name'])
         if os.path.realpath(self.out) != os.path.realpath(link) and not os.path.lexists(link):
-            os.makedirs(os.path.dirname(link), exist_ok=True); os.symlink(os.path.abspath(self.out), link)
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            try: os.symlink(os.path.abspath(self.out), link, target_is_directory=True)
+            except OSError as e:
+                if getattr(e, 'winerror', None) != 1314: raise
         self._log = log or self._default_log
         C.dump(self.c, os.path.join(self.out, 'config_resolved.json'))
         self._record()
@@ -167,8 +172,8 @@ class LocalizationPipeline:
         return 'cuda'
 
     def env(self, gpu=None, wrap=None):
-        e = dict(os.environ, PYTHONPATH=REPO + (':' + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''))
-        e['PATH'] = os.path.dirname(sys.executable) + ':' + e.get('PATH', '')
+        e = dict(os.environ, PYTHONPATH=REPO + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''))
+        e['PATH'] = os.path.dirname(sys.executable) + os.pathsep + e.get('PATH', '')
         if gpu is not None: e['CUDA_VISIBLE_DEVICES'] = str(gpu)
         if wrap is not None: e['AUTO_WRAP'] = wrap
         return e
@@ -219,6 +224,10 @@ class LocalizationPipeline:
         if sel is not None and sel - set(self.stages):
             raise ValueError(f'stages {sorted(sel - set(self.stages))} are not stages of the {self.setup.name} set-up ({self.stages})')
         todo = [s for s in self.stages if sel is None or s in sel]
+        if 'train' in todo and self.setup.name in ('plain', 'widefield') and not (
+                self.c.get('plain', {}).get('model') or self.c['train']['model']):
+            from simcode.training.provenance import revision
+            revision(self.c['train']['quick'])
         if redo:
             self._invalidate(min((self._stage_name(r) for r in redo), key=self.stages.index), todo)
         for s in todo:
@@ -337,6 +346,11 @@ class LocalizationPipeline:
     def _input_files(self, name):
         """files outside <out> that a stage reads: the movie (stages reading it) and an existing model's files (train / process)"""
         F = {}
+        if name == 'beads' and self.c.get('beads'):
+            F.update({f'bead.{i}':p for i,p in enumerate(self.c['beads']['stacks'])})
+        if name == 'psf':
+            for i,p in enumerate(self.c.get('plain', {}).get('psf', [])): F[f'psf.{i}'] = p
+            if self.c['psf']['file']: F['psf'] = self.c['psf']['file']
         if 'movie' in STAGE_SETTINGS.get(name, []) and self.c.get('movie') and os.path.exists(self.c['movie']):
             F['movie'] = self.c['movie']
         if name in ('train', 'process') and (self.c['train']['model'] or self.c['process']['model']):
@@ -365,6 +379,11 @@ class LocalizationPipeline:
         """why a finished stage must run again ([] = up to date; None = a stage recorded before the dependency chain existed)"""
         S = self.summary(name); R = (S or {}).get('record') or {}
         if S is None: return ['not done']
+        if self.setup.name in ('plain', 'widefield'):
+            from simcode.util.runconfig import _git
+            commit = R.get('code', {}).get('git_commit')
+            if not commit or commit != _git(REPO, 'rev-parse', 'HEAD'): return ['stage commit changed or missing']
+            if 'inputs' not in R: return ['stage recipe missing']
         if 'inputs' not in R: return None
         I, why = self._inputs(name, R['inputs'].get('files')), []
         ch = sorted(k for k in set(I['settings']) | set(R['inputs']['settings']) if I['settings'].get(k) != R['inputs']['settings'].get(k))
@@ -384,11 +403,30 @@ class LocalizationPipeline:
         return why
 
     def _stage(self, name, force=False, redo=False):
+        if name == 'train':
+            from simcode.util.runconfig import locked
+            with locked(self.out, 'train', wait=False): return self._run_stage(name, force, redo)
+        return self._run_stage(name, force, redo)
+
+    def _run_stage(self, name, force, redo):
         if name not in self.stages:
             raise ValueError(f'{name!r} is not a stage of the {self.setup.name} set-up ({self.stages})')
         if redo: self._invalidate(name)
+        identity = None
+        if name == 'train' and self.setup.name in ('plain', 'widefield'):
+            from simcode.pipeline.training import training_record
+            identity = training_record(self)
+        from pathlib import Path
+        directory = Path(self.out)/name
+        manifest = directory/'provenance.json'
+        previous = json.loads(manifest.read_text()) if identity and manifest.exists() else {}
+        stages = previous.pop('stages', {})
         if self.done(name):
             why = self.stale(name)
+            if identity:
+                from simcode.training.provenance import verified_stages
+                if identity['dirty'] or previous != identity or not verified_stages(directory, stages, identity['inputs']):
+                    why = ['training provenance changed']
             if why is None or not why:
                 self.log(f'[{name}] done (summary.json exists' + (', recorded before the dependency checks' if why is None else ', up to date')
                          + '), skipped'); return self.summary(name)
@@ -398,6 +436,13 @@ class LocalizationPipeline:
             if os.path.exists(prev): shutil.rmtree(prev)
             os.replace(d, prev)
             self.log(f'[{name}] runs again: ' + '; '.join(why) + f' (previous results moved to {name}.previous)')
+        if identity:
+            if directory.exists() and any(directory.iterdir()) and (identity['dirty'] or not manifest.exists()
+                    or previous != identity):
+                from uuid import uuid4
+                directory.rename(directory.with_name(name + '.previous-' + uuid4().hex[:8]))
+            directory.mkdir(exist_ok=True)
+            atomic_json(str(manifest), identity, indent=1)
         from simcode.util.proctitle import set_title
         set_title('auto-' + name[:7])
         self.log(f'[{name}] start')
@@ -407,6 +452,11 @@ class LocalizationPipeline:
         code = {k: v for k, v in RC.code_record(dme=False).items() if k in ('version', 'git_commit', 'git_dirty', 'modified_files', 'untracked_package_files')}
         own = getattr(self.setup, 'st_' + name, None)          # a stage the set-up implements, else the pipeline's
         S = own(self) if own is not None else getattr(self, '_st_' + name)()
+        if identity:
+            stages = {p.parent.relative_to(directory).as_posix():json.loads(p.read_text())
+                      for p in directory.glob('**/provenance.json') if p != manifest}
+            atomic_json(str(manifest), dict(identity, stages=stages), indent=1)
+            S['provenance'] = str(manifest)
         S['stage'] = name; S['time_s'] = time.time() - t0; S['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
         # how the stage was calculated: code at its start, host, the config it ran with (the complete record: <out>/run_config.json)
         S['record'] = dict(started=started, finished=RC.now(), code=code, host=RC.socket.gethostname(),
@@ -533,7 +583,14 @@ class LocalizationPipeline:
         b = self.c['beads']
         if not b:
             return dict(skipped=True, note='no bead z-stacks in the config: stage d starts from zero aberrations', checks=[])
-        o, cam = self.c['optics'], self.summary('camera'); d = self.dir('beads')
+        o, cam = self.c['optics'], self.summary('camera')
+        if cam is None:
+            if self.setup.name == 'plain':
+                camera = self.c['plain']['camera']
+                cam = dict(gain=1 / camera['adu_per_e'], offset=camera['offset'])
+            else:
+                cam = dict(gain=self.c['camera']['gain_e_per_adu'], offset=self.c['camera']['offset_adu'])
+        d = self.dir('beads')
         g = self.gpu(6)
         pre = os.path.join(d, 'beads')
         args = ['-m', 'simcode.psf.beads', '--stacks', *b['stacks'], '--dz', b['dz_um'], '--sign', b['sign'],
@@ -544,13 +601,23 @@ class LocalizationPipeline:
         f = f'{pre}_sign{int(b["sign"])}'
         J = json.load(open(f + '.json'))
         Z = np.array(list(J['zernike'].values()))
-        return dict(pt=f + '.pt', json=f + '.json', zernike_rms=float(np.sqrt((Z ** 2).sum())), NA=J['NA'],
+        return dict(pt=f + '.pt', json=f + '.json', psf=f + '.psf.zip', zernike_rms=float(np.sqrt((Z ** 2).sum())), NA=J['NA'],
                     holdout_nll_per_px=J.get('heldout_nll_per_px'),
                     checks=[dict(name='|Z| < 0.15 waves', value=float(np.sqrt((Z ** 2).sum())), ok=float(np.sqrt((Z ** 2).sum())) < 0.15)])
 
     # ---- stage d: in-situ PSF
     def _st_psf(self):
         from simcode.pipeline import psf_stage
+        path = self.c['psf']['file']
+        if path:
+            from simcode import psf
+            calib = psf.read_calib(path)
+            k = (calib.get('pattern') or {}).get('k_rad_per_px')
+            if k is None:
+                raise ValueError('widefield psf.file requires a SIM calibration with camera and pattern metadata')
+            pitch = (2 * np.pi / np.linalg.norm(k, axis=1)).tolist()
+            return dict(calib=path, calib_avg=path, pattern=dict(k=k, pitch_px=pitch),
+                        fits=dict(supplied=dict(z_median=calib.get('emitter_z_median_um', .05))), checks=[])
         return psf_stage.run(self)
 
     # ---- stage e: model (trained networks + calibrations)

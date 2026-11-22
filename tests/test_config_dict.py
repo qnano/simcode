@@ -4,6 +4,7 @@ access, missing keys, merge / updated, freeze, to_dict conversions, yaml / json 
 validation of derived configs, the example configs in simcode/pipeline/configs. No GPU, no data files.
 Run: python tests/test_config_dict.py (or pytest tests/test_config_dict.py).
 """
+from pathlib import Path
 import copy, json, os, pickle, sys, tempfile
 import numpy as np
 
@@ -92,9 +93,9 @@ def test_to_dict():
     except ImportError:
         t = [1.5, 2.5]
     c = ConfigDict(a=np.arange(3), b=np.float32(2.5), n=np.int64(4), t=t, tup=(1, 2), sec=dict(m=np.eye(2), p=(np.float64(1.0),)),
-                   path=__import__('pathlib').Path('/x/y'), lst=[dict(q=(1, 2))], s={3, 1}, none=None, flag=True)
+                   path=Path('/x/y'), lst=[dict(q=(1, 2))], s={3, 1}, none=None, flag=True)
     d = c.to_dict()
-    assert d == dict(a=[0, 1, 2], b=2.5, n=4, t=[1.5, 2.5], tup=[1, 2], sec=dict(m=[[1.0, 0.0], [0.0, 1.0]], p=[1.0]), path='/x/y',
+    assert d == dict(a=[0, 1, 2], b=2.5, n=4, t=[1.5, 2.5], tup=[1, 2], sec=dict(m=[[1.0, 0.0], [0.0, 1.0]], p=[1.0]), path=str(Path('/x/y')),
                      lst=[dict(q=[1, 2])], s=[1, 3], none=None, flag=True)
     assert type(d) is dict and type(d['sec']) is dict and type(d['lst'][0]) is dict and type(d['b']) is float and type(d['n']) is int
     json.dumps(d)                                                        # plain enough for json
@@ -127,7 +128,7 @@ def test_python_loader_and_schema():
         f = os.path.join(d, 'setup.py'); open(f, 'w').write(PYFILE)
         L = load_python(f)
         assert [c.name for c in L] == ['a', 'b'] and all(isinstance(c, ConfigDict) for c in L)
-        assert L[1].movie == os.path.join(d, 'b.tif') and L[1].spots == dict(thr=5.0, maxframe=2000) and L[0].process.model == 'm1809'
+        assert os.path.normpath(L[1].movie) == os.path.join(d, 'b.tif') and L[1].spots == dict(thr=5.0, maxframe=2000) and L[0].process.model == 'm1809'
         R = AC.load_all(f)                                                # schema: defaults filled in, plain dicts
         assert [c['name'] for c in R] == ['a', 'b'] and type(R[0]) is dict and R[0]['_file'] == f
         assert R[1]['optics'] == dict(AC.DEFAULTS['optics'], pixel_um=0.065) and R[1]['spots']['thr'] == 5.0 and R[1]['spots']['roi'] == 11

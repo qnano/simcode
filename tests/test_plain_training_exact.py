@@ -13,6 +13,7 @@ from unittest.mock import patch
 import zipfile
 
 import numpy as np
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,7 +42,11 @@ def record(folder):
         step = 0
         simulate = train.PlainSim.scene
         loss_name = 'loss_of' if kind == 'detector' else 'loss_terms'
-        criterion = getattr(train, loss_name)
+        owner = train
+        if hasattr(train, 'loop'):
+            owner = train.loop.losses if kind == 'detector' else train.loop.emitter
+            c[kind]['smoke'] = True
+        criterion = getattr(owner, loss_name)
 
         def draw(sim, *args, **kwargs):
             nonlocal step
@@ -57,7 +62,7 @@ def record(folder):
             captured[f'{kind}/{step}/loss'] = result[0].detach().cpu().numpy()
             return result
 
-        with patch.object(train.PlainSim, 'scene', draw), patch.object(train, loss_name, loss), \
+        with patch.object(train.PlainSim, 'scene', draw), patch.object(owner, loss_name, loss), \
              patch.object(train, 'hold_batches', return_value=[]):
             if kind == 'detector':
                 train.train_detector(c, str(folder/kind))
@@ -68,6 +73,11 @@ def record(folder):
                 torch.save(ck, folder/'candidates.pt')
             else:
                 train.train_emitter(c, str(folder/kind), str(folder/'candidates.pt'))
+        if '--weights' in sys.argv:
+            state = torch.load(folder/kind/'final.pt', map_location='cpu', weights_only=False)['model']
+            import hashlib
+            for name, tensor in state.items():
+                captured[f'{kind}/weights/{name}'] = hashlib.sha256(tensor.contiguous().numpy().tobytes()).hexdigest()
         assert step == 2 and all(f'{kind}/{i}/loss' in captured for i in (1, 2))
     det, head = run.load_model(f"{folder/'candidates.pt'},{folder/'emitter'/'final.pt'}")
     win = torch.from_numpy(captured['emitter/1/frames'][:1, :, :16, :16]).cuda()
@@ -77,11 +87,12 @@ def record(folder):
     np.savez(folder/'capture.npz', **captured)
 
 
-def test_default_plain_training_exact():
-    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+@pytest.mark.parametrize('revision', [BASE, '4f3e051'])
+def test_default_plain_training_exact(revision):
+    with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)/'base'
         cmd = ['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT), 'archive',
-               '--format=zip', BASE, 'simcode']
+               '--format=zip', revision, 'simcode']
         with zipfile.ZipFile(io.BytesIO(subprocess.check_output(cmd))) as archive:
             archive.extractall(base)
         dumps = []
@@ -93,7 +104,7 @@ def test_default_plain_training_exact():
                 paths.append(os.environ['PLAIN_REFERENCE_TORCH_PSF'])
             paths.extend(sys.path)
             env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), CUBLAS_WORKSPACE_CONFIG=':4096:8')
-            subprocess.run([sys.executable, __file__, '--record', str(out)], env=env, cwd=code, check=True)
+            subprocess.run([sys.executable, __file__, '--record', *(['--weights'] if revision == '4f3e051' else []), str(out)], env=env, cwd=code, check=True)
             dumps.append(out/'capture.npz')
         with np.load(dumps[0]) as old, np.load(dumps[1]) as new:
             assert set(old.files) == set(new.files)
@@ -106,5 +117,5 @@ if __name__ == '__main__':
     if '--record' in sys.argv:
         record(Path(sys.argv[-1]))
     else:
-        test_default_plain_training_exact()
+        test_default_plain_training_exact(BASE)
         print('default detector and emitter batches and losses are bit-identical')

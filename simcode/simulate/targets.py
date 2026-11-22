@@ -21,12 +21,19 @@ NN_W = (0.15, 0.25, 0.25, 0.35)
 
 
 # ------------------------------------------------------------------------------------------------ detector
+def label_mask(gt, height, width, min_on, min_phot, halo=0):
+    x, y = gt['x'].round(), gt['y'].round()
+    return ((x >= halo) & (x < width-halo) & (y >= halo) & (y < height-halo)
+            & (gt['phot'].sum(1) >= min_phot) & (gt['onf'].sum(1) >= min_on))
+
+
 def assign(gt, B, H, W, min_on=1.0, min_phot=60.0, dontcare=None):
     """-> label [B,H,W] (1 pos, 0 neg), ignore [B,H,W] bool, tidx [B,H,W] (GT index, -1), off [B,2,H,W] targets."""
+    dev = gt['x'].device
     tot = gt['phot'].sum(1); on = gt['onf'].sum(1)
     px, py = torch.round(gt['x']).long(), torch.round(gt['y']).long()
     inside = (px >= 0) & (px < W) & (py >= 0) & (py < H)
-    pos = inside & (on >= min_on) & (tot >= min_phot)
+    pos = label_mask(gt, H, W, min_on, min_phot)
     if dontcare is not None:     # e.g. the dim carpet: never a positive, its pixel is excluded from the negatives
         pos = pos & ~dontcare
     dc = inside & (on > 0) & ~pos
@@ -60,7 +67,7 @@ def assign(gt, B, H, W, min_on=1.0, min_phot=60.0, dontcare=None):
     ign = ign.reshape(B, H, W) & (tid < 0)
     yy, xx = torch.meshgrid(torch.arange(H, device=dev), torch.arange(W, device=dev), indexing='ij')
     tc = tid.clamp(min=0)
-    off = torch.stack([gt['x'][tc] - xx, gt['y'][tc] - yy], 1)
+    off = torch.stack([gt['x'][tc] - xx, gt['y'][tc] - yy], 1) if len(gt['x']) else label.new_zeros(B, 2, H, W)
     return label, ign, tid, off
 
 
@@ -124,25 +131,36 @@ def nn_weights(fov, nnd):
 
 
 # ------------------------------------------------------------------------------------------------ emitter network
-def match_gt(o, c, dev=dev, *, halo=0):
-    """one-to-one matching (< 1 px) of detector candidates to the active GT"""
+def _match_rows(cb, cx, cy, gb, gx, gy, radius, device=None):
+    """Maximum-cardinality one-to-one pairs within radius, minimum total squared distance."""
     from scipy.optimize import linear_sum_assignment
-    nb = o['frames'].shape[0]
+    device = cx.device if device is None else device
+    cb, cx, cy, gb, gx, gy = (t.cpu().numpy() for t in (cb,cx,cy,gb,gx,gy))
+    ci, gi = [], []
+    for f in np.intersect1d(cb, gb):
+        c, g = np.flatnonzero(cb == f), np.flatnonzero(gb == f)
+        d2 = (cx[c,None] - gx[g])**2 + (cy[c,None] - gy[g])**2
+        valid = d2 < radius**2
+        i,j = linear_sum_assignment(np.where(valid, d2, max(1e6, (min(d2.shape)+1)*radius**2)))
+        ok = valid[i,j]
+        if ok.any():
+            ci.append(c[i[ok]])
+            gi.append(g[j[ok]])
+    if not ci: return None
+    return tuple(torch.as_tensor(np.concatenate(v), device=device) for v in (ci, gi))
+
+
+def match_gt(o, c, dev=None, *, halo=0, min_phot=50, active_only=True):
+    """one-to-one matching (< 1 px) of detector candidates to the active GT"""
     keep = torch.isfinite(c['logit'])
     cb, cy_, cx_, xx, yy = c['b'][keep], c['iy'][keep], c['ix'][keep], c['x'][keep], c['y'][keep]
-    G = o['gt']; act = (G['onf'].sum(1) > 0) & (G['phot'].sum(1) >= 50)
+    G = o['gt']; dev = G['x'].device if dev is None else dev
+    act = G['phot'].sum(1) >= min_phot
+    if active_only: act &= G['onf'].sum(1) > 0
     gi = torch.nonzero(act)[:, 0]
-    mi, mg = [], []
-    gb, gx, gy = G['fov'][gi].cpu().numpy(), G['x'][gi].cpu().numpy(), G['y'][gi].cpu().numpy()
-    pb, px, py = cb.cpu().numpy(), xx.cpu().numpy(), yy.cpu().numpy()
-    for f in range(nb):
-        ip = np.nonzero(pb == f)[0]; ig = np.nonzero(gb == f)[0]
-        if len(ip) == 0 or len(ig) == 0: continue
-        Dm = (px[ip, None] - gx[None, ig]) ** 2 + (py[ip, None] - gy[None, ig]) ** 2
-        Cc = np.where(Dm < 1, Dm, 1e6); r_, c_ = linear_sum_assignment(Cc); ok = Cc[r_, c_] < 1
-        mi.append(ip[r_[ok]]); mg.append(ig[c_[ok]])
-    if not any(len(rows) for rows in mi): return None
-    mi = torch.tensor(np.concatenate(mi), device=dev); mg = gi[torch.tensor(np.concatenate(mg), device=dev)]
+    rows = _match_rows(cb, xx, yy, G['fov'][gi], G['x'][gi], G['y'][gi], 1., dev)
+    if rows is None: return None
+    mi, mg = rows[0], gi[rows[1]]
     if halo:
         inside = interior(xx[mi], yy[mi], o['frames'].shape[-1], halo)
         mi, mg = mi[inside], mg[inside]
@@ -173,6 +191,14 @@ def ref_var(Ig, g, bgp, rn2p):
     return 1.0 / ((g[:, None] ** 2) / mu).sum((2, 3)).clamp(min=1e-9)
 
 
+def matched_targets(o, m):
+    g, gt = m['g'], o['gt']
+    tx, ty = gt['x'][g], gt['y'][g]
+    h, w = o['frames'].shape[-2:]
+    bg = o['bg'][gt['fov'][g], :, ty.round().long().clamp(0, h-1), tx.round().long().clamp(0, w-1)]
+    return dict(Ig=gt['phot'][g], tx=tx, ty=ty, bgt_px=bg)
+
+
 def emitter_targets(o, m, col=None):
     """GT quantities for matched candidates: Ig, tx, ty, pt, t0, t1, bg patch [n,T,P,P], rn2 at the target pixel,
     and the bg at the rounded true pixel (the bg target)"""
@@ -184,11 +210,109 @@ def emitter_targets(o, m, col=None):
     py = torch.round(ty).long().clamp(0, height-1)
     px = torch.round(tx).long().clamp(0, width-1)
     rn2 = (rn ** 2)[G['fov'][g], 0, py, px]
-    bgt_px = o['bg'][G['fov'][g], :, py, px]
     # The direct intensity loss has no template-based reference variance.
     C = None
     if col is not None:
         rn2p = extract_patches((rn ** 2).float(), m['b'], m['iy'], m['ix'])
         C = ref_var(G['phot'][g], col(torch.stack([tx - m['ix'].float(), ty - m['iy'].float()], 1)), bgp, rn2p)
-    return dict(C=C, Ig=G['phot'][g], tx=tx, ty=ty, pt=o['patt'][G['fov'][g]], t0=G['t0'][g], t1=G['t1'][g], bgp=bgp,
-                rn2=rn2[:, None], bgt_px=bgt_px)
+    return dict(matched_targets(o, m), C=C, pt=o['patt'][G['fov'][g]], t0=G['t0'][g], t1=G['t1'][g], bgp=bgp,
+                rn2=rn2[:, None])
+
+
+def weights(o, label, tid, nnw=True, *, halo=0):
+    """per-positive nn-bin weights (unit weights with nnw False) and their map"""
+    pm = label > 0
+    w = torch.ones(int(pm.sum()), device=label.device)
+    if nnw and pm.any():
+        gi = tid[pm]
+        w = nn_weights(o['gt']['fov'][gi], gt_nn(o['gt'], per_fov=bool(halo))[gi])
+    wmap = torch.zeros_like(label); wmap[pm] = w
+    return pm, w, wmap
+
+
+def supervised_targets(o, side, halo):
+    """Assign on the whole simulated field (including cell collisions), then supervise the core."""
+    targets = detector_targets(o, 1, side, side)
+    if halo:
+        return tuple(t[..., halo:-halo, halo:-halo] for t in targets)
+    return targets
+
+
+def complete_positives(g, label, ign, tid, off, min_on, min_phot):
+    """Resolve the rare remaining collision after the detector's first two placement passes."""
+    height, width = tid.shape[-2:]
+    missing = label_mask(g, height, width, min_on, min_phot)
+    missing[tid[tid >= 0]] = False
+    for i in torch.where(missing)[0]:
+        b = g['fov'][i]
+        yy, xx = torch.where(tid[b] < 0)
+        if not len(yy):
+            raise ValueError("more labelled emitters than detector cells in this window")
+        nearest = ((xx-g['x'][i]).square() + (yy-g['y'][i]).square()).argmin()
+        y, x = yy[nearest], xx[nearest]
+        tid[b,y,x], label[b,y,x], ign[b,y,x] = i, 1., False
+        off[b,:,y,x] = torch.stack((g['x'][i]-x, g['y'][i]-y))
+
+
+def _second_pass(labels, missing, candidates, first, height, width, radius):
+    """Match the remaining rows within each FOV. Each detector cell proposes one candidate."""
+    available = torch.isfinite(candidates['logit'])
+    if first is not None:
+        def cell(rows):
+            return (rows['b'] * height + rows['iy']) * width + rows['ix']
+        available &= ~torch.isin(cell(candidates), cell(first))
+    c, g = torch.where(available)[0], torch.where(missing)[0]
+    rows = _match_rows(candidates['b'][c], candidates['x'][c], candidates['y'][c],
+                       labels['fov'][g], labels['x'][g], labels['y'][g], radius)
+    if rows is None: return None
+    return dict(g=g[rows[1]], **{k:candidates[k][c[rows[0]]] for k in ('b','iy','ix','x','y')})
+
+
+def training_matches(o, candidates, halo, dxy_range=0.5, *, min_on, min_phot):
+    """One loss row per label in the supervised pixel grid, including unmatched labels."""
+    g = o['gt']
+    height, width = o['frames'].shape[-2:]
+    px, py = g['x'].round().long(), g['y'].round().long()
+    ids = torch.where(label_mask(g, height, width, min_on, min_phot, halo))[0]
+    if not len(ids):
+        return None
+    labels = {k: v[ids] for k, v in g.items()}
+    matches = match_gt(dict(o, gt=labels), candidates, dev=ids.device, halo=0, min_phot=0, active_only=False)
+    # Sample real detector residuals with replacement; cold starts use subpixel jitter.
+    missing = torch.ones_like(ids, dtype=torch.bool)
+    if matches is not None:
+        matches.pop('nn')  # Recomputed below against the full field.
+        found = matches['g']
+        missing[found] = False
+    n_first = 0 if matches is None else len(matches['g'])
+    n_second = 0
+    if dxy_range > 1 and missing.any():
+        second = _second_pass(labels, missing, candidates, matches, height, width, dxy_range)
+        if second is not None:
+            n_second = len(second['g'])
+            missing[second['g']] = False
+            matches = second if matches is None else {k:torch.cat((v,second[k])) for k,v in matches.items()}
+            found = matches['g']
+    rest = ids[missing]
+    if len(rest):
+        if matches is None:
+            errors = .2 * torch.randn(len(rest), 2, device=ids.device)
+        else:
+            residual = torch.stack((matches['x']-labels['x'][found], matches['y']-labels['y'][found]), 1)
+            errors = residual[torch.randint(len(found), (len(rest),), device=ids.device)]
+        x = (g['x'][rest]+errors[:, 0]).clamp(-.49, width-.51)
+        y = (g['y'][rest]+errors[:, 1]).clamp(-.49, height-.51)
+        fallback = dict(b=g['fov'][rest], ix=px[rest], iy=py[rest], x=x, y=y, g=rest)
+    if matches is None:
+        result = fallback
+    else:
+        result = dict(matches, g=ids[found])
+        if len(rest):
+            result = {k: torch.cat((v, fallback[k])) for k, v in result.items()}
+    result['nn'] = gt_nn(g, per_fov=True)[result['g']]
+    result['seeded'] = missing.new_zeros(len(ids))
+    result['second_pass'] = missing.new_zeros(len(ids))
+    result['second_pass'][n_first:n_first+n_second] = True
+    if len(rest):
+        result['seeded'][-len(rest):] = True
+    return result

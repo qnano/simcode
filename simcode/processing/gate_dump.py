@@ -15,7 +15,7 @@ GT moved into its gauge (shift = K^-1 e_angle, as the acquisition simulator shif
 usage: CUDA_VISIBLE_DEVICES=1 python -m simcode.processing.gate_dump --scen iso,pair1 --fronts pass1,pass2 --seeds 301,302,303 \
          [--calib <scene PSF calib>] [--gate_dir <simcode.benchmark.gate_scenes --out>] [--out <dir>]
 """
-import argparse, glob, os, sys, time
+import argparse, glob, os, re, sys, time
 import numpy as np, torch
 from simcode.simulate import gate_layouts as ST
 from simcode.simulate.gate_layouts import CD, dev, S
@@ -105,7 +105,8 @@ def main():
     fronts = []
     for f in a.fronts.split(','):
         if '=' in f:
-            f, dh = f.split('='); FRONTS[f] = tuple(dh.split(':'))
+            f, dh = f.split('=', 1)
+            FRONTS[f] = tuple(re.split(r'(?<!^[A-Za-z]):', dh, maxsplit=1))
         fronts.append(f)
     for f in fronts:
         dp, hp = FRONTS[f]

@@ -68,7 +68,9 @@ def run(ds):
     sp = R['stages'].get('spots'); tr = R['stages'].get('tracks')
     if sp: parts.append('<h2>Spots and tracks</h2>' + _tab([[k, v] for k, v in sp['stats'].items()] + ([[k, v] for k, v in tr['stats'].items()] if tr else [])))
     ps = R['stages'].get('psf')
-    if ps:
+    if ps and 'init' not in ps:
+        parts.append('<h2>Supplied PSF</h2><p>' + html.escape(ps['calib']) + '</p>')
+    if ps and 'init' in ps:
         parts.append('<h2>In-situ PSF</h2><p>init: ' + html.escape(str(ps['init'])) + '</p>')
         fr = [[n, f['nll_per_px'], f['resid_var'], f['focus'], float(np.sqrt(np.sum(np.square(f['zernike'])))), f.get('blur_px2'), f.get('gamma'), f.get('zeta'), f['z_median'], f['fit_s']]
               for n, f in ps['fits'].items()]

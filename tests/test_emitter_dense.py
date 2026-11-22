@@ -262,7 +262,8 @@ class TestDense(unittest.TestCase):
             torch.testing.assert_close(photons, torch.tensor(tail))
             torch.testing.assert_close(torch.autograd.grad(photons, logit)[0], torch.tensor(16*tail*(1-tail/limit)))
         for flags in ([], ['--cand_mix'], ['--aux_mix', '.05']):
-            with patch.object(train, 'train_pass1') as run:
+            with patch('simcode.training.provenance.pattern_inputs', return_value=[]), \
+                 patch('simcode.training.provenance.run', side_effect=lambda *args: args[-1]()), patch.object(train, 'train') as run:
                 train.main(['--readout','free','--calib','fixture','--out','fixture','--illum','0',
                             '--w_mr','2','--w_slope','50', *flags])
                 args = run.call_args.args[0]
@@ -286,7 +287,9 @@ class TestDense(unittest.TestCase):
         self.assertIsNone(modulation_metrics(pred, truth, torch.zeros(2, dtype=torch.bool))['slope_iso'])
 
     def test_free_training_and_front_without_templates(self):
+        from simcode.benchmark.training_halo import fixture
         from simcode.detector import model as detector
+        from simcode.detector.train import load_for_training
         from simcode.emitter import train
         from simcode.plain import train as plain
 
@@ -314,10 +317,17 @@ class TestDense(unittest.TestCase):
             saved = {}
             def capture(obj, path):
                 saved.update(obj)
-            guard.enter_context(patch.object(train, 'ckpt_save', capture))
-            for stage in (0, 1):
+            capture_checkpoint = patch.object(train.loop, 'save', capture)
+            capture_checkpoint.start()
+            guard.callback(capture_checkpoint.stop)
+            first, second = Path(tmp)/'pass1.pt', Path(tmp)/'pass2.pt'
+            fixture(first)
+            p2 = load_for_training(str(first), True)
+            torch.save(dict(args=dict(norm='pixel', illum=1), model=p2.state_dict()), second)
+            for stage, checkpoint in enumerate((first, second)):
                 dest = str(Path(tmp) / str(stage))
-                train.main(['--illum', str(stage), '--detector', f'models/m1809/detector_pass{stage+1}.pt',
+                train.main(['--smoke', '--illum', str(stage), '--detector', str(checkpoint),
+                            '--deterministic', '--all_labels', '--nnw', '0', '--grad_steps', '1', '--derive_scaling',
                             '--out', dest, '--calib', calib, '--trunk', 'unet2', '--unet_ch', '8','12','16',
                             '--frame_ch', '4', '--head_ch', '8', '--readout', 'free', '--init', '',
                             '--steps', '1', '--eval_every', '1', '--log_every', '1', '--batch', '2',
@@ -327,6 +337,9 @@ class TestDense(unittest.TestCase):
                 assert saved['model']['out.weight'].abs().sum() > 0
                 rows = [json.loads(v) for v in (Path(dest)/'log.jsonl').read_text().splitlines()]
                 assert rows and all(math.isfinite(r['loss']) and {'mr','slope','slope_iso'} <= r.keys() for r in rows)
+                assert rows[-1]['gradients']['frame']['absmax']
+                assert rows[-1]['labels'] == rows[-1]['n'] and rows[-1]['labels'] > 0
+                assert saved['args']['free_photon_start'] < saved['args']['free_photon_limit']
                 if stage == 0:
                     with patch.object(torch, 'load', return_value=saved):
                         trained = EM.load('in-memory.pt')
@@ -336,15 +349,17 @@ class TestDense(unittest.TestCase):
                 else:
                     assert len(json.loads((Path(dest)/'eval.jsonl').read_text())) > 2
 
+            capture_checkpoint.stop()
             psf_path = str(Path('models/g13/calib_gauss1.3.psf.zip').resolve())
             cfg_path = Path(tmp) / 'plain.json'
-            cfg_path.write_text(json.dumps(dict(psf=[psf_path], sim=dict(dens=[.012,.025]))))
+            cfg_path.write_text(json.dumps(dict(psf=[psf_path], sim=dict(dens=[.012,.025]),
+                                                emitter=dict(derive_scaling=True, nnw=False, dxy_range=1.5))))
             guard.enter_context(patch.object(detector, 'load', return_value=(PeakDetector(), {})))
             guard.enter_context(patch.object(plain, 'hold_batches', lambda sim,*args: [sim.scene(2)]))
             dest = Path(tmp) / 'plain'
-            plain.main(['emitter', '--config', str(cfg_path), '--detector', 'fixture', '--out', str(dest),
+            plain.main(['emitter', '--smoke', '--deterministic', '--all_labels', '--grad_steps', '1', '--config', str(cfg_path), '--detector', str(cfg_path), '--out', str(dest),
                         '--readout', 'free', '--unet_norm', 'batch', '--unet_ch', '8', '12', '16',
-                        '--frame_ch', '4', '--head_ch', '8', '--head_blocks', '1', '--batch', '2',
+                        '--frame_unet_ch', '8', '16', '24', '--frame_ch', '4', '--head_ch', '8', '--head_blocks', '1', '--batch', '2',
                         '--size', '32', '--steps', '1', '--ckpt_every', '1', '--eval_every', '1',
                         '--opt', 'lion', '--lr', '2e-5', '--sched', 'step', '--hold_steps', '12',
                         '--step_every', '8'])
@@ -352,7 +367,8 @@ class TestDense(unittest.TestCase):
             e = saved['args']['config']['emitter']
             assert e['hold_steps'] == 12 and e['batch'] == 2
             assert saved['args']['w_mr'] == e['w_slope'] == 0
-            assert saved['model']['free_photon_limit'].item() == 30000
+            assert saved['args']['free_photon_start'] < saved['model']['free_photon_limit'].item()
+            assert saved['args']['frame_unet_ch'] == [8,16,24] and saved['args']['dxy_range'] == 1.5
             assert saved['model']['frame_readout.output.weight'].abs().sum() > 0
             assert len(json.loads((dest/'eval.jsonl').read_text())) > 1
             import numpy as np

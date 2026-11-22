@@ -100,7 +100,7 @@ def test_candidate_training_without_a_hard_match():
     from simcode.emitter import train
     head = model.build_emitter(dict(trunk='unet2', T=3, unet_ch=[8, 12, 16], head_ch=8,
                                     frame_ch=4, bf16=0, readout='free'), False)
-    monitor = train.EmitterMonitor(head)
+    monitor = train.loop.EmitterMonitor(head)
     args = SimpleNamespace(aux_mix=0., cand_mix=True, halo=2)
     sim = SimpleNamespace(focus=0., c={'pixelsize_um': 1.})
     xy = torch.tensor([16.])
@@ -111,7 +111,7 @@ def test_candidate_training_without_a_hard_match():
     logits = torch.full((1, 32, 32), -.6)
 
     def objective():
-        return train.training_objective(args, head, None, batch, None, c, None, nbr, logits, None, sim, monitor)
+        return train.loop.emitter.training_objective(args, head, None, batch, None, c, None, nbr, logits, None, lambda z:z, monitor)
 
     loss, rec, out, targets, _ = objective()
     assert rec['mix_covered'] == 1 and rec['mix_skipped'] == rec['n'] == 0
@@ -145,7 +145,7 @@ def test_region_gradient_and_candidate_inference():
         assert not features.grad[:, -1].any()
         projection = head.project if trunk == 'dense' else head.context.output
         assert projection.weight.grad.abs().sum() > 0
-        with tempfile.TemporaryDirectory(dir=ROOT) as tmp, torch.no_grad(), patch.object(model, 'dev', 'cpu'):
+        with tempfile.TemporaryDirectory() as tmp, torch.no_grad(), patch.object(model, 'dev', 'cpu'):
             ck = Path(tmp) / 'head.pt'
             torch.save(dict(args=dict(args, aux_mix=.1), model=head.state_dict()), ck)
             loaded = model.load(str(ck))
@@ -158,20 +158,20 @@ def test_region_gradient_and_candidate_inference():
             assert all(torch.equal(v, expected[k]) for k, v in out.items())
 
 
-def legacy(module):
+def legacy(module, revision):
     path = module.__name__.replace('.', '/') + '.py'
     code = subprocess.check_output(['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT),
-                                    'show', '1b98fda:' + path])
+                                    'show', revision + ':' + path])
     old = types.ModuleType(module.__name__)
     exec(compile(code, path, 'exec'), old.__dict__)
     return old
 
 
-def replay():
+def replay(revision):
     from simcode.benchmark.training_halo import fixture
     from simcode.emitter import train as trainer
     torch.use_deterministic_algorithms(True, warn_only=True)
-    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         ck = folder / 'det.pt'
         fixture(ck)
@@ -179,22 +179,26 @@ def replay():
                 '--steps', '2', '--dens', '0.01,0.02', '--emitter_arch', 'dense', '--trunk', 'unet2',
                 '--unet_ch', '8', '16', '24', '--head_ch', '8', '--halo', '4', '--size', '32',
                 '--detector', str(ck), '--out', str(folder / 'training')]
-        old = legacy(trainer)
-        old_model = legacy(model)
-        for name, value in list(vars(old).items()):
-            if getattr(value, '__module__', None) == model.__name__:
-                setattr(old, name, getattr(old_model, name))
+        old = legacy(trainer, revision)
+        # The pre-aux model used nondeterministic CUDA pooling. Isolate its trainer from
+        # that kernel change, and compare both archived trainer and model for master.
+        if revision == '4f3e051':
+            old_model = legacy(model, revision)
+            for name, value in list(vars(old).items()):
+                if getattr(value, '__module__', None) == model.__name__:
+                    setattr(old, name, getattr(old_model, name))
         results = []
-        for module, flags in ((old, []), (trainer, ['--aux_mix', '0'])):
+        for module, flags in ((old, []), (trainer, ['--aux_mix', '0', '--smoke'])):
             losses = []
-            criterion = module.loss_terms
+            owner = module.loop.emitter if module is trainer else module
+            criterion = owner.loss_terms
 
             def capture(*args):
                 loss, rec = criterion(*args)
                 losses.append(loss.detach().cpu())
                 return loss, rec
 
-            with patch.object(module, 'loss_terms', capture), patch.object(module, 'ckpt_save', torch.save):
+            with patch.object(owner, 'loss_terms', capture):
                 module.main(argv + flags)
             checkpoint = folder / 'training/final.pt'
             results.append((losses, torch.load(checkpoint, map_location='cpu', weights_only=False)))
@@ -215,7 +219,7 @@ def test_unmatched_pass2_updates_trunk_and_evaluates_truth():
     from simcode import config
     from simcode.benchmark.training_halo import fixture
     from simcode.emitter import train
-    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         detector, initial = folder / 'det.pt', folder / 'p1.pt'
         fixture(detector)
@@ -225,8 +229,8 @@ def test_unmatched_pass2_updates_trunk_and_evaluates_truth():
         hold = train.make_pattern_hold
         with patch.object(config, 'DETECTOR', str(detector)), patch.object(config, 'EMITTER', str(initial)), \
              patch.object(train, 'make_pattern_hold', lambda gen, **kw: hold(gen, n=1, nb=2, **kw)), \
-             patch.object(train, 'match_gt', return_value=None), patch.object(train, 'ckpt_save', torch.save):
-            train.main(['--illum', '1', '--detector', str(detector), '--init', str(initial), '--out', tmp,
+             patch.object(train.loop.emitter, 'match_gt', return_value=None), patch.object(train.loop, 'save', torch.save):
+            train.main(['--smoke', '--illum', '1', '--detector', str(detector), '--init', str(initial), '--out', tmp,
                         '--calib', 'models/g13/calib_gauss1.3.psf.zip', '--emitter_arch', 'dense', '--ch', '16',
                         '--head_ch', '8', '--steps', '1', '--batch', '2', '--size', '32', '--halo', '4',
                         '--eval_every', '1', '--dens', '0.01,0.02', '--aux_mix', '.1'])
@@ -239,4 +243,5 @@ def test_unmatched_pass2_updates_trunk_and_evaluates_truth():
 
 
 if __name__ == '__main__':
-    replay()
+    replay('1b98fda')
+    replay('4f3e051')

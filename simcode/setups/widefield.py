@@ -13,4 +13,44 @@ class WidefieldSetup(Setup):
     def stages(self, c):
         if c.get('channels') and len(c['channels']) > 1:
             return ['order', 'camera', 'registration']
+        if c['psf']['file']: return ['order', 'psf', 'train', 'process', 'report']
         return list(STAGES)
+
+
+def scene_source(a, gen, emitter=False):
+    import torch
+    from simcode.training.scenes import SceneSource
+    from simcode.emitter.model import PSFCol
+    from simcode.simulate.batches import EM_PHOTONS, BRIGHT_TAIL, z_target_px
+    ranges = {}
+    if a.dens: ranges['dens'] = tuple(map(float, a.dens.split(',')))
+    if a.tau: ranges['tau_r'] = tuple(map(float, a.tau.split(',')))
+    group = gen.rsm if gen.calibs else [gen.rs]
+    sims = [r['0.5nM'].sim for r in group]
+    bounds = []
+    for item in group:
+        r = item['0.5nM']
+        limits = (0., r.zmax) if r.zq is None else (float(r.zq[1][0]), float(r.zq[1][-1]))
+        if r.zclip: limits = tuple(min(max(z, r.zclip[0]), r.zclip[1]) for z in limits)
+        bounds.extend(z_target_px(z, r.sim) for z in limits)
+    cols = [PSFCol(s) for s in sims] if emitter and a.readout == 'psf' else None
+    if cols and not gen.calibs: cols = cols[0]
+    index = 0
+
+    def batch(n):
+        nonlocal index
+        if a.illum:
+            options = dict(pair_curr=True, pert_model=a.pert_model) if emitter else dict(pair_sep=(0.3, 3.0))
+            mix = 'paper' if emitter or index % 2 == 0 else 'det'
+            index += 1
+            o = gen.illumination_batch(n, mix=mix, **options, **ranges)
+            if a.no_illum: o = dict(o, illum_input=torch.zeros_like(o['illum_input']))
+            return o
+        if emitter:
+            return gen.emitter_batch(n, med_photons=tuple(map(float, a.med.split(','))), pair_frac=a.pair_frac,
+                                     pair_curr=True, paper=True, bright_tail=BRIGHT_TAIL, **ranges)
+        return gen.detector_batch(n, em_photons=EM_PHOTONS, **{k:v for k,v in ranges.items() if k == 'dens'})
+
+    return SceneSource(batch, gen.T, None, 1., 60., 640,
+                       lambda o, z: z_target_px(z, sims[o.get('calib_i', 0)]), (min(bounds), max(bounds)), cols,
+                       dict(camera='scmos', bnoise=getattr(a, 'bnoise', '')))

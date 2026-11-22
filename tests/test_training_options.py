@@ -2,22 +2,7 @@ import numpy as np
 import torch
 from unittest.mock import patch
 
-from simcode.plain.challenge import windows
 from simcode.emitter.model import build_emitter
-
-
-def test_decode_window_preserves_pixels_and_joins_on_id_and_frame():
-    pixels = np.arange(6 * 16, dtype=np.float32).reshape(6,4,4)
-    frame = np.array([2,1,0,1,4,5])
-    ident = np.array([11,23,11,11,11,23])
-    xyz = np.tile([1.,2.,42.],(len(frame),1))
-    phot = np.array([77.,200.,12.,99.,384.,42.],dtype=np.float32)
-    fr,bg,g = windows(pixels,pixels,frame,ident,xyz,phot)
-    np.testing.assert_array_equal(fr.reshape(pixels.shape), pixels)
-    np.testing.assert_array_equal(g['phot'], [[0,200,0],[12,99,77],[0,384,0]])
-    np.testing.assert_array_equal(g['x'], 2.)
-    np.testing.assert_array_equal(g['y'], 1.)
-    np.testing.assert_array_equal(g['fov'], [0,0,1])
 
 
 def test_plain_free_scaling_is_checkpoint_configuration():
@@ -25,20 +10,6 @@ def test_plain_free_scaling_is_checkpoint_configuration():
                               free_photon_start=721.5),illum=False)
     assert head.free_photon_limit.item()==3400
     torch.testing.assert_close(head.free_mean_bias.sigmoid()*head.free_photon_limit,torch.tensor(721.5))
-
-
-def test_joint_cut_sweep_matches_independent_greedy_rematching():
-    from examples.challenge.score import detection, match, validation_grid
-    # Dropping a low-confidence nearest neighbour can change a high-confidence assignment.
-    t=np.zeros((3,8))
-    t[:,1:4]=[[0,0,0],[110,0,0],[400,0,0]]
-    p=np.zeros((5,10))
-    p[:,1:4]=[[20,0,0],[65,0,0],[130,0,0],[401,0,750],[350,0,0]]
-    p[:,9]=[.03,.09,.2,.7,.5]
-    cuts=np.array([.025,.05,.075,.2,.5,.99])
-    for xy_only in (True,False):
-        expected=[detection(match(t,p,1,c,xy_only)[1])[0] for c in cuts]
-        np.testing.assert_array_equal(validation_grid(t,p,1,cuts,xy_only),expected)
 
 
 def _batch():
@@ -56,42 +27,16 @@ def _maps():
     return dict(logit=scores, dxy=torch.zeros(1, 2, 24, 24))
 
 
-def test_equal_target_weights_and_default_weights():
-    from simcode.detector import train as detector
-    from simcode.plain import challenge, config, train
-    from simcode.simulate import targets
-    o = _batch()
-    c = config.load(decode_challenge=True)
-    assert c['detector']['nnw'] and c['emitter']['nnw']
-    with patch.object(targets, 'dev', 'cpu'), patch.object(detector, 'dev', 'cpu'):
-        _, _, _, pm, old_w, old_map = train.det_targets(o, c, 3)
-        del c['detector']['nnw']
-        *_, w, wmap = train.det_targets(o, c, 3)
-        assert torch.equal(w, old_w) and torch.equal(wmap, old_map)
-        c['detector']['nnw'] = False
-        *_, w, wmap = train.det_targets(o, c, 3)
-        assert w.numel() == 4 and (w == 1).all() and torch.equal(wmap, pm.float())
-    with patch.object(train, 'detector_maps', return_value=_maps()):
-        args = (o, challenge.DecodeSim, None, None, 3)
-        old = train.emitter_inputs(*args, all_labels=True)
-        default = train.emitter_inputs(*args, all_labels=True, nnw=True)
-        equal = train.emitter_inputs(*args, all_labels=True, nnw=False)
-    assert torch.equal(default['wt'], old['wt'])
-    assert old_w.unique().numel() > 1 and default['wt'].unique().numel() > 1
-    assert torch.equal(equal['m']['nn'], old['m']['nn'])
-    assert equal['wt'].numel() == 4 and (equal['wt'] == 1).all()
-
-
 def test_second_pass_preserves_first_and_resamples_real_residuals():
-    from simcode.plain.challenge import training_matches
+    from simcode.simulate.targets import training_matches
     o = _batch()
     x = torch.tensor([4., 6.5, 10.7])
     c = dict(x=x, y=torch.full_like(x, 8), b=torch.zeros(3, dtype=torch.long),
              ix=x.round().long(), iy=torch.full((3,), 8), logit=torch.ones(3))
-    first = training_matches(o, c, 0)
+    first = training_matches(o, c, 0, min_on=.5, min_phot=100)
     assert first['g'][~first['seeded']].tolist() == [0]
     with patch('torch.randint', return_value=torch.tensor([1])) as draw:
-        m = training_matches(o, c, 0, 1.5)
+        m = training_matches(o, c, 0, 1.5, min_on=.5, min_phot=100)
     assert draw.call_args.args[:2] == (3, (1,))
     assert m['g'].sort().values.tolist() == [0, 1, 2, 3]
     assert m['g'][m['seeded']].tolist() == [3]

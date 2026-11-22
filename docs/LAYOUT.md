@@ -30,7 +30,7 @@ A movie is processed in 6-frame windows (2 pattern angles × 3 phase steps), one
    the rows with p ≥ 0.63 inside the crop.
 
 `processing/` runs this per chunk of a movie; `run.py` is the user entry point; `pipeline/` is the automatic
-per-acquisition pipeline around it (camera, PSF, model training, processing, report). The networks are trained on
+per-acquisition pipeline around it (camera, PSF, model training, processing, report). The plain and widefield set-ups both call the detector and emitter objectives in `training/` through a scene source. The widefield networks are trained on
 `simulate/` (acquisition simulator, training batches) and checked on the `benchmark/` gate scenes.
 
 ## Tree
@@ -45,15 +45,21 @@ simcode/
                               cal_sim_pass2, psf), the default model, the paper's datasets (_production)
   dataset.py                  Dataset = torch_psf.Dataset + SIMCODE's loaders (from_run, load_table, from_columns, columns(), load_npz, from_decode, load_npy / from_smlmtorch) and the paper's selection select() / mask()
   table.py                    the four localization tables of a run directory (pass 1 / 2 x network / solve; locs_p2_solve = the result), torch_psf Dataset HDF5 table files, the paper's selection select() (applied at load); CLI simcode-table
+  training/
+    scenes.py                 labelled windows, source units, training ranges and NumPy scene export
+    loop.py                   optimizer updates, gradient diagnostics, logging and checkpoints
+    emitter.py, losses.py     detector proposals, matched emitter objective and losses
+    evaluation.py             held-out scene sampling and detector metrics
+    provenance.py             recipe, code and input hashes for stage reuse
   detector/
     __init__.py               package doc
     model.py                  Detector: the U-Net detector of pass 1 and pass 2 (illum=True: + illumination inputs, zero-initialised from pass 1); load() of every detector checkpoint
     select.py                 candidate selection: sub-pixel greedy NMS + top-k (select_subpixel), select_points
-    train.py                  trainer of both passes: python -m simcode.detector.train (pass 2: --illum 1 or a pass-2 --init); focal loss + offset NLL with nn-bin weights
+    train.py                  widefield recipe for both passes: python -m simcode.detector.train (pass 2: --illum 1 or a pass-2 --init); focal loss + offset NLL with nn-bin weights
   emitter/
     __init__.py               package doc
     model.py                  EmitterNet: the per-candidate network of pass 1 and pass 2 (I_t with full covariance, bg_t, 3D position prior; illum=True: + illumination patches); neighbour inputs, PSF template, detect_candidates / apply_to_candidates, load() of every checkpoint (2D ones with zero z rows)
-    train.py                  trainer of both passes: python -m simcode.emitter.train (pass 2: a pass-2 --detector or --init); intensity / prior / z NLL, anti-shrinkage and slope terms
+    train.py                  widefield recipe for both passes: python -m simcode.emitter.train (pass 2: a pass-2 --detector or --init); intensity / prior / z NLL, anti-shrinkage and slope terms
     heldout.py                held-out gate-type patches of the pass-1 trainer (python -m simcode.emitter.heldout [--set 5]) and their metrics
     fourpi.py                 the 4Pi emitter network: FourPiEmitterNet (learned windows, v10; arch tag 'w') with the frozen FourPiPrior (v3L) inside, T frames per window (6; plain 4Pi 1: arch tags 'fourpi_emitter' / 'fourpi_prior' carry T, zmax, vread), the read-out windows, the fixed-window read-out, the training losses (solve_loss), load() of the 4Pi checkpoints by their arch tag
   solve/
@@ -139,7 +145,7 @@ simcode/
     registration.py           PolyMap (channel c <-> channel 0, json with feats_norm) and the in-situ registration per file (per-channel fits, coarse alignment incl. flips, matching, robust order-2 map + inverse, held-out residual, self-consistency): register_insitu, checks
     front.py                  ChannelFront: camera conversion, registered channel sum, classical detection, per-channel patches at the mapped positions
   setups/                     set-ups of the pipeline: what differs between acquisition types
-    __init__.py               get(name): widefield | fourpi | fourpi_plain
+    __init__.py               get(name): plain | widefield | fourpi | fourpi_plain
     base.py                   the Setup interface (defaults, validate, stages, st_<stage>, movie_files, reader)
     widefield.py              SIMCODE on DMD-SIMFLUX movies (the pipeline's own stages; registration with several channels)
     fourpi.py                 4Pi-SIMFLUX: config section fourpi, files, dcimg channel reader, camera, per-file registration, front, stages registration / process / report; acquisition(name, work, data); FourPiPlainSetup (fourpi_plain): no pattern, fourpi.window frames, the training recipe (section fourpi_train, sim_kw)
@@ -176,15 +182,14 @@ heads give bit-identical outputs with the code before and after the 2026-11-15 r
 
 A model folder (`models/<name>/`, written by `simcode.pipeline.training`; names in `config.MODEL_FILES`):
 `detector_pass1.pt`, `emitter_pass1.pt`, `detector_pass2.pt`, `emitter_pass2.pt`, `calib/calib_emitter_pass1_sim.json`,
-`calib/calib_emitter_pass2_sim.json`, the PSF it was trained on, `model.json`. The networks
-a new model starts from: `models/pretrain_detector_pass1.pt`, `models/pretrain_emitter_pass1.pt`; the calibration templates
+`calib/calib_emitter_pass2_sim.json`, the PSF it was trained on, `model.json`. Optional pass-1 initializers for an explicit warm start are `models/pretrain_detector_pass1.pt`, `models/pretrain_emitter_pass1.pt`; the calibration templates
 of a new model: `models/calib/template_calib_emitter_pass{1,2}_sim.json` (`models/README.md`).
 
 Removed 2026-11-17: the real-data sigma calibrations `calib/calib_emitter_pass{1,2}_real.json` of every model, the templates
 `calib/template_calib_emitter_pass{1,2}_real.json`, the model keys `cal_real` / `cal_real_pass2` (a definition that still has
 them is refused, `config.REMOVED_KEYS`), `config.CAL_REAL` / `CAL_REAL_PASS2` / `TEMPLATE_CAL_REAL*`, `simcode.run --cal_kind`
 (`--config` of an older record drops it with a warning), the `_real` outputs of `simcode.calibration.fit_cal_set` and the
-pipeline key `train.real_mult_from` (now `train.template_model`: the shipped model a quick run starts from).
+pipeline key `train.real_mult_from` (now `train.template_model`: the calibration fallback for a quick run).
 Removed 2026-11-17 (later): the selection-aware sigma rescale (`<set>/calib/sigma_rescale_pass{1,2}.json`, model key `sig_u`
 (refused), `table.tile_rank` / `model_sig_u`, `build_table(sig_u=)`), the fixed brightness noise `cmult` / `cmult_ang` of
 the solve calibrations (estimated per run with the pattern; a calibration that still holds it is refused by

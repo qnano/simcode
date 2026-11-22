@@ -1,23 +1,4 @@
-"""Stage e (train): PSF-matched model of the dataset, the recipe of runs/psfmatch/chain2.sh + eval.sh
-(docs/AUTO_PIPELINE.md section 6), as a wrapper around the trainers simcode.detector.train and simcode.emitter.train (through
-simcode/pipeline/run_with_overrides.py for the in-memory preset overrides of a non-DMD setup).
-
-Steps (resumable: a trainer whose <dir>/final.pt exists is skipped; quick mode = train.quick_steps per trainer, in its own
-directory 'quick/'):
-  detector -> emitter (init train.init.emitter, default pretrain_emitter_pass1.pt; null = from scratch) and detector_pass2 (zero-initialised from detector: the dedicated pass-2 detector, the
-  dataset's own pattern only) -> detector_pass2_mix (fine-tuned on the 50 / 50 mix of its own and generic patterns, lr 3e-4)
-  -> detector_pass2_cont (the same mix, lr 1e-4); emitter_pass2 (detector = detector_pass2 at 25k steps, init emitter) ->
-  emitter_pass2_long -> emitter_pass2_final (detector = detector_pass2). The pattern draw of the pass-2 stages is fixed in the
-  trainers (simulate/batches.P_STD_DEDICATED / P_STD; generic patterns: simulate/acquisition.AcquisitionSim._generic): own
-  pattern only in detector_pass2, half own / half generic in every other pass-2 stage (models/README.md)
-  gate scenes (simcode.benchmark.gate_scenes, dataset PSF = psf/calib_avg.psf.zip) -> dumps of pass 1 (detector + emitter) and pass 2
-  (detector_pass2_cont + emitter_pass2_final)
-  -> the solve calibrations of pass 1 and pass 2 (simcode.calibration.fit_cal_set, fitted on the gate scenes; used for real and
-     simulated movies)
-  -> acceptance on the held-out seed: sigma zcal of pass 1 and pass 2, pass-2 vs pass-1 RMS / CRLB on the realistic scene
-  -> <dir>/model.json (format of simcode/models.json, absolute paths)
-Not in this wrapper (reported): the sim-movie GT sanity gate of runs/psfmatch/eval.sh. (The selection-aware sigma rescale
-sig_u was removed from SIMCODE on 2026-11-17.)"""
+"""PSF-matched widefield training, followed by pattern-solve calibration and acceptance."""
 import json, os, shutil
 from simcode import config
 import numpy as np
@@ -51,9 +32,30 @@ def presets(ds):
     pitch0 = 2.07
     if abs(np.mean(pat['pitch_px']) / pitch0 - 1) < 0.05 and abs(c['optics']['pixel_um'] - 0.10833) < 1e-3:
         return {}
-    return dict(presets=dict(common=dict(k=pat['k'], cam=os.path.join(ds.out, 'psf', 'camera_maps.npz'),
+    cam = os.path.join(ds.out, 'psf', 'camera_maps.npz')
+    return dict(presets=dict(common=dict(k=pat['k'], **(dict(cam=cam) if os.path.isfile(cam) else {}),
                                          z_med=P['fits'][list(P['fits'])[-1]].get('z_median', 0.05))),
                 px_nm=c['optics']['pixel_um'] * 1e3)
+
+
+def training_record(ds):
+    """Resolved acquisition, movies, PSFs, camera maps and external initializers used by training."""
+    from simcode.training.provenance import record, pattern_inputs
+    c, t = ds.c, ds.c['train']
+    if c.get('plain', {}).get('model') or (ds.setup.name == 'widefield' and t['model'] and not t['quick']):
+        return None
+    files = [c.get('_file'), *ds.setup.movie_files(c)]
+    files += [config.resolve(p) for p in t['init'].values() if p]
+    ps = ds.summary('psf')
+    if ds.setup.name == 'plain':
+        files.extend((ps or ds.setup.st_psf(ds))['psfs'])
+    else:
+        files += pattern_inputs([ps['calib_avg']]) + [t['heldout']]
+        files += [config.resolve(p) for p in (config.TEMPLATE_CAL_SIM, config.TEMPLATE_CAL_SIM_PASS2)]
+        if t['quick']:
+            model = config.model_set(t['template_model'])
+            files += [config.resolve(model[k]) for k in ('cal_sim', 'cal_sim_pass2')]
+    return record(c, files, t['quick'], gpu=False)
 
 
 def run(ds):
@@ -61,13 +63,14 @@ def run(ds):
     if Tc['model'] and not Tc['quick']:
         return dict(model=Tc['model'], skipped=True, note='existing model from the config; nothing trained', checks=[])
     quick = Tc['quick']
-    D = os.path.join(ds.dir('train'), 'quick' if quick else 'full'); os.makedirs(D, exist_ok=True)
-    cal = ds.summary('psf')['calib_avg']
+    D = os.path.abspath(os.path.join(ds.dir('train'), 'quick' if quick else 'full')); os.makedirs(D, exist_ok=True)
+    cal = config.resolve(ds.summary('psf')['calib_avg'])
     W = ds.wrapfile(dict(presets(ds), title='auto-train'), 'wrap_train')
     steps = {k: (Tc['quick_steps'] if quick else v) for k, v in Tc['steps'].items()}
     hold = Tc['heldout']                     # held-out set of the emitter trainer (python -m simcode.emitter.heldout --set 5), or none
     if hold and not os.path.isfile(hold): raise FileNotFoundError(f'train.heldout {hold}: no such file (python -m simcode.emitter.heldout --set 5 --out <file>)')
 
+    trained = {}
     cmds = []                                # every command of the recipe, in order (model.json '_recipe', summary 'recipe')
 
     def sh(step, args, log, **kw):
@@ -81,27 +84,42 @@ def run(ds):
         if ev:
             a += ['--eval_every', str(max(int(ev[0]), steps[name] + 1) if quick else ev[0]), '--ckpt_every', str(max(int(ev[1]), steps[name] + 1) if quick else ev[1])]
         xt = Tc['extra'][name if name in ('detector', 'emitter') else 'pass2']
+        if quick: a.append('--smoke')
+        for key in ('deterministic', 'all_labels'):
+            if Tc[key]: a.append('--' + key)
+        if Tc['grad_steps']: a += ['--grad_steps', *map(str, Tc['grad_steps'])]
+        if Tc['nnw'] is not None: a += ['--nnw', str(int(Tc['nnw']))]
+        if Tc['export_scenes']: a += ['--export_scenes', os.path.join(Tc['export_scenes'], name)]
+        if name.startswith('emitter_pass2'):
+            a += ['--ref_detector', det, '--ref_emitter', emitter]
+        if name.startswith('emitter'):
+            if Tc['derive_scaling']: a.append('--derive_scaling')
+            for key in ('readout','frame_ch','unet_ch','frame_unet_ch','dxy_range'):
+                value = Tc[key]
+                if value is not None: a += ['--'+key, *map(str, value if isinstance(value, list) else [value])]
         if xt: a += xt.split()
         a = ['-m', 'simcode.pipeline.run_with_overrides'] + a[1:] if a[0] == '-m' else a
-        if os.path.exists(os.path.join(d, 'final.pt')):
-            # the arguments the trainer actually ran with are stored in its checkpoint (model.json '_files' -> checkpoint.args)
-            cmds.append(dict(step=name, command='python -u ' + ' '.join(str(v) for v in a), skipped='final.pt existed (trained by an earlier invocation)'))
-            ds.log(f'train: {name} final.pt exists, skipped'); return os.path.join(d, 'final.pt')
         sh(name, a, os.path.join(D, name + '.log'), gpu=ds.gpu(need), wrap=W)
-        return os.path.join(d, 'final.pt')
+        trained[name] = os.path.join(d, 'final.pt')
+        return trained[name]
 
     from simcode import config as SC
-    det_init = Tc['init']['detector'] or (SC.resolve(SC.model_set(Tc['template_model'])['detector']) if quick else None)   # quick: a few steps on top of the template detector
+    det_init = Tc['init']['detector']
     det = stage('detector', ['--init', det_init] if det_init else [])
     em_init = Tc['init']['emitter']      # None: the pass-1 emitter from scratch (no --init)
-    emitter = stage('emitter', ['--detector', det] + (['--init', em_init] if em_init else []) + (['--hold', hold] if hold else []))
-    det2 = stage('detector_pass2', ['--illum', '1', '--init', det])
-    det2_mix = stage('detector_pass2_mix', ['--init', det2, '--pass1_ref', det])
-    det2_cont = stage('detector_pass2_cont', ['--init', det2_mix, '--pass1_ref', det])
-    det2_25k = os.path.join(D, 'detector_pass2', 'ckpt_25000.pt')
-    emitter2 = stage('emitter_pass2', ['--detector', det2_25k if os.path.exists(det2_25k) else det2, '--init', emitter])
-    emitter2_long = stage('emitter_pass2_long', ['--detector', det2, '--init', emitter2])
-    emitter2_final = stage('emitter_pass2_final', ['--detector', det2, '--init', emitter2_long])
+    emitter = stage('emitter', ['--detector', det] + (['--init', em_init] if em_init else []) + ['--hold', hold or ''])
+    if Tc['continue_stages']:
+        det2 = stage('detector_pass2', ['--illum', '1', '--init', det])
+        det2_mix = stage('detector_pass2_mix', ['--init', det2, '--pass1_ref', det])
+        det2_cont = stage('detector_pass2_cont', ['--init', det2_mix, '--pass1_ref', det])
+        det2_25k = os.path.join(D, 'detector_pass2', 'ckpt_25000.pt')
+        emitter2 = stage('emitter_pass2', ['--detector', det2_25k if os.path.exists(det2_25k) else det2, '--init', emitter])
+        emitter2_long = stage('emitter_pass2_long', ['--detector', det2, '--init', emitter2])
+        emitter2_final = stage('emitter_pass2_final', ['--detector', det2, '--init', emitter2_long])
+    else:
+        det2_cont = stage('detector_pass2', ['--illum', '1', '--pass1_ref', det])
+        emitter2_final = stage('emitter_pass2', ['--illum', '1', '--detector', det2_cont])
+        steps = {k:steps[k] for k in trained}
     name = ('q' if quick else 'a') + c['name']
     M = os.path.join(D, 'models'); os.makedirs(M, exist_ok=True)
     files = {}
@@ -114,7 +132,7 @@ def run(ds):
     scen = 'iso,' + SCEN_FIT if quick else 'iso,pair1,pair2,' + SCEN_FIT
     nt = '400' if quick else '3500'
     if not os.path.exists(os.path.join(G, 'done')):
-        sh('gate', ['-m', 'simcode.pipeline.run_with_overrides', 'simcode.benchmark.gate_scenes', '--scen', scen, '--fronts', 'sc', '--emitter', SC.PRETRAIN_EMITTER, '--cal',
+        sh('gate', ['-m', 'simcode.pipeline.run_with_overrides', 'simcode.benchmark.gate_scenes', '--scen', scen, '--fronts', 'sc', '--detector', det, '--emitter', emitter, '--cal',
                SC.TEMPLATE_CAL_SIM, '--tag', '_hd_cur', '--calib', cal, '--out', G, '--ntarget', nt, '--seeds', seeds],
               os.path.join(D, 'gate.log'), gpu=ds.gpu(8), wrap=W)
         open(os.path.join(G, 'done'), 'w').close()
@@ -125,14 +143,13 @@ def run(ds):
     os.makedirs(os.path.join(M, 'calib'), exist_ok=True)
     cals = {k: os.path.join(M, SC.MODEL_FILES[k]) for k in ('cal_sim', 'cal_sim_pass2')}
     rm = Tc['template_model']
-    tmpl = SC.model_set(rm)
     fallback = []
     for fr, base, ks in (('s1', SC.TEMPLATE_CAL_SIM, 'cal_sim'), ('s2', SC.TEMPLATE_CAL_SIM_PASS2, 'cal_sim_pass2')):
         sh('fitcal_' + fr, ['-m', 'simcode.pipeline.run_with_overrides', 'simcode.calibration.fit_cal_set', fr, FE, SCEN_FIT, base, cals[ks]],
               os.path.join(D, f'fitcal_{fr}.log'), gpu=ds.gpu(4), wrap=W, check=not quick)
         if quick and not os.path.exists(cals[ks]):
             # quick plumbing: networks after a few steps detect nothing -> the fit has no targets; copy the template model's calibration
-            shutil.copyfile(SC.resolve(tmpl[ks]), cals[ks]); fallback.append(fr)
+            shutil.copyfile(SC.resolve(SC.model_set(rm)[ks]), cals[ks]); fallback.append(fr)
             ds.log(f'train (quick): calibration fit of {fr} failed (no matched targets), copied the {rm} calibration')
     # ---- acceptance (held-out seed 301)
     acc_js = os.path.join(D, 'accept.json')
@@ -156,8 +173,7 @@ def run(ds):
     # stored in each checkpoint are part of the file records
     from simcode.util import runconfig as RC
     recs = {k: RC.model_file(v) for k, v in {**files, **cals}.items()}
-    trained = {k: RC.file_record(f) for k, f in (('detector', det), ('emitter', emitter), ('detector_pass2', det2), ('detector_pass2_mix', det2_mix), ('detector_pass2_cont', det2_cont), ('emitter_pass2', emitter2),
-                                                 ('emitter_pass2_long', emitter2_long), ('emitter_pass2_final', emitter2_final))}
+    trained = {k:RC.file_record(f) for k,f in trained.items()}
     recipe = dict(what='PSF-matched recipe of simcode.pipeline stage e (docs/AUTO_PIPELINE.md section 6)', acquisition=c['name'], quick=quick,
                   written=RC.now(), config_file=RC.file_record(c['_file']) if c.get('_file') else None, config=c,
                   code=RC.code_record(), environment=RC.env_record(gpu=False), psf_calib=RC.file_record(cal),

@@ -35,7 +35,7 @@ def smoke(out, arch='dense', trunk='dense', head_ch=16, head_blocks=0, readout='
     path = out / 'fixture_detector.pt'
     torch.save(dict(model=detector.state_dict(), args=args), path)
     calib = config.resolve('g13/calib_gauss1.3.psf.zip')
-    train.main(['--out', str(out), '--calib', calib, '--detector', str(path), '--illum', '0',
+    train.main(['--smoke', '--out', str(out), '--calib', calib, '--detector', str(path), '--illum', '0',
                 '--emitter_arch', arch, '--trunk', trunk, '--readout', readout, '--head_ch', str(head_ch), '--head_blocks', str(head_blocks), '--steps', '60', '--batch', '2', '--dens', '0.004,0.018',
                 '--lr', '0.0005', '--seed', '8', '--hold', '', '--log_every', '10'])
 

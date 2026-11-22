@@ -65,9 +65,9 @@ def test_emitter_divergence_at_log_boundary():
         check_emitter_divergence(dict(step=600, nonfinite=101 / 200))
 
 
-@pytest.mark.parametrize('trainer', ['simcode/detector/train.py', 'simcode/emitter/train.py'])
-def test_cli_flag(trainer):
-    s = (ROOT / trainer).read_text()
-    assert re.search(r"add_argument\('--opt', default='adamw', choices=\('adamw', 'lion'\)\)", s)
-    assert 'torch.optim.AdamW(' not in s and s.count('make_optimizer(') >= 2
-    assert set(OPTIMIZERS) == {'adamw', 'lion'}
+@pytest.mark.parametrize('kind', ['detector', 'emitter'])
+def test_cli_flag(kind):
+    from importlib import import_module
+    parser = import_module(f'simcode.{kind}.train').parser()
+    assert parser.parse_args([]).opt == 'adamw'
+    assert {parser.parse_args(['--opt', name]).opt for name in OPTIMIZERS} == {'adamw', 'lion'}

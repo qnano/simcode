@@ -63,7 +63,7 @@ def load(path=None, **over):
         base = os.path.dirname(os.path.abspath(path))
         c['psf'] = [p if os.path.isabs(p) else os.path.join(base, p) for p in c.get('psf', [])]
     c = merge(merge(DEFAULTS, c), over)
-    if not c['psf'] and not c.get('decode_challenge'): raise ValueError('plain config: psf (list of plain psf.zip files) is required')
+    if not c['psf']: raise ValueError('plain config: psf (list of plain psf.zip files) is required')
     return c
 
 

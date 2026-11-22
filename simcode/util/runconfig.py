@@ -341,12 +341,17 @@ def results(out, written_by='run'):
 
 # ---- the file
 @contextlib.contextmanager
-def locked(out):
-    import fcntl
-    with open(os.path.join(out, NAME + '.lock'), 'w') as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        try: yield
-        finally: fcntl.flock(lf, fcntl.LOCK_UN)
+def locked(out, name=NAME, wait=True):
+    """Advisory file lock released by the OS when the worker exits."""
+    with open(os.path.join(out, name + '.lock'), 'a+b') as f:
+        f.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
 
 
 def upgrade(R):
