@@ -32,6 +32,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from simcode.layers.blocks import ResBlock, norm_photons
+from simcode.util.repeatable import upsample_bilinear2
 
 ARCH = 'detector'       # architecture tag of the checkpoints trained since 2026-11-15 (training args 'arch'; earlier ones carry none)
 
@@ -101,9 +102,9 @@ class Detector(nn.Module):
         s0 = self.e0(x)
         s1 = self.e1(self.d1(F.gelu(s0)))
         x = self.e2(self.d2(F.gelu(s1)))
-        x = F.interpolate(self.u1(F.gelu(x)), scale_factor=2, mode='bilinear', align_corners=False) + s1
+        x = upsample_bilinear2(self.u1(F.gelu(x))) + s1
         x = self.r1(x)
-        x = F.interpolate(self.u0(F.gelu(x)), scale_factor=2, mode='bilinear', align_corners=False) + s0
+        x = upsample_bilinear2(self.u0(F.gelu(x))) + s0
         x = self.r0(x)
         if return_features:
             features = self.head[1](self.head[0](F.gelu(x)))

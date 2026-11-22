@@ -152,3 +152,20 @@ def test_deterministic_replacements_match_the_native_operations():
         assert torch.equal(lower_median(x), native[1])
     finally:
         torch.use_deterministic_algorithms(before)
+
+
+def test_deterministic_upsampling_matches_native_bilinear():
+    from simcode.util.repeatable import upsample_bilinear2
+    torch.manual_seed(5)
+    before = torch.are_deterministic_algorithms_enabled()
+    for shape in ((2, 3, 24, 24), (3, 5, 12, 14)):
+        x = torch.randn(shape)
+        for value in (x, x.contiguous(memory_format=torch.channels_last)):
+            native = torch.nn.functional.interpolate(value, scale_factor=2, mode='bilinear', align_corners=False)
+            try:
+                torch.use_deterministic_algorithms(False)
+                assert torch.equal(upsample_bilinear2(value), native)
+                torch.use_deterministic_algorithms(True)
+                torch.testing.assert_close(upsample_bilinear2(value), native, atol=1e-6, rtol=1e-6)
+            finally:
+                torch.use_deterministic_algorithms(before)

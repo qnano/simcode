@@ -33,6 +33,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
 from simcode.util.legacy_names import EMITTER_ARCH_TAGS
+from simcode.util.repeatable import upsample_bilinear2
 
 dev = 'cuda'
 PP = 21                 # patch size (px)
@@ -570,8 +571,8 @@ class PixelUNet(nn.Module):
         s0 = self.enc0(self.input_activation(x))
         s1 = self.enc1(self.down1(self.before_projection(s0)))
         x = self.middle(self.down2(self.before_projection(s1)))
-        x = self.dec1(s1 + F.interpolate(self.up1(self.before_projection(x)), scale_factor=2, mode='bilinear', align_corners=False))
-        x = self.dec0(s0 + F.interpolate(self.up0(self.before_projection(x)), scale_factor=2, mode='bilinear', align_corners=False))
+        x = self.dec1(s1 + upsample_bilinear2(self.up1(self.before_projection(x))))
+        x = self.dec0(s0 + upsample_bilinear2(self.up0(self.before_projection(x))))
         return self.output(x)[..., top:top+h, left:left+w]
 
 
