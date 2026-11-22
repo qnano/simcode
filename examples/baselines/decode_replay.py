@@ -137,11 +137,13 @@ class DecodeTrainer:
 
         p = param_io.load_params(str(reference))
         hp = p.HyperParameter
-        # Some decode2 revisions omit this SigmaMUNet.parse input from reference.yaml.
-        # Use the fork's own explicit initialization setting from its training template.
+        # Some decode2 revisions omit this SigmaMUNet.parse input from reference.yaml. Do NOT take the template's
+        # init_custom: true: SigmaMUNet.weight_init then Kaiming-normal-inits every Conv2d (the output heads too, with the
+        # ReLU gain, overwriting the heads' linear init) of this unnormalised ELU network, and the freshly initialised net
+        # already outputs saturated values (p clamped at sigmoid(-8), photons / xyz at their limits, sigmas at their clamps)
+        # for any input, so the loss is flat. PyTorch's default init plus the output layer's own p-bias of -6 is sane.
         if not hasattr(hp.arch_param, 'init_custom'):
-            template = reference.parents[3]/'config/template.yaml'
-            hp.arch_param.init_custom = yaml.safe_load(template.read_text())['HyperParameter']['arch_param']['init_custom']
+            hp.arch_param.init_custom = False
         self.threshold = hp.emitter_label_photon_min
         if isinstance(validation, Live):
             self.valid = [packet(v, self.threshold) for v in validation.packets(8, seed=validation.generator_seed)]
