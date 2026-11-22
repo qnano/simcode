@@ -2,12 +2,16 @@
 window photons 5/25/50/75/95 % 389 / 575 / 772 / 1089 / 1783 against the real 1809/2 run's 401 / 585 / 780 / 1035 / 1546
 (examples/baselines/photon_match.py, 2026-11-22; 1.0: 431 / 639 / 886 / 1300 / 2176).
 
+PSF: the paper's per-axis v4 calibration (models/m1809/calib_1809_2_psf_v4_axis.psf.zip, the PSF of the paper figures,
+user decision 2026-11-23) instead of a new in-situ fit; the pattern of the run is still estimated from the data.
+
 Emitters: Tubulin's 204,142 emitter batches split between the two passes (16 x 64 x 64 supervised pixels each), Lion 1e-5
 held for half of each stage's budget, then halved every tenth, as the Tubulin emitter. Detectors: 40k updates each with
 Lion 1e-4 held for half, then halved every 4k (as the Tubulin detector), from scratch. Trainer steps are inclusive.
 """
 from pathlib import Path
 
+from simcode import config as models
 from simcode.util.config_dict import ConfigDict
 
 PHOTON_SCALE = 0.8
@@ -19,6 +23,7 @@ em = ('--opt lion --lr 1e-5 --wd .01 --sched step --hold_steps 51036 --step_ever
 
 config = base.updated(
     name='1809_2_retrain', out=base.out + '_retrain', process=dict(model=None),
+    psf=dict(file=models.model('m1809/calib_1809_2_psf_v4_axis.psf.zip')),
     train=dict(model=None, readout='free', frame_ch=48, unet_ch=[48, 96, 192], frame_unet_ch=[48, 96, 192],
                deterministic=True, all_labels=True, nnw=False, derive_scaling=True, dxy_range=1.5,
                photon_scale=PHOTON_SCALE, bright_tail=False, continue_stages=False,
