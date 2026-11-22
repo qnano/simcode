@@ -96,7 +96,7 @@ def write_log(stream, record):
     print(line, flush=True)
 
 
-def train(net, source, settings, args, folder, *, detector=None, evaluate=None, eval_initial=False, checkpoint_callback=None):
+def train(net, source, settings, args, folder, *, detector=None, evaluate=None, eval_initial=False, checkpoint_callback=None, validation_scenes=()):
     """Run one stage. A frozen detector supplies proposals for an emitter stage."""
     cfg = dict(halo=0, nnw=True, all_labels=False, loss='focal', w_count=1., aux_mix=0., cand_mix=False,
                log_every=200 if detector is not None else 250, grad_steps=(), checkpoint_steps=(), export_scenes=None)
@@ -121,6 +121,11 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
             stage.enter_context(locked(directory, 'export', wait=False))
             manifest = str(directory/'stream.json')
             atomic_json(manifest, dict(complete=False))
+            if validation_scenes:
+                validation = directory/'validation'
+                for i, scene in enumerate(validation_scenes):
+                    export_scene(validation, i, source, scene, a.halo)
+                atomic_json(str(validation/'stream.json'), dict(complete=True, batches=len(validation_scenes)))
         for step in range(a.steps + 1):
             hooks.close()
             checking = step in a.grad_steps
@@ -174,6 +179,6 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
             if step and (step % a.ckpt_every == 0 or step in a.checkpoint_steps):
                 save(dict(model=net.state_dict(), args=args, step=step), str(path/f'ckpt_{step}.pt'))
                 if checkpoint_callback: checkpoint_callback(net, detector, step)
-        if a.export_scenes: atomic_json(manifest, dict(complete=True, batches=a.steps + 1))
+        if a.export_scenes: atomic_json(manifest, dict(complete=True, batches=a.steps + 1, all_labels=a.all_labels))
     if save(dict(model=net.state_dict(), args=args, step=a.steps), str(path/'final.pt')) is False:
         raise OSError(f'could not save final checkpoint in {path}')

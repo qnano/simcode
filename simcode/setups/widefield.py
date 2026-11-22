@@ -10,6 +10,14 @@ STAGES = ['order', 'camera', 'spots', 'cammaps', 'tracks', 'beads', 'psf', 'trai
 class WidefieldSetup(Setup):
     name = 'widefield'
 
+    def validate(self, c):
+        from math import isfinite
+        scale = c['train']['photon_scale']
+        if scale is not None and (type(scale) not in (int, float) or not isfinite(scale) or scale <= 0):
+            raise ValueError('train.photon_scale must be finite and positive')
+        if not isinstance(c['train']['bright_tail'], bool):
+            raise ValueError('train.bright_tail must be true or false')
+
     def stages(self, c):
         if c.get('channels') and len(c['channels']) > 1:
             return ['order', 'camera', 'registration']

@@ -77,6 +77,13 @@ def parser():
     ap.add_argument('--no_illum', type=int, default=0)     # control: same data / schedule, illumination inputs zeroed
     ap.add_argument('--check', type=int, default=0, help='1: zero-init check only')
     ap.add_argument('--stats', type=int, default=0, help='n > 0: training-mix statistics of n pass-1 batches only')
+    ap.add_argument('--photon_scale', type=float, default=1.)
+    ap.add_argument('--no_bright_tail', action='store_true')
+    ap.add_argument('--sched', choices=('onecycle', 'step'), default='onecycle')
+    ap.add_argument('--step_every', type=int)
+    ap.add_argument('--wd', type=float)
+    ap.add_argument('--gamma', type=float, default=.5)
+    ap.add_argument('--hold_steps', type=int)
     loop.options(ap)
     ap.add_argument('--p_std', type=float, default=argparse.SUPPRESS)
     return ap
@@ -119,7 +126,8 @@ def train(a):
     loop.seed(a.seed, args.get('deterministic'))
     side = a.size + 2*a.halo
     gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')],
-                          bnoise=parse_bnoise(a.bnoise), p_std=args.get('p_std'))
+                          bnoise=parse_bnoise(a.bnoise), p_std=args.get('p_std'),
+                          photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail)
     net = load_for_training(a.init, a.illum, a.norm) if a.init else build(args, illum=bool(a.illum)).to(dev)
     source = scene_source(a, gen)
     evaluate = None
