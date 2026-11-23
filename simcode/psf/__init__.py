@@ -363,7 +363,10 @@ def fourpi_psf(state, device=None, roisize=None, zmode=None):
     if 'bot' in arms:          # SIMCODE in-situ state: {'top' | 'bot': {NA, n_med, apod, saf, pupil_phase, pupil_amp}}
         s = dict(state)
         s['arms'] = {nm: {k: v for k, v in (arms.get(src) or {}).items() if k != 'n_med'} for nm, src in (('top', 'top'), ('bottom', 'bot'))}
-    p = FourPiPSF.from_state(s, device=device, roisize=roisize)
+    if s.get('polarization') is not None:     # earlier states of the private polarisation model (fourpi_polarization.py)
+        p = fourpi_polarization.PolarizedFourPiPSF.from_state(s, device=device, roisize=roisize)
+    else:                                     # (newer states store it as the 'simcode.fourpi_polarization' extension)
+        p = FourPiPSF.from_state(s, device=device, roisize=roisize)
     if zmode is not None:
         p = ZMode(p, zmode)
     if 'bot' in arms:
@@ -451,3 +454,6 @@ def fourpi_channel(spline, pos, phi, c, grad=False):
         return inc + cP * cr - sP * ci
     a, b, e = (fourpi_component(spline, k, c, pos, True) for k in range(3))
     return [a[k] + cP * b[k] - sP * e[k] for k in range(4)] + [-sP * b[0] - cP * e[0]]
+
+
+from simcode.psf import fourpi_polarization   # noqa: E402  registers the 'simcode.fourpi_polarization' extension
