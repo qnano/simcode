@@ -15,6 +15,10 @@ from simcode import config as models
 from simcode.util.config_dict import ConfigDict
 
 PHOTON_SCALE = 0.8
+# Scene background (photoelectrons / px / FRAME, log-uniform): the real 1809/2 background per 6-frame sum is 8.6-20.6 (1-99 %,
+# with the zip camera; decode_replay_match_6582261/check_diag/bgreal.py), i.e. 1.35-3.5 per frame (8.1-21 per 6-sum), instead of
+# the generator default 1-30 (6-180 per 6-sum).
+BGR = (1.35, 3.5)
 
 base = ConfigDict.load(Path(__file__).with_name('1809_2.py'))
 det = '--opt lion --lr 1e-4 --wd .01 --sched step --hold_steps 20000 --step_every 4000 --gamma .5'
@@ -26,6 +30,6 @@ config = base.updated(
     psf=dict(file=models.model('m1809/calib_1809_2_psf_v4_axis.psf.zip')),
     train=dict(model=None, readout='free', shared_frame_encoder=True, frame_ch=48, unet_ch=[48, 96, 192], frame_unet_ch=[48, 96, 192],
                deterministic=True, all_labels=True, nnw=False, derive_scaling=True, dxy_range=1.5,
-               photon_scale=PHOTON_SCALE, bright_tail=False, continue_stages=False,
+               photon_scale=PHOTON_SCALE, bgr=BGR, bright_tail=False, continue_stages=False,
                steps=dict(detector=40000, emitter=102070, detector_pass2=40000, emitter_pass2=102070),
                extra=dict(detector=det, emitter=em, detector_pass2=det, emitter_pass2=em)))

@@ -185,6 +185,7 @@ def parser():
     ap.add_argument('--ref_emitter', default=argparse.SUPPRESS)
     ap.add_argument('--photon_scale', type=float, default=1.)
     ap.add_argument('--no_bright_tail', action='store_true')
+    ap.add_argument('--bgr', help='lo,hi: scene background range, photoelectrons/px/frame, log-uniform (default 1,30)')
     ap.add_argument('--hold_steps', type=int)
     loop.options(ap)
     ap.add_argument('--derive_scaling', action='store_true', default=argparse.SUPPRESS)
@@ -262,7 +263,8 @@ def train(a, checkpoint_callback=None, references=()):
     side = a.size + 2*a.halo
     gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')],
                           bnoise=parse_bnoise(a.bnoise), p_std=args.get('p_std'),
-                          photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail)
+                          photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail,
+                          bgr=tuple(map(float, a.bgr.split(','))) if a.bgr else None)
     if a.illum: det, _ = load_det(a.detector)
     else: args.update(heights=gen.heights())
     if a.emitter_arch == 'dense_det': args['det_ch'] = det.head[-1].in_channels

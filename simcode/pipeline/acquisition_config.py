@@ -99,7 +99,7 @@ DEFAULTS = {
                 pixel_integration='exact'),
     'train': dict(model=None, quick=False, quick_steps=30, heldout=None,
                   deterministic=False, all_labels=False, nnw=None, grad_steps=[], export_scenes=None,
-                  photon_scale=1., bright_tail=True, derive_scaling=False, dxy_range=None, readout=None, shared_frame_encoder=False, frame_ch=None, unet_ch=None, frame_unet_ch=None,
+                  photon_scale=1., bright_tail=True, bgr=None, derive_scaling=False, dxy_range=None, readout=None, shared_frame_encoder=False, frame_ch=None, unet_ch=None, frame_unet_ch=None,
                   continue_stages=False, steps=dict(detector=40000, emitter=18000, detector_pass2=40000, detector_pass2_mix=40000, detector_pass2_cont=40000, emitter_pass2=24000,
                              emitter_pass2_long=50000, emitter_pass2_final=50000),
                   init=dict(detector=None, emitter=None), extra=dict(detector='', emitter='', pass2='', detector_pass2='', emitter_pass2=''),

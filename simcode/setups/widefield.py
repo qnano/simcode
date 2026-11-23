@@ -18,6 +18,10 @@ class WidefieldSetup(Setup):
         if not isinstance(c['train']['bright_tail'], bool):
             raise ValueError('train.bright_tail must be true or false')
 
+        bgr = c['train']['bgr']
+        if bgr is not None and (len(bgr) != 2 or not all(type(v) in (int, float) and isfinite(v) for v in bgr) or not 0 < bgr[0] <= bgr[1]):
+            raise ValueError('train.bgr must be null or [lo, hi] with 0 < lo <= hi (photoelectrons / px / frame)')
+
     def stages(self, c):
         if c.get('channels') and len(c['channels']) > 1:
             return ['order', 'camera', 'registration']

@@ -68,6 +68,7 @@ QMED = {'0.5nM': 1260.0, '2.5nM': 1890.0}     # illumination_batch 'paper' mix: 
 P_STD_DEDICATED = 1.0   # first pass-2 detector stage (init = a pass-1 detector): the dedicated SIMCODE-pattern detector
 P_STD = 0.5             # pass-2 detector continuations and every pass-2 emitter-network stage (the 50 / 50 mix; out/p2generic g2ss)
 EM_PHOTONS = (40.0, 2500.0)                  # per-emitter photons of the per-emitter half of detector_batch (every model's value)
+BGR = (1.0, 30.0)                            # default scene background range, photoelectrons / px / frame (log-uniform)
 BRIGHT_TAIL = (0.1, 2000.0, 20000.0)         # (frac, lo, hi) window photons of the bright-tail draw (emitter_batch bright_tail)
 
 
@@ -96,7 +97,9 @@ def z_target_px(z_um, sim):
 
 
 class TrainingBatches:
-    def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None, photon_scale=1., bright_tail=True):
+    def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None, photon_scale=1., bright_tail=True, bgr=None):
+        self.bgr = None if bgr is None else tuple(float(v) for v in bgr)     # scene background range (e-/px/frame), None: the method default (1, 30)
+        if self.bgr is not None and not (0 < self.bgr[0] <= self.bgr[1]): raise ValueError('bgr must be 0 < lo <= hi')
         self.photon_scale = float(photon_scale)
         if not math.isfinite(self.photon_scale) or self.photon_scale <= 0:
             raise ValueError("photon_scale must be finite and positive")
@@ -161,7 +164,7 @@ class TrainingBatches:
             em['bright'] = em['bright'] * self.photon_scale
         return rs.scene(nb, em=em, **background)
 
-    def emitter_batch(self, nb, dens=(0.0005, 0.06), photons=(40.0, 6000.0), pair_frac=0.25, bgr=(1.0, 30.0), pair_curr=False,
+    def emitter_batch(self, nb, dens=(0.0005, 0.06), photons=(40.0, 6000.0), pair_frac=0.25, bgr=None, pair_curr=False,
               med_photons=None, em_photons=None, paper=False, tau_r=(2.0, 80.0), bright_tail=None):
         # bright_tail (iteration 31, critic 30 #5): (frac, lo, hi) -> that fraction of the emitters gets log-uniform lo-hi
         # fully-on window photons (x the TIRF factor) after the paper draw
@@ -185,7 +188,7 @@ class TrainingBatches:
             em['bright'] = torch.where(sel, bt, em['bright'])
         u = torch.rand(1).item()
         mode = 'flat' if u < 0.2 else ('struct' if u < 0.5 else 'fluct')
-        b0 = lu(*bgr, nb)
+        b0 = lu(*(bgr or self.bgr or BGR), nb)
         sdf = 0.4 * g(nb)
         dep = 0.5 + 0.5 * torch.rand(1).item()
         save = dict(rs.p)
@@ -201,7 +204,7 @@ class TrainingBatches:
 
 
     def detector_batch(self, nb, dens=(0.0005, 0.04), photons=(40.0, 6000.0), med_photons=(40.0, 2500.0), em_photons=None,
-                       pair_frac=0.25, pair_sep=(0.3, 3.0), bgr=(1.0, 30.0)):
+                       pair_frac=0.25, pair_sep=(0.3, 3.0), bgr=None):
         """detector batches of pass 1 (module doc)"""
         pre = '0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM'
         rs = self.pick(pre)
@@ -215,7 +218,7 @@ class TrainingBatches:
         em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
         u = torch.rand(1).item()
         mode = 'flat' if u < 0.2 else ('struct' if u < 0.5 else 'fluct')
-        b0 = lu(*bgr, nb)
+        b0 = lu(*(bgr or self.bgr or BGR), nb)
         sdf = 0.4 * g(nb)
         dep = 0.5 + 0.5 * torch.rand(1).item()
         save = dict(rs.p)
@@ -229,7 +232,7 @@ class TrainingBatches:
         return o
 
     def illumination_batch(self, nb, mix='paper', dens=(0.0005, 0.04), pair_frac=0.25, pair_sep=(0.5, 3.0), pair_curr=False,
-                           tau_r=(15.0, 80.0), bright_tail=(0.1, 2000.0, 20000.0), pert_scale=1.0, bgr=(1.0, 30.0),
+                           tau_r=(15.0, 80.0), bright_tail=(0.1, 2000.0, 20000.0), pert_scale=1.0, bgr=None,
                            photons=(40.0, 6000.0), det_em=(40.0, 2500.0), step_sd=(0.07, 0.25), pert_model='v1'):
         """batches of the pass-2 networks with the pattern estimate (module doc); needs the pass-2 setup (p_std)"""
         if self.p_std is None: raise ValueError('illumination_batch needs TrainingBatches(..., p_std=<share>) (the pass-2 setup)')
@@ -253,7 +256,7 @@ class TrainingBatches:
             em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
         u = torch.rand(1).item()
         mode = 'flat' if u < 0.2 else ('struct' if u < 0.5 else 'fluct')
-        b0 = lu(*bgr, nb)
+        b0 = lu(*(bgr or self.bgr or BGR), nb)
         sdf = 0.4 * g(nb)
         dep = 0.5 + 0.5 * torch.rand(1).item()
         save = dict(rs.p)

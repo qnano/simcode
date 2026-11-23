@@ -80,6 +80,7 @@ def parser():
     ap.add_argument('--stats', type=int, default=0, help='n > 0: training-mix statistics of n pass-1 batches only')
     ap.add_argument('--photon_scale', type=float, default=1.)
     ap.add_argument('--no_bright_tail', action='store_true')
+    ap.add_argument('--bgr', help='lo,hi: scene background range, photoelectrons/px/frame, log-uniform (default 1,30)')
     ap.add_argument('--sched', choices=('onecycle', 'step'), default='onecycle')
     ap.add_argument('--step_every', type=int)
     ap.add_argument('--wd', type=float)
@@ -131,7 +132,8 @@ def train(a):
     side = a.size + 2*a.halo
     gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')],
                           bnoise=parse_bnoise(a.bnoise), p_std=args.get('p_std'),
-                          photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail)
+                          photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail,
+                          bgr=tuple(map(float, a.bgr.split(','))) if a.bgr else None)
     net = load_for_training(a.init, a.illum, a.norm) if a.init else build(args, illum=bool(a.illum)).to(dev)
     source = scene_source(a, gen)
     evaluate = None

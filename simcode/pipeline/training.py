@@ -106,6 +106,7 @@ def run(ds):
                 if value is not None: a += ['--'+key, *map(str, value if isinstance(value, list) else [value])]
         if Tc['photon_scale'] != 1.: a += ['--photon_scale', str(Tc['photon_scale'])]
         if not Tc['bright_tail']: a.append('--no_bright_tail')
+        if Tc['bgr'] is not None: a += ['--bgr', ','.join(f'{v:g}' for v in Tc['bgr'])]
         if xt: a += xt.split()
         if name in ('detector_pass2', 'emitter_pass2'):
             a += Tc['extra'][name].split()
