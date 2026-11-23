@@ -123,7 +123,7 @@ class SimLive(Live):
     WINDOW, NWIN = 6, 3
     label_min = 60.
 
-    def __init__(self, args_json, seed, batch=None, calib=None, size=None, halo=None):
+    def __init__(self, args_json, seed, batch=None, calib=None, size=None, halo=None, bg=None):
         import torch
         from simcode import config
         from simcode.setups.widefield import scene_source
@@ -142,10 +142,15 @@ class SimLive(Live):
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=0, no_illum=0,
                             med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
                             pert_model='v1', bnoise=a.get('bnoise', ''))
+        if bg is not None:
+            # bg: background range per 6-frame sum (photoelectrons / px). The recipe draws the level per frame (emitter_batch bgr,
+            # log-uniform, default 1-30 per frame); only that range changes, to bg / WINDOW per frame. Everything else is the recipe.
+            import functools
+            self.gen.emitter_batch = functools.partial(self.gen.emitter_batch, bgr=(bg[0]/self.WINDOW, bg[1]/self.WINDOW))
         self.source = scene_source(e, self.gen, emitter=True)
         self.min_on, self.label_min = self.source.min_on, self.source.min_phot
         self.photon_scale = self.gen.photon_scale
-        self.bg_range = (self.WINDOW*1., self.WINDOW*30.)        # emitter_batch bgr (1, 30) photoelectrons / px / frame, x 6 frames per sum
+        self.bg_range = tuple(map(float, bg)) if bg is not None else (self.WINDOW*1., self.WINDOW*30.)        # emitter_batch bgr (1, 30) photoelectrons / px / frame, x 6 frames per sum
         self.generator_seed = seed
         torch.manual_seed(seed)
 
