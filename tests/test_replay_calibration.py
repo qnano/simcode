@@ -88,8 +88,11 @@ def test_retrain_recipe(tmp_path):
     assert not c['train']['bright_tail'] and c['train']['photon_scale'] == .8
     assert c['train']['model'] is c['process']['model'] is None
     old = photon_match.acquisition_config.load('simcode/pipeline/configs/1809_2.py')
-    for k in ('camera','movie','beads','psf','pattern','optics'):
+    for k in ('camera','movie','beads','pattern','optics'):
         assert old[k] == c[k]
+    # the retrain uses the paper's v4 per-axis PSF instead of a new in-situ fit; every other PSF setting as 1809_2
+    assert c['psf']['file'].endswith('calib_1809_2_psf_v4_axis.psf.zip') and 'm1809' in c['psf']['file']
+    assert {k: v for k, v in old['psf'].items() if k != 'file'} == {k: v for k, v in c['psf'].items() if k != 'file'}
     assert c['out'] != old['out']
     calls = []
     class LastStage(Exception): pass
