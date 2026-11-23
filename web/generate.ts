@@ -15,7 +15,7 @@ const beadCount = 12000,
 export async function generateMovie(
   s: Acquisition,
   signal: AbortSignal,
-  show: (frame: Float32Array, index: number) => void,
+  show: (frame: Float32Array, index: number, psf: Float32Array, driftNm: number[]) => void,
 ) {
   const { device } = await getDevice();
   signal.throwIfAborted();
@@ -59,7 +59,10 @@ export async function generateMovie(
     for (let t = 0; t < frameCount; t++) {
       signal.throwIfAborted();
       const time = (tau * t) / frameCount,
-        focus = radius + 0.08 + 0.035 * Math.sin(time);
+        dx = 0.28 * Math.sin(time),
+        dy = 0.21 * Math.sin(2 * time + 0.5),
+        dz = 0.12 * Math.sin(time),
+        focus = radius + 0.08 + dz;
       const images = [];
       for (let sy = 0; sy < shifts; sy++)
         for (let sx = 0; sx < shifts; sx++)
@@ -72,6 +75,8 @@ export async function generateMovie(
               I: 1,
               bg: 0,
             });
+      // A centered point emitter shares the optical model and focus with this exposure.
+      images.push({ x: 0, y: 0, ze: radius, f: focus, I: 1, bg: 0 });
       engine.setImages(images);
       await engine.run(images.length, 'psf');
       const bank = await engine.readPsf(images.length);
@@ -86,8 +91,8 @@ export async function generateMovie(
         angle = ((dir ? 104 : 13) * Math.PI) / 180,
         k = (tau * s.pixelNm) / 200;
       for (const bead of beads) {
-        const x = bead.x + 0.28 * Math.sin(time),
-          y = bead.y + 0.21 * Math.sin(2 * time + 0.5);
+        const x = bead.x + dx,
+          y = bead.y + dy;
         const u = (2 * x) / size - 1,
           v = (2 * y) / size - 1;
         const phase = k * (x * Math.cos(angle) + y * Math.sin(angle)) + 0.25 * u * v + (tau * (t % 3)) / 3;
@@ -119,7 +124,7 @@ export async function generateMovie(
           Math.max(0, Math.round(frame[i + 1] + Math.sqrt(frame[i + 1]) * a * Math.sin(b))) / s.gain;
       }
       frames.push(frame);
-      show(frame, t);
+      show(frame, t, bank.subarray(bank.length - roi * roi), [dx * s.pixelNm, dy * s.pixelNm, dz * 1000]);
       await new Promise<void>((resolve) => setTimeout(resolve, 40));
     }
     signal.throwIfAborted();

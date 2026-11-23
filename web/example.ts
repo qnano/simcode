@@ -1,3 +1,4 @@
+import { drawPsf, plot } from './live';
 import { frameCount, generateMovie, size } from './generate';
 import type { Acquisition } from './settings';
 import './example.css';
@@ -9,7 +10,7 @@ export function installMovieExample(settings: () => Acquisition) {
   const view = document.createElement('details');
   view.className = 'movie-example';
   view.innerHTML =
-    '<summary>Example: randomly generated bead movie</summary><div class="example-content"><canvas aria-label="Live preview of generated bead frames"></canvas><div><p>400 × 400 pixels · 100 frames · 12,000 beads</p><p class="frame-status" aria-live="polite"></p><progress aria-label="Movie generation progress"></progress><p><input type="button" value="Generate again" hidden> <a download="random-bead-movie.tif" hidden>Download TIFF</a></p></div></div>';
+    '<summary>Example: randomly generated bead movie</summary><div class="example-content"><canvas aria-label="Live preview of generated bead frames"></canvas><div class="truth"><figure><figcaption>True PSF</figcaption><canvas class="psf" aria-label="True point PSF at the current frame"></canvas></figure><figure><figcaption>True drift from frame 1 (nm)</figcaption><canvas class="trace" aria-label="True XYZ drift by frame"></canvas></figure></div><div class="example-actions"><p>400 × 400 pixels · 100 frames · 12,000 beads</p><p class="frame-status" aria-live="polite"></p><progress aria-label="Movie generation progress"></progress><p><input type="button" class="estimate-example" value="Estimate generated movie" hidden> <input type="button" class="again" value="Generate again" hidden> <a download="random-bead-movie.tif" hidden>Download TIFF</a></p></div></div>';
   inputs.after(view);
   const canvas = view.querySelector('canvas')!,
     g = canvas.getContext('2d')!;
@@ -17,8 +18,20 @@ export function installMovieExample(settings: () => Acquisition) {
   const image = g.createImageData(size, size);
   const progress = view.querySelector('progress')!,
     status = view.querySelector<HTMLElement>('.frame-status')!;
-  const again = view.querySelector('input')!,
+  const again = view.querySelector<HTMLInputElement>('.again')!,
     download = view.querySelector('a')!;
+  const estimate = view.querySelector<HTMLInputElement>('.estimate-example')!;
+  let generated: File | null = null;
+  const form = submit.form!;
+  estimate.onclick = () => {
+    if (!submit.disabled && generated) {
+      form.requestSubmit(submit);
+      document.querySelector('.estimator-live')?.scrollIntoView({ block: 'start' });
+    }
+  };
+  new MutationObserver(() => {
+    estimate.disabled = submit.disabled;
+  }).observe(submit, { attributes: true, attributeFilter: ['disabled'] });
   progress.max = frameCount;
   let active: AbortController | null = null;
   let installing = false;
@@ -44,13 +57,23 @@ export function installMovieExample(settings: () => Acquisition) {
     download.removeAttribute('href');
     download.hidden = true;
     again.hidden = true;
+    estimate.hidden = true;
+    generated = null;
     progress.value = 0;
     status.textContent = 'Preparing vectorial PSF…';
     g.clearRect(0, 0, size, size);
+    for (const c of view.querySelectorAll<HTMLCanvasElement>('.truth canvas'))
+      c.getContext('2d')!.clearRect(0, 0, c.width, c.height);
     try {
       const s = settings();
       let ceiling = 1;
-      const file = await generateMovie(s, controller.signal, (frame, t) => {
+      const drift: number[][] = [];
+      let first: number[] = [];
+      const file = await generateMovie(s, controller.signal, (frame, t, psf, motion) => {
+        if (!t) first = motion;
+        drift.push(motion.map((v, i) => v - first[i]));
+        drawPsf(view.querySelector('.psf')!, psf);
+        plot(view.querySelector('.trace')!, drift, frameCount, ['X', 'Y', 'Z'], 'Frame');
         if (t === 0) {
           const samples = frame.filter((_, i) => i % 97 === 0).sort();
           ceiling = Math.max(1, samples[Math.floor(samples.length * 0.995)] - s.offset);
@@ -74,6 +97,8 @@ export function installMovieExample(settings: () => Acquisition) {
       } finally {
         installing = false;
       }
+      generated = file;
+      estimate.hidden = false;
       download.href = URL.createObjectURL(file);
       download.hidden = false;
       status.textContent = '100 frames generated. Movie selected for fitting.';
@@ -93,9 +118,16 @@ export function installMovieExample(settings: () => Acquisition) {
   };
   again.onclick = () => void start();
   // Selecting a real file or changing its calibration takes priority over an in-flight example.
-  inputs.addEventListener('drop', cancel, true);
-  inputs.addEventListener('change', () => {
-    if (!installing) cancel();
+  function replaced(e: Event) {
+    if ((e.target as Element).closest('label') === movie.closest('label')) {
+      generated = null;
+      estimate.hidden = true;
+    }
+    cancel();
+  }
+  inputs.addEventListener('drop', replaced, true);
+  inputs.addEventListener('change', (e) => {
+    if (!installing) replaced(e);
   });
   document.querySelector('#settings')!.addEventListener('input', cancel);
 }

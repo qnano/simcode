@@ -1,8 +1,8 @@
 # SIMCODE bead calibration
 
-Use TorchPSF commit `8b1f7a1` or a compatible later version. Install the TorchPSF web dependencies with `npm ci` in its web directory. From this directory run `node serve.mjs` and open http://127.0.0.1:5177 in a WebGPU browser. Use `node serve.mjs --build` for a self-contained static site. A sibling torch-psf checkout is discovered automatically, or set TORCH_PSF_WEB to its web directory.
+Use TorchPSF commit `8d48d17` or a compatible later version. Install the TorchPSF web dependencies with `npm ci` in its web directory. From this directory run `node serve.mjs` and open http://127.0.0.1:5177 in a WebGPU browser. Use `node serve.mjs --build` for a self-contained static site. A sibling torch-psf checkout is discovered automatically, or set TORCH_PSF_WEB to its web directory.
 
-Open **Example: randomly generated bead movie** below the file inputs to watch a 100-frame, 400 × 400 movie render from 12,000 randomly placed beads. Each frame uses the current optical and camera settings, two 200 nm illumination patterns, and XYZ drift. The completed TIFF is selected for fitting and available to download. Closing the view during generation cancels it.
+Open **Example: randomly generated bead movie** below the file inputs to watch a 100-frame, 400 × 400 movie render from 12,000 randomly placed beads. Each frame uses the current optical and camera settings, two 200 nm illumination patterns, and XYZ drift with a ±120 nm axial excursion. The right-hand preview shows the true point-emitter PSF at the current focus and XYZ displacement relative to frame one. Choose **Estimate generated movie** to fit the completed TIFF. The estimator displays the current point PSF, optical search score, focus, Z6 astigmatism and per-frame drift. With a calibration stack it also displays the stack fit likelihood during pupil estimation. Closing the view during generation cancels it.
 
 Valid acquisition settings are remembered in a first-party browser cookie for one year. The optional stack step can be cleared to restore automatic TIFF spacing.
 
