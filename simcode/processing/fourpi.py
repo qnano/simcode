@@ -73,6 +73,10 @@ def process_file(rd, fr, ctx, a, fi, nfr):
     plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
     pf = Prefetch(rd, plan)
     acc = {k: [] for k in ('w', 'cx', 'cy', 'doff', 'img', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn')}
+    orientation_keys = ()
+    if getattr(net, "orientation", None) is not None:
+        orientation_keys = ("g", "theta", "phi", "orientation_cov", "orientation_moments", "orientation_moment_cov")
+        acc.update({k: [] for k in orientation_keys})
     t0 = time.time()
     # ---- A: read, detect, patches, network (prior + photon read-outs)
     for a0, a1 in plan:
@@ -95,10 +99,17 @@ def process_file(rd, fr, ctx, a, fi, nfr):
             img, doff, ok = fr.patches(E, w, cy, cx, window=T)
             sel = torch.nonzero(ok)[:, 0]
             img = img[sel]; doff = doff[sel]
+            if not len(sel): continue
             outs = [net(img[i:i + a.batch], doff[i:i + a.batch], learned=a.learned) for i in range(0, len(sel), a.batch)]
             o = {k: torch.cat([u[k] for u in outs]) for k in ('Y', 'dxy', 'z', 'ls')}
+            if orientation_keys:
+                from simcode.emitter.orientation import table_fields
+                decoded = [table_fields(u) for u in outs]
+                o.update({k: torch.cat([u[k] for u in decoded]) for k in orientation_keys})
             kp = o['Y'][..., 0].sum((1, 2)) >= a.min_photons
             o = {k: v[kp] for k, v in o.items()}; img = img[kp]; doff = doff[kp]; sel = sel[kp]
+        for k in orientation_keys:
+            acc[k].append(o[k].cpu().numpy())
         for k, v in (('w', w[sel] + a0 // T), ('cx', cx[sel]), ('cy', cy[sel]), ('doff', doff), ('img', img.half()), ('dxy', o['dxy']), ('z', o['z']),
                      ('ls', o['ls']), ('I', o['Y'][..., 0].sum(2)), ('pdet', pd[sel]), ('nn', dd[sel])):
             acc[k].append(v.cpu().numpy())
@@ -192,6 +203,7 @@ def process_file(rd, fr, ctx, a, fi, nfr):
                on=np.ones(n, bool), kin=C['kin'], ton=C['ton'], toff=C['toff'], chi2=C['chi2'], dof=dof, good=good, chi2_on=C['chi2_on'], chi2_free=C['chi2_kin'],
                Phi0=Phi0.cpu().numpy(), zprior=R['z'], szprior=np.exp(R['ls'][:, 2]), xprior=Xp[:, 0], yprior=Xp[:, 1], cx=R['cx'], cy=R['cy'],
                w=R['w'], frame=R['w'] * T, nn=R['nn'], Tsum=Tsum, pdet=R['pdet'], bg=C['bg'], cs=C['cs'], file_index=fi)
+    out.update({k: R[k] for k in orientation_keys})
     if a.unwrap_r_px > 0: out['wrap'] = C['wrap']; out['zref'] = C['zref']
     g2 = good & (Tsum > 2000) & (Tsum < 4000)
     px = ctx['px_nm']

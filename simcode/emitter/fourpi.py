@@ -193,7 +193,7 @@ def nll_prior(x, y, z, o):
 # -------------------------------------------------------------------------------------------------------------- FourPiEmitterNet
 class FourPiEmitterNet(nn.Module):
     def __init__(self, P=15, ch=64, nblk=4, wins=WINDOWS_K, bound=1.0, prior_ch=96, prior_nblk=4, nbr_in=False, train_prior=False,
-                 T=6, zmax=0.6, vread=VREAD, excess=True):
+                 T=6, zmax=0.6, vread=VREAD, excess=True, orientation=False):
         """T frames per window (the prior's input; the window network itself sees only frame-symmetric context);
         zmax: prior z range (um); vread: read variance per pixel (e^2) of the camera; excess: the pixel variance includes
         the excess of the frame-mean image over the model at the prior (neighbours; False for single frames, where that
@@ -213,6 +213,8 @@ class FourPiEmitterNet(nn.Module):
         nn.init.zeros_(self.mlp[-1].weight); nn.init.zeros_(self.mlp[-1].bias)
         self.lut = None
         self.vread = vread      # read variance per pixel (e^2); K x for K summed frames (set by the caller)
+        from simcode.emitter.orientation import OrientationHead
+        self.orientation = OrientationHead(T) if orientation else None
         self.excess = excess
         self.use_cs = True      # False: the learned window change and background with the analytic covariance (scale 1)
 
@@ -281,7 +283,8 @@ class FourPiEmitterNet(nn.Module):
         S = torch.einsum('nckuv,ncluv,ntcuv->ntckl', Wp, Wp, vp)
         S = S + 1e-6 * torch.diagonal(S, dim1=-2, dim2=-1).mean(-1)[..., None, None] * torch.eye(K, device=dev)
         Lb0 = torch.linalg.cholesky(S)
-        return dict(Y=Y, Lb0=Lb0, cs=cs, Lb=Lb0 * cs[:, None, None, None, None], Wsum=Wp.sum((-1, -2)), W=Wp, p0=p0,
+        orientation = self.orientation(img, doff) if self.orientation is not None and at is None else {}
+        return dict(**orientation, Y=Y, Lb0=Lb0, cs=cs, Lb=Lb0 * cs[:, None, None, None, None], Wsum=Wp.sum((-1, -2)), W=Wp, p0=p0,
                     bgc=bgc, bg=bgc[:, None].expand(n, T, 4), dxy=dxy_o, z=z_o, ls=ls_o)
 
 
@@ -410,7 +413,7 @@ def load(tag_or_path, dev='cuda', work=None):
     (net in eval mode, checkpoint dict), by the architecture tag args['arch']"""
     from simcode.psf import fourpi_spline
     f = checkpoint_path(tag_or_path, work)
-    ck = torch.load(f, weights_only=False)
+    ck = torch.load(f, map_location=dev, weights_only=False)
     a = ck['args']
     cls = ARCH_TAGS.get(a.get('arch')) or FOURPI_ARCH_TAGS.get(a.get('arch'))
     if cls is None:
@@ -419,7 +422,7 @@ def load(tag_or_path, dev='cuda', work=None):
     zr = tuple(a['zlut']) if a.get('zlut') else (-0.6, 0.6)
     if cls == 'FourPiEmitterNet':
         if a.get('arch') == 'fourpi_emitter': tg.update(vread=a['vread'], excess=a.get('excess', True))
-        net = FourPiEmitterNet(ch=a['ch'], nblk=a['nblk'], wins=tuple(tuple(w) for w in a['wins']), bound=a.get('bound', 1.0), nbr_in=a.get('nbr_in', False), **tg).to(dev).eval()
+        net = FourPiEmitterNet(orientation=a.get('orientation', False), ch=a['ch'], nblk=a['nblk'], wins=tuple(tuple(w) for w in a['wins']), bound=a.get('bound', 1.0), nbr_in=a.get('nbr_in', False), **tg).to(dev).eval()
         net.load_state_dict(ck['state']); net.lut = fourpi_spline(ck['psf'], 15, z_range=zr, device=dev)
         return net, ck
     net = FourPiPrior(ch=a['ch'], nblk=a['nblk'], **tg).to(dev).eval()

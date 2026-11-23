@@ -1,6 +1,18 @@
-# 4Pi-SIMCODE orientation: plan for later (user decision 2026-11-22)
+# 4Pi-SIMCODE orientation: per-window orientation network
 
 Private (simcode-dev only; never jcnossen/simcode or qnano/simcode).
+
+## Train and use the orientation readout
+
+Start from a trained six-frame FourPiEmitterNet localization checkpoint and a polarized calibration JSON for that acquisition. This command trains the orientation module on simulated camera patches and saves it together with the existing localization weights.
+
+    python -m simcode.training.fourpi_orientation --init path/to/emitter.pt --psf path/to/NPC_pol.json --out runs/4pi_orientation
+
+Set `fourpi.emitter` in the processing config to `runs/4pi_orientation/final.pt`. Each retained localization receives one prediction from its four-channel, six-frame patch. Earlier checkpoints keep their existing output columns.
+
+The head predicts an antipodally symmetric emission tensor and a Gaussian uncertainty in its five independent entries (xx, yy, xy, xz, yz). The localization table contains `g`, `theta`, `phi`, `orientation_cov` (3 by 3, in that order), `orientation_moments` and `orientation_moment_cov`. Angles are in radians in camera coordinates, with the dipole axis represented on the upper hemisphere. Angular covariance uses a local linear approximation. Near isotropy or a pole, use the moment covariance for analysis.
+
+Training simulates polarized detection, two orthogonally polarized excitation directions, partial-window emission, other emitters and camera noise. The validation gates below are pending. There are no trained orientation weights in the repository.
 
 ## Decision
 - The post-hoc approach (a separate per-event pixel MLE with the polarised dipole PSF, run after SIMCODE on image patches)

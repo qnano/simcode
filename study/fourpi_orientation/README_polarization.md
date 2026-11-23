@@ -35,21 +35,4 @@ Paths are relative to the simcode-dev root.
 - `fourpi_pol_refit.py`: refits the bead calibration with `PolarizedFourPiPSF` and writes `<cell>_pol.json`. This is
   the NPC_pol state used by simcode2's fourpi_pol runs.
 
-## study/fourpi_orientation/pilot/
-
-Orientation pilot on NPC file 010, qnano1, 2026-11-20/21.
-
-- `build_spline.py`: dipole-resolved 4Pi spline of a state (6 dipole responses per phase component and channel). It
-  checks that the isotropic contraction equals SIMCODE's own table.
-- `events.py`: links table rows into binding events (≥5 windows) and re-cuts their raw patches with the production
-  front end.
-- `fit.py`: per-event emission-tensor fit (u, g) with per-window x, y, z, F and bg. It also fits an isotropic model and
-  a simulated isotropic control. Runs on CPU or GPU (`--device`, `--mem-frac`, `--skip-events` to resume).
-- `rings.py`: in-plane dipole angle relative to the local NPC ring (radial vs tangential), using simcode2's pore
-  recipe, plus the camera-frame angle distribution.
-
-Pilot result, 800 events: the fitted g is model mismatch, not orientation.
-- Polarisation PSF: g median 0.12. Simulated isotropic emitters give 0.013; the bead floor is 0.06–0.08.
-- Angle to the pores is uniform (mean 43°; uniform is 45°).
-- Camera-frame in-plane angles cluster at 105–120°.
-- Production PSF: g 0.40, almost all in-plane, locked to two camera directions.
+Per-window inference and training are described in [the orientation network notes](../../docs/notes/4pi_orientation_network.md).

@@ -72,8 +72,25 @@ class FourPiPatchSim:
         """expected per-channel image per frame-angle: [n,A,4,P,P] for angle offsets delta_a"""
         return torch.stack([self.lut.evaluate(pos, Phi + self.delta[a]) for a in range(len(self.delta))], 1)
 
+    def oriented_dipoles(self, n):
+        axis = torch.randn(n, 3, device=self.dev, generator=self.g)
+        axis = torch.nn.functional.normalize(axis, dim=1)
+        g = self.u(n) * (self.u(n) >= .1)  # include exactly isotropic emitters
+        eye = torch.eye(3, device=self.dev)
+        M = (1-g[:, None, None])*eye/3 + g[:, None, None]*axis[:, :, None]*axis[:, None, :]
+        return axis, g, M
+
+    def oriented_image(self, optics, M, x, y, z, doff, phase):
+        xyz = torch.stack([x, y, z], 1)
+        return torch.stack([optics(xyz, dipM=M, phi=phase+delta, offsets=doff)
+                            for delta in self.delta], 1).clamp_min(0)
+
+    def photoselection(self, M):
+        # Angle 0 excites y-polarized dipoles; angle 1 excites x-polarized dipoles.
+        return 3*torch.stack([M[:,1,1], M[:,0,0]], 1).repeat_interleave(3, dim=1)
+
     def sample(self, n, F=(60.0, 2500.0), zr=(-0.45, 0.45), bg=(0.2, 2.0), p_nb=0.5, nb_max=3, jit=0.35,
-               m=(0.6, 0.95), rn=1.14, offerr=0.2, p_on=0.6, eps_range=0.3):
+               m=(0.6, 0.95), rn=1.14, offerr=0.2, p_on=0.6, eps_range=0.3, orientation_psf=None, phase_slope=0.):
         d, P, T = self.dev, self.P, self.T
         x = torch.randn(n, device=d, generator=self.g) * jit
         y = torch.randn(n, device=d, generator=self.g) * jit
@@ -92,9 +109,16 @@ class FourPiPatchSim:
         ang = torch.tensor(self.ang, device=d)
         mu = torch.zeros(n, T, 4, P, P, device=d)
         Tt = torch.zeros(n, T, 4, device=d); Ct = torch.zeros(n, T, 4, device=d)
+        oriented = None
+        if orientation_psf is not None:
+            if not self.with_pattern:
+                raise ValueError("Orientation training expects a six-frame SIM window")
+            axis, anisotropy, M = self.oriented_dipoles(n)
+            oriented = self.oriented_image(orientation_psf, M, x, y, z, doff, Phi0+phase_slope*z)
+            Nt = Nt * self.photoselection(M)
         for c in range(4):
             pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
-            g = self.render_ch(pc, Phi0, c)                      # [n,A,P,P]
+            g = self.render_ch(pc, Phi0, c) if oriented is None else oriented[:, :, c]
             gt = g[:, ang]                                       # [n,T,P,P]
             w = torch.exp(-((self.ox[None] - pc[:, 0, None, None]) ** 2 + (self.oy[None] - pc[:, 1, None, None]) ** 2)
                           / (2 * self.wsd ** 2))
@@ -116,9 +140,14 @@ class FourPiPatchSim:
             Fn = self.lu(k, *F); qn = self.kinetics(k, p_on)
             Ntn = Fn[:, None] * qn * self.pattern(xn, yn, mm[sel], eps[sel])
             Phin = Phi0[sel] + 0.05 * torch.randn(k, device=d, generator=self.g)
+            oriented_nb = None
+            if orientation_psf is not None:
+                _, _, Mn = self.oriented_dipoles(k)
+                oriented_nb = self.oriented_image(orientation_psf, Mn, xn, yn, zn, doff[sel], Phin+phase_slope*zn)
+                Ntn = Ntn * self.photoselection(Mn)
             for c in range(4):
                 pc = torch.stack([xn + doff[sel, c, 0], yn + doff[sel, c, 1], zn], 1)
-                g = self.render_ch(pc, Phin, c)[:, ang]
+                g = (self.render_ch(pc, Phin, c) if oriented_nb is None else oriented_nb[:, :, c])[:, ang]
                 mu[sel, :, c] += Ntn[:, :, None, None] * g
             nbinfo.append(dict(sel=sel, x=xn, y=yn, z=zn, N=Ntn))
         b = self.lu(n * 4, *bg).reshape(n, 1, 4, 1, 1)
@@ -127,5 +156,6 @@ class FourPiPatchSim:
         lam = mu + bgim
         img = torch.poisson(lam, generator=self.g) + rn * torch.randn(lam.shape, device=d, generator=self.g) \
             + offerr * torch.randn(n, 1, 4, P, P, device=d, generator=self.g)
-        return dict(img=img, mu=mu, mu0=mu0, bg=bgim, x=x, y=y, z=z, Phi0=Phi0, Nt=Nt, q=q, F=Fm, m=mm, eps=eps, doff=doff,
+        labels = dict(axis=axis, g=anisotropy) if orientation_psf is not None else {}
+        return dict(**labels, img=img, mu=mu, mu0=mu0, bg=bgim, x=x, y=y, z=z, Phi0=Phi0, Nt=Nt, q=q, F=Fm, m=mm, eps=eps, doff=doff,
                     T=Tt, C=Ct, nnb=nnb, nb=nbinfo)
