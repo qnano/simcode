@@ -1,3 +1,5 @@
+import { installMovieExample } from './example';
+import { acquisitionSettings } from './settings';
 import { mount, download } from 'torch-dense/app';
 import { modulation } from './modulation';
 mount('SIMCODE bead calibration', async (r, out) => {
@@ -54,3 +56,5 @@ mount('SIMCODE bead calibration', async (r, out) => {
   const blob = await new Promise<Blob | null>((resolve) => c.toBlob(resolve));
   if (blob) download(out, 'fov-overview.png', blob, 'image/png');
 });
+
+installMovieExample(acquisitionSettings());

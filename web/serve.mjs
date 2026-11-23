@@ -15,7 +15,7 @@ const config = {
   root,
   configFile: false,
   base: './',
-  resolve: { alias: { 'torch-dense': join(torch, 'src', 'dense') } },
+  resolve: { alias: { 'torch-dense': join(torch, 'src', 'dense'), 'torch-web': join(torch, 'src') } },
   server: { host: '127.0.0.1', port: 5177, strictPort: true, fs: { allow: [root, torch] } },
   build: { target: 'es2022' },
 };

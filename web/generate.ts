@@ -1,0 +1,134 @@
+import { getDevice } from 'torch-web/gpu/device';
+import { VecEngine } from 'torch-web/gpu/ops';
+import { tiffStackBlob } from 'torch-web/psfgrab/tiffstack';
+import type { Acquisition } from './settings';
+
+export const size = 400,
+  frameCount = 100;
+const beadCount = 12000,
+  roi = 13,
+  shifts = 3,
+  tau = 2 * Math.PI;
+
+// Subpixel stamps are shared across beads. Each stamp averages six sphere nodes
+// whose second moments equal those of a uniformly fluorescent solid bead.
+export async function generateMovie(
+  s: Acquisition,
+  signal: AbortSignal,
+  show: (frame: Float32Array, index: number) => void,
+) {
+  const { device } = await getDevice();
+  signal.throwIfAborted();
+  const engine = new VecEngine(
+    device,
+    {
+      pixel_um: s.pixelNm / 1000,
+      NA: s.na,
+      wavelength_um: s.wavelengthNm / 1000,
+      n_imm: s.immersionIndex,
+      n_med: s.sampleIndex,
+      roisize: roi,
+      npupil: 32,
+      oversample: 2,
+      zernike_noll: [6],
+    },
+    [],
+  );
+  const frames: Float32Array[] = [];
+  try {
+    engine.setZernike([0.075]);
+    const beads = Array.from({ length: beadCount }, () => ({
+      x: Math.random() * size,
+      y: Math.random() * size,
+      I: 2500 + 4000 * Math.random(),
+    }));
+    const radius = s.diameterNm / 2000,
+      node = radius * Math.sqrt(3 / 5);
+    const nodes = node
+      ? [
+          [node, 0, 0],
+          [-node, 0, 0],
+          [0, node, 0],
+          [0, -node, 0],
+          [0, 0, node],
+          [0, 0, -node],
+        ]
+      : [[0, 0, 0]];
+    const q = (Math.PI * s.diameterNm) / 200;
+    const transfer = q < 0.001 ? 1 : (3 * (Math.sin(q) - q * Math.cos(q))) / q ** 3;
+    for (let t = 0; t < frameCount; t++) {
+      signal.throwIfAborted();
+      const time = (tau * t) / frameCount,
+        focus = radius + 0.08 + 0.035 * Math.sin(time);
+      const images = [];
+      for (let sy = 0; sy < shifts; sy++)
+        for (let sx = 0; sx < shifts; sx++)
+          for (const [nx, ny, nz] of nodes)
+            images.push({
+              x: sx / shifts + (nx * 1000) / s.pixelNm,
+              y: sy / shifts + (ny * 1000) / s.pixelNm,
+              ze: radius + nz,
+              f: focus,
+              I: 1,
+              bg: 0,
+            });
+      engine.setImages(images);
+      await engine.run(images.length, 'psf');
+      const bank = await engine.readPsf(images.length);
+      signal.throwIfAborted();
+      const stamps = new Float32Array(shifts * shifts * roi * roi);
+      for (let i = 0; i < stamps.length; i++) {
+        const base = Math.floor(i / (roi * roi)) * nodes.length * roi * roi + (i % (roi * roi));
+        for (let j = 0; j < nodes.length; j++) stamps[i] += bank[base + j * roi * roi] / nodes.length;
+      }
+      const frame = new Float32Array(size * size).fill(25);
+      const dir = Math.floor((t % 6) / 3),
+        angle = ((dir ? 104 : 13) * Math.PI) / 180,
+        k = (tau * s.pixelNm) / 200;
+      for (const bead of beads) {
+        const x = bead.x + 0.28 * Math.sin(time),
+          y = bead.y + 0.21 * Math.sin(2 * time + 0.5);
+        const u = (2 * x) / size - 1,
+          v = (2 * y) / size - 1;
+        const phase = k * (x * Math.cos(angle) + y * Math.sin(angle)) + 0.25 * u * v + (tau * (t % 3)) / 3;
+        const flux =
+          bead.I *
+          (dir ? 1 : 1.12 - 0.16 * u) *
+          (1 + transfer * (dir ? 0.88 + 0.05 * v : 0.84 + 0.06 * u) * Math.cos(phase));
+        const xx = Math.round(x * shifts),
+          yy = Math.round(y * shifts);
+        const left = Math.floor(xx / shifts) - (roi >> 1),
+          top = Math.floor(yy / shifts) - (roi >> 1);
+        const start =
+          ((((yy % shifts) + shifts) % shifts) * shifts + (((xx % shifts) + shifts) % shifts)) * roi * roi;
+        for (let py = Math.max(0, -top); py < Math.min(roi, size - top); py++) {
+          const row = (top + py) * size + left,
+            stamp = start + py * roi;
+          for (let px = Math.max(0, -left); px < Math.min(roi, size - left); px++)
+            frame[row + px] += flux * stamps[stamp + px];
+        }
+      }
+      // Normal approximation to photon shot noise (background >= 25 photons).
+      for (let i = 0; i < frame.length; i += 2) {
+        const a = Math.sqrt(-2 * Math.log(1 - Math.random())),
+          b = tau * Math.random();
+        frame[i] =
+          s.offset + Math.max(0, Math.round(frame[i] + Math.sqrt(frame[i]) * a * Math.cos(b))) / s.gain;
+        frame[i + 1] =
+          s.offset +
+          Math.max(0, Math.round(frame[i + 1] + Math.sqrt(frame[i + 1]) * a * Math.sin(b))) / s.gain;
+      }
+      frames.push(frame);
+      show(frame, t);
+      await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    }
+    signal.throwIfAborted();
+    return new File(
+      [tiffStackBlob(frames, frameCount, 1, size, size, { axis: 'frames' })],
+      'random-bead-movie.tif',
+      { type: 'image/tiff' },
+    );
+  } finally {
+    engine.destroy();
+  }
+}

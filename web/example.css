@@ -1,0 +1,38 @@
+.movie-example {
+  border-block: 1px solid #dce6e4;
+  padding: 0.85rem 0;
+}
+.movie-example summary {
+  font-weight: 600;
+}
+.example-content {
+  display: grid;
+  grid-template-columns: minmax(160px, 280px) 1fr;
+  gap: 1.5rem;
+  align-items: center;
+  margin-top: 1rem;
+}
+.example-content canvas {
+  width: 100%;
+  aspect-ratio: 1;
+  background: #101918;
+  border-radius: 0.35rem;
+}
+.example-content progress {
+  width: min(100%, 18rem);
+  accent-color: #125a60;
+}
+.example-content input[type='button'] {
+  cursor: pointer;
+  padding: 0.4rem 0.6rem;
+}
+.example-content a {
+  color: #125a60;
+  margin-left: 0.5rem;
+}
+@media (max-width: 600px) {
+  .example-content {
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+  }
+}
