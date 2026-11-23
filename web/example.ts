@@ -26,7 +26,6 @@ export function installMovieExample(settings: () => Acquisition) {
   estimate.onclick = () => {
     if (!submit.disabled && generated) {
       form.requestSubmit(submit);
-      document.querySelector('.estimator-live')?.scrollIntoView({ block: 'start' });
     }
   };
   new MutationObserver(() => {

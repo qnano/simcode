@@ -80,6 +80,9 @@ export function plot(
 export function liveEstimator() {
   let panel: HTMLElement,
     engine: VecEngine | null = null;
+  let frameImage: ImageData | undefined;
+  let brightness = 1;
+  let frameCanvas: HTMLCanvasElement, frameLabel: HTMLElement, frameContext: CanvasRenderingContext2D;
   let scoreStage = '',
     scores: number[][] = [],
     motion: number[][] = [],
@@ -89,12 +92,76 @@ export function liveEstimator() {
       panel = document.querySelector<HTMLElement>('.estimator-live') ?? document.createElement('section');
       panel.className = 'estimator-live';
       document.querySelector('article')!.before(panel);
-      panel.innerHTML =
-        '<h2>Live estimator</h2><div class="estimate-grid"><figure><figcaption>Current PSF</figcaption><canvas class="psf" aria-label="Current fitted point PSF"></canvas><small class="parameters">Preparing optics…</small></figure><div><figure class="objective" hidden><figcaption>Optical search score</figcaption><canvas aria-label="Optical search score by trial"></canvas></figure><figure class="motion" hidden><figcaption>Estimated drift from frame 1 (nm)</figcaption><canvas aria-label="Estimated XYZ drift by frame"></canvas></figure></div></div>';
+      const form = document.querySelector<HTMLFormElement>('main form')!;
+      const purpose = document.querySelector<HTMLElement>('#purpose')!;
+      const status = document.querySelector<HTMLElement>('main [role=status]')!;
+      const example = form.querySelector<HTMLDetailsElement>('.movie-example');
+      if (example) example.open = false;
+      form.hidden = true;
+      purpose.hidden = true;
+      panel.hidden = false;
+      panel.tabIndex = -1;
+      panel.innerHTML = `
+        <header class="estimator-heading"><h2>Live estimator</h2><button type="button" hidden>Back to inputs</button></header>
+        <div class="estimate-grid">
+          <figure class="processing-movie"><figcaption>Input movie</figcaption>
+            <canvas aria-label="Movie frame being processed" hidden></canvas><small>Opening movie�</small>
+          </figure>
+          <div>
+            <figure><figcaption>Current PSF</figcaption><canvas class="psf" aria-label="Current fitted point PSF"></canvas><small class="parameters">Preparing optics�</small></figure>
+            <figure class="objective" hidden><figcaption>Optical search score</figcaption><canvas aria-label="Optical search score by trial"></canvas></figure>
+            <figure class="motion" hidden><figcaption>Estimated drift from frame 1 (nm)</figcaption><canvas aria-label="Estimated XYZ drift by frame"></canvas></figure>
+          </div>
+        </div>`;
+      panel.querySelector('header')!.after(status);
+      panel.querySelector('button')!.onclick = () => {
+        panel.before(status);
+        status.textContent = '';
+        panel.hidden = true;
+        form.hidden = false;
+        purpose.hidden = false;
+        form.querySelector<HTMLInputElement>('input')?.focus();
+      };
+      frameImage = undefined;
+      frameCanvas = panel.querySelector('.processing-movie canvas')!;
+      frameLabel = panel.querySelector('.processing-movie small')!;
+      frameContext = frameCanvas.getContext('2d')!;
+      panel.focus({ preventScroll: true });
+      panel.scrollIntoView({ block: 'start' });
       scoreStage = '';
       scores = [];
       motion = [];
       origin = [];
+    },
+    frame(
+      pixels: Float32Array,
+      width: number,
+      height: number,
+      index: number,
+      total: number,
+      stage: 'read' | 'fit',
+    ) {
+      if (!frameImage) {
+        frameCanvas.width = width;
+        frameCanvas.height = height;
+        frameCanvas.hidden = false;
+        frameImage = frameContext.createImageData(width, height);
+        const stride = Math.max(1, Math.floor(pixels.length / 4096));
+        const sample = Float32Array.from(
+          { length: Math.ceil(pixels.length / stride) },
+          (_, i) => pixels[i * stride],
+        ).sort();
+        brightness = Math.max(1, sample[Math.floor((sample.length - 1) * 0.995)]);
+      }
+      // Fixed exposure across frames preserves temporal intensity modulation.
+      const rgba = frameImage.data;
+      for (let i = 0; i < pixels.length; i++) {
+        const level = 255 * Math.sqrt(pixels[i] / brightness);
+        rgba[4 * i] = rgba[4 * i + 1] = rgba[4 * i + 2] = level;
+        rgba[4 * i + 3] = 255;
+      }
+      frameContext.putImageData(frameImage, 0, 0);
+      frameLabel.textContent = (stage === 'fit' ? 'Fitting' : 'Reading') + ' frame ' + index + ' / ' + total;
     },
     async update(dev: GPUDevice, u: MovieIteration) {
       const m = u.model;
@@ -151,6 +218,8 @@ export function liveEstimator() {
       }
     },
     end() {
+      panel.querySelector('button')!.hidden = false;
+      frameImage = undefined;
       engine?.destroy();
       engine = null;
     },

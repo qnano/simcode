@@ -58,7 +58,6 @@
   background: #101918;
 }
 .example-content .trace,
-.estimate-grid figure:not(:first-child) canvas,
 .estimate-grid .objective canvas,
 .estimate-grid .motion canvas {
   width: 100%;
@@ -69,7 +68,7 @@
 }
 .estimate-grid {
   display: grid;
-  grid-template-columns: minmax(150px, 1fr) 2fr;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   gap: 1rem;
 }
 .estimator-live {
@@ -93,4 +92,28 @@
   .estimate-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.estimator-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  letter-spacing: normal;
+  color: inherit;
+  font-size: inherit;
+}
+.estimator-heading h2 {
+  margin: 0;
+}
+.processing-movie canvas {
+  width: 100%;
+  height: auto;
+  background: #101918;
+  border-radius: 0.35rem;
+}
+.processing-movie small {
+  display: block;
+  margin-top: 0.45rem;
+  font-variant-numeric: tabular-nums;
 }
