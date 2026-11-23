@@ -17,6 +17,15 @@ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU')
 Q = [1, 99]
 
 
+@pytest.fixture(autouse=True)
+def _seeded_global_rng():
+    """The scene generators draw from torch's GLOBAL RNG (seed= only seeds the acquisition sim) and the tests check 1 / 99 % quantiles of a few dozen
+    random fields, so unseeded they flake (~3 %) depending on what ran before. Fork + seed the global RNG: deterministic, assertions unchanged."""
+    with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
+        torch.manual_seed(0)
+        yield
+
+
 def _cfg_1809():
     return C.load(str(CFG/'1809_2_retrain.py'))
 
