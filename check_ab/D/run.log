@@ -1,0 +1,19 @@
+scaling {"input_scale": 15.33, "input_offset": 43.0, "bg_max": 96.0, "phot_max": 16000.0, "z_max": 900.0} batch 64 epoch_batches 156 emitter_avg 29.888671875
+== output stats init: 2097152 px; p median 0.000335 p99 0.034 max 1 frac p>0.5 0.004596 frac p>0.1 0.00757
+   [all px] x@+-1 0.993 y@+-1 0.940 z@+-1 0.907 | sigma clamps (0.001 / 3) sig_phot: lo 0.156 hi 0.319 sig_x: lo 0.002 hi 0.907 sig_y: lo 0.660 hi 0.039 sig_z: lo 1.000 hi 0.000
+   [px p>0.1] x@+-1 0.962 y@+-1 0.928 z@+-1 0.895 | sigma clamps (0.001 / 3) sig_phot: lo 0.154 hi 0.369 sig_x: lo 0.015 hi 0.655 sig_y: lo 0.601 hi 0.071 sig_z: lo 0.998 hi 0.000
+[W1123 01:15:45.939138778 CUDACachingAllocator.cpp:3933] memory allocation failed with OOM on device 0 while trying to allocate 620756992 bytes (free: 346030080, total: 25296044032).
+{"step": 39, "check_validation_loss": 37532.415283203125, "lr": 5.1246093749999995e-05}
+   step 40 t 57s  0.70 steps/s (incl. eval)
+{"step": 79, "check_validation_loss": 59680.57763671875, "lr": 9.765234374999999e-05}
+   step 80 t 114s  0.70 steps/s (incl. eval)
+{"step": 119, "check_validation_loss": 59680.57763671875, "lr": 0.00014405859375}
+   step 120 t 171s  0.71 steps/s (incl. eval)
+pathological loss 1996.8 per emitter, re-initialising (DECODE auto-restart 1)
+{"step": 159, "check_validation_loss": 121543.28125, "lr": 9.48046875e-06}
+   step 160 t 230s  0.67 steps/s (incl. eval)
+== 160 steps in 230s = 0.69 steps/s overall, restarts 1
+== final val loss (per frame) 121543
+== output stats final: 2097152 px; p median 0.000335 p99 0.141 max 1 frac p>0.5 0.006536 frac p>0.1 0.01073
+   [all px] x@+-1 0.990 y@+-1 0.945 z@+-1 0.908 | sigma clamps (0.001 / 3) sig_phot: lo 0.102 hi 0.519 sig_x: lo 0.006 hi 0.800 sig_y: lo 0.577 hi 0.076 sig_z: lo 1.000 hi 0.000
+   [px p>0.1] x@+-1 0.956 y@+-1 0.931 z@+-1 0.896 | sigma clamps (0.001 / 3) sig_phot: lo 0.116 hi 0.512 sig_x: lo 0.038 hi 0.527 sig_y: lo 0.506 hi 0.118 sig_z: lo 0.999 hi 0.000

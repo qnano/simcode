@@ -1,0 +1,18 @@
+scaling {"input_scale": 15.714036865234375, "input_offset": 72.1193397641182, "bg_max": 170.9309326171875, "phot_max": 7774.420593261719, "z_max": 899.9759521484375} batch 64 epoch_batches 156 emitter_avg 29.888671875
+== output stats init: 2097152 px; p median 0.000335 p99 0.00398 max 1 frac p>0.5 0.003454 frac p>0.1 0.005383
+   [all px] x@+-1 0.997 y@+-1 0.936 z@+-1 0.923 | sigma clamps (0.001 / 3) sig_phot: lo 0.091 hi 0.554 sig_x: lo 0.001 hi 0.961 sig_y: lo 0.882 hi 0.015 sig_z: lo 1.000 hi 0.000
+   [px p>0.1] x@+-1 0.976 y@+-1 0.931 z@+-1 0.909 | sigma clamps (0.001 / 3) sig_phot: lo 0.139 hi 0.454 sig_x: lo 0.013 hi 0.770 sig_y: lo 0.761 hi 0.045 sig_z: lo 0.999 hi 0.000
+{"step": 39, "check_validation_loss": 834622.7578125, "lr": 5.1246093749999995e-05}
+   step 40 t 57s  0.70 steps/s (incl. eval)
+{"step": 79, "check_validation_loss": 60356.48193359375, "lr": 9.765234374999999e-05}
+   step 80 t 114s  0.71 steps/s (incl. eval)
+{"step": 119, "check_validation_loss": 60356.48193359375, "lr": 0.00014405859375}
+   step 120 t 171s  0.71 steps/s (incl. eval)
+pathological loss 2019.4 per emitter, re-initialising (DECODE auto-restart 1)
+{"step": 159, "check_validation_loss": 623940.7578125, "lr": 9.48046875e-06}
+   step 160 t 230s  0.67 steps/s (incl. eval)
+== 160 steps in 230s = 0.70 steps/s overall, restarts 1
+== final val loss (per frame) 623941
+== output stats final: 2097152 px; p median 0.000335 p99 0.515 max 1 frac p>0.5 0.01008 frac p>0.1 0.01513
+   [all px] x@+-1 0.992 y@+-1 0.936 z@+-1 0.904 | sigma clamps (0.001 / 3) sig_phot: lo 0.062 hi 0.732 sig_x: lo 0.003 hi 0.926 sig_y: lo 0.864 hi 0.020 sig_z: lo 1.000 hi 0.000
+   [px p>0.1] x@+-1 0.960 y@+-1 0.928 z@+-1 0.921 | sigma clamps (0.001 / 3) sig_phot: lo 0.106 hi 0.570 sig_x: lo 0.019 hi 0.713 sig_y: lo 0.735 hi 0.050 sig_z: lo 0.999 hi 0.000

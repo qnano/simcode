@@ -237,6 +237,8 @@ class DecodeTrainer:
         for key, value in (overrides or {}).items():
             if value is None: continue
             if key == 'lr': hp.opt_param.lr = value
+            elif key == 'scaling':                      # hand-set DECODE scaling (e.g. input_offset); the rest stays autoset
+                for k, v in value.items(): setattr(p.Scaling, k, float(v))
             else: setattr(hp.learning_rate_scheduler_param, key, value)
         size = sample[0].size
         ph = np.concatenate([v.photons for v in sample])
@@ -370,6 +372,9 @@ def main(argv=None):
     parser.add_argument('--cooldown', type=int, help='override of the plateau cooldown (epochs)')
     parser.add_argument('--log-every', type=int, default=0, help='also print the validation loss every N updates (diagnostic)')
     parser.add_argument('--save-every', type=int, default=0, help='also save the weights every N updates')
+    parser.add_argument('--scaling', type=json.loads, help="hand-set DECODE scaling, e.g. '{\"input_offset\": 43, \"bg_max\": 96}' "
+                        "(keys of Scaling; the unset ones stay autoset)")
+    parser.add_argument('--batch', type=int, help='--live: scenes per update (default: the config batch)')
     parser.add_argument('--decode-root', type=Path, default=Path.home()/'decode2')
     parser.add_argument('--out', type=Path, help='native DECODE state dict, with a .params.json alongside')
     parser.add_argument('--validation', type=Path, help='fixed exported validation stream (default STREAM/validation)')
@@ -385,7 +390,7 @@ def main(argv=None):
         if args.steps is None or args.stream is not None:
             parser.error('--live needs --steps and no stream')
         kind = SimLive if 'config' not in json.loads(args.live.read_text()) else Live      # widefield / SIM stage vs plain
-        live, valid_live = kind(args.live, args.seed), kind(args.live, args.seed + 7)
+        live, valid_live = kind(args.live, args.seed, args.batch), kind(args.live, args.seed + 7, args.batch)
         threshold = getattr(live, 'label_min', None) or threshold
         nvalid = 8
     else:
@@ -401,7 +406,7 @@ def main(argv=None):
         import decode
         if Path(decode.__file__).resolve().parent != root/'decode':
             raise ValueError('DECODE import did not resolve to --decode-root')
-        overrides = dict(lr=args.lr, patience=args.patience, cooldown=args.cooldown)
+        overrides = dict(lr=args.lr, patience=args.patience, cooldown=args.cooldown, scaling=args.scaling)
         if live is not None:
             trainer = DecodeTrainer(reference, live, valid_live, args.device, overrides)
         else:
