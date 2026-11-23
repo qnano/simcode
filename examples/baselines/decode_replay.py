@@ -407,6 +407,9 @@ def main(argv=None):
     parser.add_argument('--scaling', type=json.loads, help="hand-set DECODE scaling, e.g. '{\"input_offset\": 43, \"bg_max\": 96}' "
                         "(keys of Scaling; the unset ones stay autoset)")
     parser.add_argument('--batch', type=int, help='--live: scenes per update (default: the config batch)')
+    parser.add_argument('--size', type=int, help="--live: supervised square of the simulated scenes (default: the stored config's; DECODE: 40)")
+    parser.add_argument('--halo', type=int, help="--live: context border around it (default: the stored config's; DECODE: 0)")
+    parser.add_argument('--init-custom', type=int, choices=(0, 1), help='override of DECODE init_custom (default: the published True)')
     parser.add_argument('--decode-root', type=Path, default=Path.home()/'decode2')
     parser.add_argument('--out', type=Path, help='native DECODE state dict, with a .params.json alongside')
     parser.add_argument('--validation', type=Path, help='fixed exported validation stream (default STREAM/validation)')
@@ -422,7 +425,8 @@ def main(argv=None):
         if args.steps is None or args.stream is not None:
             parser.error('--live needs --steps and no stream')
         kind = SimLive if 'config' not in json.loads(args.live.read_text()) else Live      # widefield / SIM stage vs plain
-        live, valid_live = kind(args.live, args.seed, args.batch), kind(args.live, args.seed + 7, args.batch)
+        live, valid_live = (kind(args.live, args.seed, args.batch, size=args.size, halo=args.halo),
+                            kind(args.live, args.seed + 7, args.batch, size=args.size, halo=args.halo))
         threshold = getattr(live, 'label_min', None) or threshold
         nvalid = 8
     else:
@@ -438,7 +442,8 @@ def main(argv=None):
         import decode
         if Path(decode.__file__).resolve().parent != root/'decode':
             raise ValueError('DECODE import did not resolve to --decode-root')
-        overrides = dict(lr=args.lr, patience=args.patience, cooldown=args.cooldown, scaling=args.scaling)
+        overrides = dict(lr=args.lr, patience=args.patience, cooldown=args.cooldown, scaling=args.scaling,
+                         init_custom=None if args.init_custom is None else bool(args.init_custom))
         if live is not None:
             trainer = DecodeTrainer(reference, live, valid_live, args.device, overrides)
         else:

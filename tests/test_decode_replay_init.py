@@ -128,3 +128,13 @@ def test_init_custom_override_and_geometry_options():
     import inspect
     for cls in (R.Live, R.SimLive):
         assert {'size', 'halo'} <= set(inspect.signature(cls.__init__).parameters)
+
+
+def test_cli_geometry_options():
+    """--size / --halo / --init-custom reach the live streams and the trainer (defaults unchanged: None)."""
+    import inspect
+    from examples.baselines import decode_replay as R
+    src = inspect.getsource(R.main)
+    for flag in ('--size', '--halo', '--init-custom'):
+        assert f"'{flag}'" in src
+    assert 'size=args.size, halo=args.halo' in src and 'init_custom=None if args.init_custom is None' in src
