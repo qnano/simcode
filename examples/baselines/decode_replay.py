@@ -103,6 +103,75 @@ class Live:
             yield q
 
 
+class SimLive(Live):
+    """Widefield / SIM scenes of SIMCODE's pass-1 emitter recipe (simcode.setups.widefield.scene_source, emitter=True), drawn
+    live from a widefield stage's args.json (the emitter's, or the detector's: simulator, PSF file, photon scale, bright tail).
+
+    The DECODE view follows the paper's m1809 DECODE (dec_common.VARIANTS / train_v3.py presets m1809v6): the pattern-free sum of the
+    6-frame SIM cycle is ONE DECODE frame, and the three channels are three consecutive sums (18 simulated frames, DECODE's
+    channels_in 3); the supervised window is the centre sum. The scene is SIMCODE's own (same simulator, PSF, camera, brightness
+    noise, photon scale), only simulated over 3 windows so that the context exists. The label rule is SIMCODE's, applied to the
+    centre window: >= 1 frame on, >= min_phot (60) window photons, round(x), round(y) inside the supervised square.
+    Frames and photons are in detected photoelectrons (SIMCODE units); z in um.
+    """
+    WINDOW, NWIN = 6, 3
+    label_min = 60.
+
+    def __init__(self, args_json, seed, batch=None, calib=None):
+        import torch
+        from simcode import config
+        from simcode.setups.widefield import scene_source
+        from simcode.simulate.batches import TrainingBatches, parse_bnoise
+        a = json.loads(Path(args_json).read_text())
+        # the detector's halo is 0; the pass-1 emitter trains with halo 16 (supervised 64 x 64 square, 16 px context)
+        self.halo = int(a.get('halo') or 16)
+        self.size = int(a.get('size', 64))
+        self.batch = int(batch or a.get('batch', 16))
+        side = self.size + 2*self.halo
+        calib = calib or a['calib']
+        self.gen = TrainingBatches(side, side, self.WINDOW*self.NWIN, seed=int(a.get('seed', 0)),
+                                   calib=[config.resolve(c) for c in str(calib).split(',')],
+                                   bnoise=parse_bnoise(a.get('bnoise', '')), photon_scale=float(a.get('photon_scale', 1.)),
+                                   bright_tail=not a.get('no_bright_tail', False))
+        e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=0, no_illum=0,
+                            med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
+                            pert_model='v1', bnoise=a.get('bnoise', ''))
+        self.source = scene_source(e, self.gen, emitter=True)
+        self.min_on, self.label_min = self.source.min_on, self.source.min_phot
+        self.photon_scale = self.gen.photon_scale
+        self.generator_seed = seed
+        torch.manual_seed(seed)
+
+    def packet(self, scene):
+        """DECODE packet (the layout of decode_replay.packet) of one simulated scene of 3 windows."""
+        import torch
+        W, N = self.WINDOW, self.NWIN
+        def tn(v): return v.detach().cpu().numpy()
+        def windows(v, reduce=torch.sum):            # [..., N*W, H, W] -> [..., N, H, W]
+            return reduce(v.reshape(*v.shape[:-3], N, W, *v.shape[-2:]), -3)
+        gt = scene['gt']
+        frames, bg = tn(windows(scene['frames'])), tn(windows(scene['bg']))
+        phot = tn(gt['phot'].reshape(-1, N, W).sum(-1))
+        onf = tn(gt['onf'].reshape(-1, N, W).sum(-1))
+        h, w = frames.shape[-2:]
+        x, y = tn(gt['x']), tn(gt['y'])
+        mid = N//2
+        label = ((np.round(x) >= self.halo) & (np.round(x) < w-self.halo) & (np.round(y) >= self.halo) & (np.round(y) < h-self.halo)
+                 & (phot[:, mid] >= self.label_min) & (onf[:, mid] >= self.min_on))
+        return dict(frames=frames.astype(np.float32), bg=bg.astype(np.float32), halo=self.halo, target_frames=np.array([mid]),
+                    gt_x=x, gt_y=y, gt_z=tn(gt['z']), gt_phot=phot, gt_fov=tn(gt['fov']), gt_id=np.arange(len(x)), gt_onf=onf,
+                    min_on=self.min_on, min_phot=self.label_min, gt_label=label)
+
+    def packets(self, n, seed=None):
+        import torch
+        if seed is not None:
+            torch.manual_seed(seed)
+        for _ in range(n):
+            with torch.no_grad():
+                scene = self.source.batch(self.batch)
+            yield self.packet(scene)
+
+
 def replay(folder, threshold, consume=None, *, live=None, steps=None):
     n = steps if live is not None else batch_count(folder)
     stream = live.packets(n) if live is not None else (folder/f'{i:08d}.npz' for i in range(n))
@@ -152,6 +221,8 @@ class DecodeTrainer:
         # the published runs survive through the LR warm-up and the auto-restart below.
         hp.arch_param.depth_union = 2
         hp.arch_param.init_custom = True
+        if getattr(training, 'label_min', None):                  # the label rule of the live scenes (SIMCODE min_phot)
+            hp.emitter_label_photon_min = float(training.label_min)
         self.threshold = hp.emitter_label_photon_min
         if isinstance(validation, Live):
             self.valid = [packet(v, self.threshold) for v in validation.packets(8, seed=validation.generator_seed)]
@@ -183,6 +254,7 @@ class DecodeTrainer:
         self.params = p
         self.device = device
         self.restarts = 0
+        self.log_every = 0
         self._start = 0
         self.emitter_avg = float(np.mean([len(v.labels)/len(v.frames) for v in self.valid]))
         self.loss = None
@@ -272,6 +344,11 @@ class DecodeTrainer:
                 self._init_model()
                 self._start = step+1
                 return
+        if self.log_every and (step+1) % self.log_every == 0:      # diagnostic only: no scheduler step
+            self.net.eval()
+            with torch.no_grad():
+                score = sum(float(self.objective(v))*len(v.frames) for v in self.valid) / sum(len(v.frames) for v in self.valid)
+            print(json.dumps(dict(step=step, check_validation_loss=score, lr=self.opt.param_groups[0]['lr'])), flush=True)
         # decode.instance starts training at epoch 0 and steps its scheduler from epoch 1.
         if r % every == 0 and r//every >= 2:
             self.net.eval()
@@ -291,6 +368,7 @@ def main(argv=None):
     parser.add_argument('--lr', type=float, help='override of the reference learning rate')
     parser.add_argument('--patience', type=int, help='override of the plateau patience (epochs)')
     parser.add_argument('--cooldown', type=int, help='override of the plateau cooldown (epochs)')
+    parser.add_argument('--log-every', type=int, default=0, help='also print the validation loss every N updates (diagnostic)')
     parser.add_argument('--save-every', type=int, default=0, help='also save the weights every N updates')
     parser.add_argument('--decode-root', type=Path, default=Path.home()/'decode2')
     parser.add_argument('--out', type=Path, help='native DECODE state dict, with a .params.json alongside')
@@ -306,7 +384,9 @@ def main(argv=None):
     if args.live:
         if args.steps is None or args.stream is not None:
             parser.error('--live needs --steps and no stream')
-        live, valid_live = Live(args.live, args.seed), Live(args.live, args.seed + 7)
+        kind = SimLive if 'config' not in json.loads(args.live.read_text()) else Live      # widefield / SIM stage vs plain
+        live, valid_live = kind(args.live, args.seed), kind(args.live, args.seed + 7)
+        threshold = getattr(live, 'label_min', None) or threshold
         nvalid = 8
     else:
         valid = args.validation or args.stream/'validation'
@@ -330,6 +410,7 @@ def main(argv=None):
             trainer = DecodeTrainer(reference, args.stream, valid, args.device, overrides)
     if live is not None and args.dry_run:
         args.steps = min(args.steps, 20)
+    if trainer: trainer.log_every = args.log_every
     def consume(step, q):
         trainer.update(step, q)
         if args.save_every and step and step % args.save_every == 0:
