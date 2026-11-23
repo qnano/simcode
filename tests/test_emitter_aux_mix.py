@@ -187,8 +187,9 @@ def replay(revision):
             for name, value in list(vars(old).items()):
                 if getattr(value, '__module__', None) == model.__name__:
                     setattr(old, name, getattr(old_model, name))
+        side = ['--eval_every', '0'] if hasattr(trainer.loop, 'side_rng') else []   # TensorBoard validation (own RNG) also calls loss_terms
         results = []
-        for module, flags in ((old, []), (trainer, ['--aux_mix', '0', '--smoke'])):
+        for module, flags in ((old, []), (trainer, ['--aux_mix', '0', '--smoke'] + side)):
             losses = []
             owner = module.loop.emitter if module is trainer else module
             criterion = owner.loss_terms
@@ -205,7 +206,15 @@ def replay(revision):
             checkpoint.unlink()
         (a, left), (b, right) = results
         assert len(a) == len(b) == 3 and torch.equal(torch.stack(a), torch.stack(b))
-        assert left['args'] == right['args'] and left['step'] == right['step']
+        # options added after the archived trainer: absent there, and only at the defaults that reproduce its behaviour
+        added = dict(hold_steps=None, photon_scale=1.0, bgr=None, no_bright_tail=False,   # 86c01ccd, 86c01ccd, 3738ec34, 86c01ccd
+                     image_every=2000)                                                    # bfad7c9a (TensorBoard)
+        extra = {k: v for k, v in right['args'].items() if k not in left['args']}
+        assert extra == added, extra
+        assert right['args'].get('eval_every') == (0 if side else left['args']['eval_every'])   # the flag set above, not an argument difference
+        same = {k: v for k, v in right['args'].items() if k not in added and k != 'eval_every'}
+        assert same == {k: v for k, v in left['args'].items() if k != 'eval_every'}, 'args differ'
+        assert left['step'] == right['step']
         assert left['model'].keys() == right['model'].keys()
         assert all(torch.equal(v, right['model'][k]) for k, v in left['model'].items())
 
