@@ -12,7 +12,7 @@ ap.add_argument('args_json', type=Path); ap.add_argument('--mode', default='repl
 ap.add_argument('--batch', type=int, default=16); ap.add_argument('--log-every', type=int, default=25); ap.add_argument('--lr', type=float, default=6e-4)
 ap.add_argument('--preset', default='m25v6'); ap.add_argument('--pseudo', type=int, default=8192); ap.add_argument('--seed', type=int, default=20261122)
 ap.add_argument('--scaling', type=json.loads); ap.add_argument('--out', default=CLONE + '/check_diag/swap_scratch')
-ap.add_argument('--nominal-bg', action='store_true'); ap.add_argument('--crop', action='store_true'); ap.add_argument('--gradlog', type=int, default=50)
+ap.add_argument('--nominal-bg', action='store_true'); ap.add_argument('--crop', action='store_true'); ap.add_argument('--size', type=int); ap.add_argument('--halo', type=int); ap.add_argument('--init-custom', type=int, default=1); ap.add_argument('--gradlog', type=int, default=50)
 a = ap.parse_args()
 from examples.baselines import decode_replay as R
 _pk = R.packet
@@ -23,8 +23,8 @@ def packet_c(path, threshold):
     return q
 R.packet = packet_c
 kind = R.SimLive if 'config' not in json.loads(a.args_json.read_text()) else R.Live
-tr_s, va_s = kind(a.args_json, a.seed, a.batch), kind(a.args_json, a.seed + 7, a.batch)
-ov = dict(lr=a.lr, patience=20, cooldown=10, scaling=a.scaling)
+tr_s, va_s = kind(a.args_json, a.seed, a.batch, size=a.size, halo=a.halo), kind(a.args_json, a.seed + 7, a.batch, size=a.size, halo=a.halo)
+ov = dict(lr=a.lr, patience=20, cooldown=10, scaling=a.scaling, init_custom=bool(a.init_custom))
 ref = Path.home()/'decode2/decode/utils/reference_files/reference.yaml'
 dec = None
 if a.mode == 'swap':

@@ -80,15 +80,19 @@ def _packet(p, path, threshold):
 
 class Live:
     """Scenes of a SIMCODE plain stage, drawn live: the simulator and labels of its stored config (args.json)."""
-    def __init__(self, args_json, seed, batch=None):
+    def __init__(self, args_json, seed, batch=None, size=None, halo=None):
+        """size / halo: the supervised square and the context border simulated around it (default: the stored config's, 64 + 16).
+        The scene distribution (emitter density per area, photons, background, PSF) is the config's whatever the geometry: a smaller
+        size / halo 0 simulates the same scenes on a smaller frame."""
         import torch
         from simcode.plain import train
         from simcode.setups.plain import scene_source
         a = json.loads(Path(args_json).read_text())
         c = a['config']
         e = c['emitter']
-        self.halo, self.batch = int(e.get('halo', 0)), int(batch or e['batch'])
-        self.source = scene_source(c, train.make_sim(c, e['size'], self.halo))
+        self.halo, self.batch = int(e.get('halo', 0) if halo is None else halo), int(batch or e['batch'])
+        self.size = int(e['size'] if size is None else size)
+        self.source = scene_source(c, train.make_sim(c, self.size, self.halo))
         self.generator_seed = seed
         sim_bg = (c.get('sim') or {}).get('bg')                 # the recipe's nominal background range (photoelectrons / px / frame)
         self.bg_range = tuple(map(float, sim_bg)) if sim_bg else None
@@ -119,15 +123,15 @@ class SimLive(Live):
     WINDOW, NWIN = 6, 3
     label_min = 60.
 
-    def __init__(self, args_json, seed, batch=None, calib=None):
+    def __init__(self, args_json, seed, batch=None, calib=None, size=None, halo=None):
         import torch
         from simcode import config
         from simcode.setups.widefield import scene_source
         from simcode.simulate.batches import TrainingBatches, parse_bnoise
         a = json.loads(Path(args_json).read_text())
         # the detector's halo is 0; the pass-1 emitter trains with halo 16 (supervised 64 x 64 square, 16 px context)
-        self.halo = int(a.get('halo') or 16)
-        self.size = int(a.get('size', 64))
+        self.halo = int(a.get('halo') or 16) if halo is None else int(halo)
+        self.size = int(a.get('size', 64)) if size is None else int(size)
         self.batch = int(batch or a.get('batch', 16))
         side = self.size + 2*self.halo
         calib = calib or a['calib']
@@ -240,7 +244,8 @@ class DecodeTrainer:
             sample = [packet(training/f'{i:08d}.npz', self.threshold) for i in range(min(8, batch_count(training)))]
         for key, value in (overrides or {}).items():
             if value is None: continue
-            if key == 'lr': hp.opt_param.lr = value
+            if key == 'init_custom': hp.arch_param.init_custom = bool(value)
+            elif key == 'lr': hp.opt_param.lr = value
             elif key == 'scaling':                      # hand-set DECODE scaling (e.g. input_offset); the rest stays autoset
                 for k, v in value.items(): setattr(p.Scaling, k, float(v))
             else: setattr(hp.learning_rate_scheduler_param, key, value)

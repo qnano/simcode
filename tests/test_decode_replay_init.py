@@ -117,3 +117,14 @@ def test_dead_network_restarts():
     for n in range(R.DEAD_CHECK):
         T.update(n, q)
     assert T.restarts == 1 and T._start == R.DEAD_CHECK and not T._dead()
+
+
+def test_init_custom_override_and_geometry_options():
+    """init_custom is overridable (the running tubulin DECODE uses False); Live / SimLive take size / halo (DECODE geometry: 40 / 0)."""
+    sys.path.insert(0, str(ROOT))
+    from examples.baselines import decode_replay as R
+    T = R.DecodeTrainer(ROOT/'decode/utils/reference_files/reference.yaml', _stream(1), _stream(2), 'cpu', dict(lr=6e-4, init_custom=False))
+    assert T.params.HyperParameter.arch_param.init_custom is False
+    import inspect
+    for cls in (R.Live, R.SimLive):
+        assert {'size', 'halo'} <= set(inspect.signature(cls.__init__).parameters)
