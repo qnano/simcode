@@ -17,6 +17,9 @@ on both sides is removed before candidate selection, so offsets and illumination
 Along either axis a classifier output depends on 97 input pixels. For output phases 0..3 the left
 halos are 50,51,48,49 and the right halos are 46,45,48,47 (bilinear upsampling, align_corners=False).
 A bare 64x64 training window therefore includes boundary context at every output.
+With shared_frame_ch > 0 the photon-only frame U-Net runs first. Its ordered feature maps
+feed the emitter and a 1x1 projection for detection. Pass 2 adds phase maps at window fusion.
+The shared checkpoint owns the encoder, including its BatchNorm statistics.
 Candidate selection: detector/select.py.
 
 Checkpoints ({'model': state dict, 'args': training arguments, 'step'}) are read by load(): pass 1 or pass 2 follows from
@@ -38,14 +41,20 @@ ARCH = 'detector'       # architecture tag of the checkpoints trained since 2026
 
 
 class Detector(nn.Module):
-    def __init__(self, T=6, ch=(48, 96, 160), stem_ch=16, illum=False, dxy_range=1.5, norm='group'):
+    def __init__(self, T=6, ch=(48, 96, 160), stem_ch=16, illum=False, dxy_range=1.5, norm='group', shared_frame_ch=0):
         super().__init__()
         self.T, self.illum, self.dxy_range = T, bool(illum), dxy_range
         self.norm = norm
+        self.shared_frame_ch = shared_frame_ch
         block = partial(ResBlock, norm=norm)
         c0, c1, c2 = ch
-        self.stem = nn.Sequential(nn.Conv2d(1, stem_ch, 3, padding=1), nn.GELU(),
-                                  nn.Conv2d(stem_ch, stem_ch, 3, padding=1), nn.GELU())
+        if shared_frame_ch:
+            from simcode.emitter.model import PixelUNet
+            self.frame_encoder = PixelUNet(2, (48, 96, 192), shared_frame_ch, 'batch')
+            self.stem = nn.Conv2d(shared_frame_ch, stem_ch, 1)
+        else:
+            self.stem = nn.Sequential(nn.Conv2d(1, stem_ch, 3, padding=1), nn.GELU(),
+                                      nn.Conv2d(stem_ch, stem_ch, 3, padding=1), nn.GELU())
         self.cin = nn.Conv2d(T * stem_ch + 1, c0, 3, padding=1)
         self.e0 = nn.Sequential(block(c0), block(c0))
         self.d1 = nn.Conv2d(c0, c1, 3, stride=2, padding=1)
@@ -61,7 +70,8 @@ class Detector(nn.Module):
         with torch.no_grad():
             self.head[-1].bias[0] = -4.0
         if illum:      # pass 2: the pass-1 layers above (same construction order) + the illumination inputs
-            self.stem[0] = nn.Conv2d(3, stem_ch, 3, padding=1)
+            if not shared_frame_ch:
+                self.stem[0] = nn.Conv2d(3, stem_ch, 3, padding=1)
             self.cin_il = nn.Conv2d(2 * T, c0, 3, padding=1, bias=False)
             nn.init.zeros_(self.cin_il.weight)
 
@@ -77,25 +87,42 @@ class Detector(nn.Module):
         own['cin_il.weight'] = torch.zeros_like(own['cin_il.weight'])
         self.load_state_dict(own)
 
-    def forward(self, frames, illum=None, *, return_features=False, origin=(0, 0)):
+    def encode_frames(self, frames, *, origin=(0, 0)):
+        from simcode.emitter.model import frame_photons
+        # Limit full-resolution U-Net activations for large batches of movie windows.
+        if not self.training and len(frames) > 24:
+            return torch.cat([self.frame_encoder(frame_photons(block), origin) for block in frames.split(24)])
+        return self.frame_encoder(frame_photons(frames), origin)
+
+    def forward(self, frames, illum=None, *, return_features=False, origin=(0, 0), encoded=None):
         """frames [B,T,H,W] photons, illum [B,2T,H,W] (pass 2 only; pattern.illumination.illum_maps) -> dict logit [B,H,W],
         dxy [B,2,H,W] (px, rel. to pixel centre), log_sig [B,H,W]. Optionally expose the native-grid activations used by the final
         classifier (2026-11-21)."""
         if self.illum and illum is None: raise ValueError('a pass-2 detector needs the illumination maps')
         B, T, H, W = frames.shape
+        if self.shared_frame_ch and encoded is None:
+            encoded = self.encode_frames(frames.reshape(B*T, H, W), origin=origin).reshape(B, T*self.shared_frame_ch, H, W)
         left, top = (origin[0] % 4, origin[1] % 4) if self.norm == 'pixel' else (0, 0)
         ph, pw = (-H - top) % 4, (-W - left) % 4
         if ph or pw or left or top:
             frames = F.pad(frames, (left, pw, top, ph), mode='replicate')
             if self.illum: illum = F.pad(illum, (left, pw, top, ph), mode='replicate')
         m = norm_photons(frames.mean(1, keepdim=True))
-        f = norm_photons(frames)
-        Hp, Wp = f.shape[-2:]
-        if self.illum:
+        Hp, Wp = frames.shape[-2:]
+        if self.shared_frame_ch:
+            projected = self.stem(encoded.reshape(B*T, self.shared_frame_ch, H, W)).reshape(B, -1, H, W)
+            if ph or pw or left or top:
+                projected = F.pad(projected, (left, pw, top, ph), mode='replicate')
+            x = self.cin(torch.cat([projected, m], 1))
+            if self.illum:
+                x = x + self.cin_il(illum)
+            x = F.gelu(x)
+        elif self.illum:
+            f = norm_photons(frames)
             s = self.stem(torch.stack([f, illum[:, :T], illum[:, T:]], 2).reshape(B * T, 3, Hp, Wp)).reshape(B, -1, Hp, Wp)
             x = F.gelu(self.cin(torch.cat([s, m], 1)) + self.cin_il(illum))
         else:
-            s = self.stem(f.reshape(B * T, 1, Hp, Wp)).reshape(B, -1, Hp, Wp)
+            s = self.stem(norm_photons(frames).reshape(B * T, 1, Hp, Wp)).reshape(B, -1, Hp, Wp)
             x = F.gelu(self.cin(torch.cat([s, m], 1)))
         if self.norm == 'pixel':
             x = x.contiguous(memory_format=torch.channels_last)
@@ -106,20 +133,21 @@ class Detector(nn.Module):
         x = self.r1(x)
         x = upsample_bilinear2(self.u0(F.gelu(x))) + s0
         x = self.r0(x)
-        if return_features:
+        if return_features and not self.shared_frame_ch:
             features = self.head[1](self.head[0](F.gelu(x)))
             o = self.head[2](features)[..., top:top+H, left:left+W]
         else:
             o = self.head(F.gelu(x))[..., top:top+H, left:left+W]
         result = dict(logit=o[:, 0], dxy=torch.tanh(o[:, 1:3]) * self.dxy_range, log_sig=-5.0 + 6.0 * torch.sigmoid(o[:, 3]))
         if return_features:
-            result['features'] = features[..., top:top+H, left:left+W]
+            result['features'] = (encoded.view(B, T, self.shared_frame_ch, H, W) if self.shared_frame_ch
+                                  else features[..., top:top+H, left:left+W])
         return result
 
 
 def crop_arguments(det, origin):
     """Only pixel-norm calls need the movie-grid phase. Bounded integers also bound compile variants."""
-    if getattr(det, 'norm', 'group') == 'pixel':
+    if getattr(det, 'norm', 'group') == 'pixel' or getattr(det, 'shared_frame_ch', 0):
         return {'origin': (origin[0] % 4, origin[1] % 4)}
     return {}
 
@@ -132,14 +160,14 @@ def build(args=None, illum=False):
     """a new detector with the window length T and channel widths of the training arguments (defaults if absent: T = 6)"""
     args = args or {}
     return Detector(args.get('T', 6), tuple(args.get('ch', (48, 96, 160))), args.get('stem_ch', 16), illum=illum,
-                    norm=args.get('norm', 'group'))
+                    norm=args.get('norm', 'group'), shared_frame_ch=args.get('shared_frame_ch', 0))
 
 
 def init_T(net, sd):
     """pass-1 state dict of a detector with another window length -> net (T frames): every weight copied except the
     input conv, whose per-frame stem slots are summed into one and spread evenly over net's T slots (the window-mean
     slot copied). For T = 1 the start is the source detector applied to copies of the frame."""
-    own = net.state_dict(); w = sd['cin.weight']; S = net.stem[0].out_channels
+    own = net.state_dict(); w = sd['cin.weight']; S = net.stem.out_channels if net.shared_frame_ch else net.stem[0].out_channels
     T0 = (w.shape[1] - 1) // S; T = net.T
     for k, v in sd.items():
         if k != 'cin.weight': own[k] = v

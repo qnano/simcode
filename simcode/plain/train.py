@@ -59,7 +59,7 @@ def _detector(c, out, init):
     d = c['detector']; T = c['window']
     halo = d.get('halo', 0)
     os.makedirs(out, exist_ok=True)
-    args = dict(arch=dmodel.ARCH, up=1, inp='stem', T=T, ch=[48, 96, 160], stem_ch=16,
+    args = dict(arch=dmodel.ARCH, up=1, inp='stem', T=T, ch=[48, 96, 160], stem_ch=16, shared_frame_ch=d.get('shared_frame_ch', 0),
                 norm=d.get('norm', 'group'), halo=halo, plain=1, config=c, init=init)
     loop.seed(d['seed'], d.get('deterministic'))
     sim = make_sim(c, d['size'], halo)
@@ -183,7 +183,7 @@ def main(argv=None):
                     'simcode/util/optim.py; Lion: pass lr / 3 in the config)')
     ap.add_argument('--emitter_arch', dest='arch', choices=('patch', 'dense', 'dense_det'))
     ap.add_argument('--readout', choices=('psf', 'free'))
-    ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
+    ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2', 'shared_unet2'))
     ap.add_argument('--unet_ch', type=int, nargs=3)
     ap.add_argument('--unet_norm', choices=('pixel', 'batch'))
     ap.add_argument('--frame_unet_ch', type=int, nargs=3)

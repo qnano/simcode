@@ -51,7 +51,9 @@ def dedupe_rows(b, x, y, p, r):
 def localize(det, head, col, win, f_idx, p_min, chunk=16384, dedupe_px=0.0, *, frame_cache=None, proposal_floor=None):
     """win [B,T,H,W] photoelectrons, f_idx [B] frame of each window -> dict of numpy columns"""
     T = win.shape[1]; tc = T // 2
-    dd = emodel.detector_maps(det, win, return_features=isinstance(head, emodel.EmitterNetDenseDet))
+    shared = bool(getattr(det, "shared_frame_ch", 0))
+    encoded = frame_cache.windows() if shared and frame_cache is not None else None
+    dd = emodel.detector_maps(det, win, encoded=encoded, return_features=isinstance(head, emodel.EmitterNetDenseDet))
     cc, nbr, _ = plain_candidates(dd)
     if proposal_floor is not None:
         from simcode.detector.select import select_subpixel
@@ -60,7 +62,7 @@ def localize(det, head, col, win, f_idx, p_min, chunk=16384, dedupe_px=0.0, *, f
     b, iy, ix, x, y, lg = (cc[k][kp] for k in ('b', 'iy', 'ix', 'x', 'y', 'logit'))
     p = torch.sigmoid(lg.float())
     if not len(b): return None
-    if frame_cache is None:
+    if frame_cache is None or shared:
         features = emodel.shared_features(head, win, nbr, det_features=dd.get('features'))
     else:
         features = head.fuse_windows(frame_cache.windows(), head.window_context(win, nbr))
@@ -102,9 +104,9 @@ def process(c, model, reader, out, frames=None, to_e=None, log=print):
     to_e = to_e or (lambda a: (a - cam['offset']) / cam['adu_per_e'])
     R = []; t0 = time.time(); B = r['batch']
     cache = None
-    if isinstance(head, emodel.EmitterNetDenseFrame):
+    if getattr(det, "shared_frame_ch", 0) or isinstance(head, emodel.EmitterNetDenseFrame):
         from simcode.emitter.frame_cache import FrameFeatureCache
-        cache = FrameFeatureCache(None, range(f0-h, f1-h), B, T, head.encode_frames, frame_count=reader.n)
+        cache = FrameFeatureCache(None, range(f0-h, f1-h), B, T, det.encode_frames if getattr(det, "shared_frame_ch", 0) else head.encode_frames, frame_count=reader.n)
     for s in range(f0, f1, B):
         e = min(s + B, f1)
         idx = np.clip(np.arange(s - h, e + h), 0, reader.n - 1)
@@ -112,7 +114,7 @@ def process(c, model, reader, out, frames=None, to_e=None, log=print):
         raw = reader.read(a0, a1)[idx - a0]
         fr = torch.from_numpy(to_e(raw.astype(np.float32))).to(dev)
         if cache is not None:
-            with torch.no_grad():
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(getattr(det, "shared_frame_ch", 0))):
                 cache.advance(fr, first=s-h)
         q = localize(det, head, col, windows(fr, T), torch.arange(s, e, device=dev), r['p_min'],
                      dedupe_px=float(r.get('dedupe_px') or 0.0), frame_cache=cache)

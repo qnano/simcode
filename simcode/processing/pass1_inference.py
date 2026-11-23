@@ -68,13 +68,22 @@ class Pass1Front:
         crop_kw = crop_arguments(self.emitter, (X0, Y0))
         cache = (FrameFeatureCache(frames, starts, batch, T, partial(self.emitter.encode_frames, **crop_kw))
                  if isinstance(self.emitter, EM.EmitterNetDenseFrame) else None)
+        detector_cache = None
+        if getattr(self.detector, 'shared_frame_ch', 0):
+            encode = partial(self.detector.encode_frames, origin=(X0, Y0))
+            detector_cache = FrameFeatureCache(frames, starts, batch, T, encode)
         rows = []
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]; B = len(st)
             t_ = time.time()
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
+            encoded = None
+            if detector_cache is not None:
+                with torch.autocast('cuda', dtype=torch.bfloat16):
+                    detector_cache.advance()
+                encoded = detector_cache.windows()
             dd = EM.detector_maps(self.detector, x, return_features=isinstance(self.emitter, EM.EmitterNetDenseDet),
-                                  origin=(X0, Y0))
+                                  origin=(X0, Y0), encoded=encoded)
             lgm = dd['logit'].float(); lgm = lgm[:, 0] if lgm.dim() == 4 else lgm
             c = select_subpixel(lgm, dd['dxy'].float(), k_cand, p_min=THR0, radius=0.7)
             keep = torch.isfinite(c['logit'])

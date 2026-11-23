@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 def config(data='data/Tubulin-A647-3D', work='out/plain_smlm'):
-    emitter = dict(steps=204141, arch='dense', trunk='unet2', readout='free', unet_norm='batch', head_ch=64, head_blocks=3,
+    emitter = dict(steps=204141, arch='dense', trunk='shared_unet2', readout='free', unet_norm='batch', head_ch=64, head_blocks=3,
                    size=64, halo=16, batch=16, opt='lion', lr=1e-5, wd=.01, sched='step', hold_steps=102071, step_every=20414,
                    gamma=.5, ckpt_every=10000, eval_every=10000, checkpoint_steps=[3000, 6000, 21035, 82070, 102071, 204141])
     return dict(name='Tubulin-A647-3D', setup='plain',
@@ -25,4 +25,4 @@ def config(data='data/Tubulin-A647-3D', work='out/plain_smlm'):
                                          min_on=0., min_phot=100.),          # DECODE's label rule: >= 100 photons in the frame
                            emitter=emitter),
                 train=dict(deterministic=True, nnw=False, all_labels=True, dxy_range=1.5, derive_scaling=True,
-                           grad_steps=[1, 10], readout='free', frame_ch=48, unet_ch=[48, 96, 192], frame_unet_ch=[48, 96, 192]))
+                           grad_steps=[1, 10], readout='free', shared_frame_encoder=True, frame_ch=48, unet_ch=[48, 96, 192], frame_unet_ch=[48, 96, 192]))

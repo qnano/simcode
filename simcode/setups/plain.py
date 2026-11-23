@@ -45,6 +45,11 @@ class PlainSetup(Setup):
                       *(('derive_scaling','dxy_range','readout','unet_ch','frame_unet_ch','frame_ch') if name == 'emitter' else ())):
                 if t[k] is not None and (t[k] or k == 'nnw'):
                     settings[k] = t[k]
+            if t.get('shared_frame_encoder'):
+                if name == 'detector':
+                    settings['shared_frame_ch'] = t['frame_ch']
+                else:
+                    settings['trunk'] = 'shared_unet2'
             if settings.get('export_scenes'): settings['export_scenes'] = os.path.join(settings['export_scenes'], name)
             if t['quick']: settings.update(steps=t['quick_steps'], smoke=True)
             p[name] = settings

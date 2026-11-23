@@ -355,7 +355,7 @@ class EmitterNetDense(EmitterNet):
         self.readout_mode = readout
         self.frame_readout = None
         if readout == 'free':
-            if not isinstance(self, EmitterNetUNet2):
+            if not isinstance(self, _OrderedFrameWindow):
                 raise ValueError("The free per-frame readout requires the unet2 trunk")
             # Construct the inherited layers in their usual order to match all shared initial weights at a given seed.
             del self.wmap, self.dmap
@@ -638,8 +638,8 @@ class FrameReadout(nn.Module):
         return self.output(F.gelu(h))
 
 
-class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
-    """Shared photon-only frame encoder, followed by a U-Net over the ordered window."""
+class _OrderedFrameWindow(_UNetWindow):
+    """Window fusion and candidate readout for ordered per-frame features."""
     def __init__(self, *, frame_ch=FRAME_CH, frame_unet_ch=None, plain=False, **kw):
         self.frame_ch = frame_ch
         self.frame_unet_ch = frame_unet_ch
@@ -651,13 +651,7 @@ class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
                 self.free_mean_bias.fill_(math.log(680. / (FREE_PLAIN_PHOTONS - 680.)))
 
     def _init_window_layers(self, widths, head_ch):
-        self.encoder = PixelUNet(2, widths if self.frame_unet_ch is None else self.frame_unet_ch, self.frame_ch, self.unet_norm)
         self._init_context(self.T * self.frame_ch + 3, widths, head_ch)
-
-    def encode_batch(self, frames, *, origin=(0, 0)):
-        x = frame_photons(frames)
-        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
-            return self.encoder(x, origin)
 
     def window_context(self, frames, nbr):
         return torch.cat([nbr, norm_photons(frames.mean(1, keepdim=True))], 1)
@@ -668,6 +662,17 @@ class EmitterNetUNet2(_UNetWindow, EmitterNetDenseFrame):
         if self.frame_readout is not None:
             store = torch.cat([store, F.pad(ordered, (self.P//2,)*4)], dim=1).contiguous(memory_format=torch.channels_last)
         return store
+
+
+class EmitterNetUNet2(_OrderedFrameWindow, EmitterNetDenseFrame):
+    def _init_window_layers(self, widths, head_ch):
+        self.encoder = PixelUNet(2, widths if self.frame_unet_ch is None else self.frame_unet_ch, self.frame_ch, self.unet_norm)
+        super()._init_window_layers(widths, head_ch)
+
+    def encode_batch(self, frames, *, origin=(0, 0)):
+        x = frame_photons(frames)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
+            return self.encoder(x, origin)
 
 
 class EmitterNetDenseDet(EmitterNetDense):
@@ -747,10 +752,20 @@ def aux_state(net, state):
     return state
 
 
+class SharedFrameEmitter(_OrderedFrameWindow, EmitterNetDenseDet):
+    """Fuse the ordered native-grid features already evaluated by the paired detector."""
+    def window_features(self, frames, nbr, illum=None, det_features=None, *, origin=(0, 0)):
+        expected = (*frames.shape[:2], self.frame_ch, *frames.shape[-2:])
+        if det_features is None or det_features.shape != expected:
+            raise ValueError(f'shared_unet2 requires paired detector frame features shaped {expected}')
+        ordered = det_features.flatten(1, 2)
+        return self.fuse_windows(ordered, self.window_context(frames, nbr), illum, origin=origin)
+
+
 def _build_emitter(args, illum):
     free = args.get('readout') == 'free'
     trunk = args.get('trunk', 'unet2' if free else 'dense')
-    if args.get('unet_norm', 'pixel') != 'pixel' and trunk not in ('unet1', 'unet2'):
+    if args.get('unet_norm', 'pixel') != 'pixel' and trunk not in ('unet1', 'unet2', 'shared_unet2'):
         raise ValueError('--unet_norm batch requires a U-Net trunk')
     arch = args.get('emitter_arch', 'dense' if 'trunk' in args or free else 'patch')
     ch = args.get('ch')
@@ -769,16 +784,17 @@ def _build_emitter(args, illum):
     if arch == 'dense_frame':
         return EmitterNetDenseFrame(**kw)
     if arch == 'dense':
-        if trunk in ('unet1', 'unet2'):
+        if trunk in ('unet1', 'unet2', 'shared_unet2'):
             kw['unet_norm'] = args.get('unet_norm', 'pixel')
             kw['ch'] = args.get('unet_ch', UNET_CH)
             if len(kw['ch']) != 3 or min(kw['ch']) < 1 or args.get('frame_ch', FRAME_CH) < 1:
                 raise ValueError('U-Net widths must be positive, with three values for --unet_ch')
-            if trunk == 'unet2':
+            if trunk in ('unet2', 'shared_unet2'):
                 frame_widths = args.get('frame_unet_ch')
                 if frame_widths is not None and (len(frame_widths) != 3 or min(frame_widths) < 1):
                     raise ValueError('expected three positive widths for --frame_unet_ch')
-                model = EmitterNetUNet2(frame_ch=args.get('frame_ch', FRAME_CH), frame_unet_ch=frame_widths, plain=args.get('plain', False), **kw)
+                model_cls = SharedFrameEmitter if trunk == 'shared_unet2' else EmitterNetUNet2
+                model = model_cls(frame_ch=args.get('frame_ch', FRAME_CH), frame_unet_ch=frame_widths, plain=args.get('plain', False), **kw)
                 if free and ('free_photon_limit' in args or 'free_photon_start' in args):
                     limit = float(args.get('free_photon_limit', model.free_photon_limit.item()))
                     start = float(args.get('free_photon_start', 680. if args.get('plain') else 90.))
@@ -921,9 +937,11 @@ class PSFCol:
 
 
 @torch.no_grad()
-def detector_maps(det, frames, illum=None, *, return_features=False, origin=(0, 0)):
+def detector_maps(det, frames, illum=None, *, return_features=False, origin=(0, 0), encoded=None):
     from simcode.detector.model import crop_arguments
     kw = crop_arguments(det, origin)
+    if encoded is not None:
+        kw["encoded"] = encoded
     with torch.autocast('cuda', dtype=torch.bfloat16):
         if return_features:
             return det(frames, illum if det.illum else None, return_features=True, **kw)
@@ -949,7 +967,8 @@ def candidates_from_maps(dd, k=640):
 def shared_features(net, frames, nbr, illum=None, det_features=None, *, origin=(0, 0)):
     """Build the window store once before iterating over candidate batches."""
     if isinstance(net, EmitterNetDenseDet):
-        return net.window_features(frames, nbr, illum, det_features)
+        from simcode.detector.model import crop_arguments
+        return net.window_features(frames, nbr, illum, det_features, **crop_arguments(net, origin))
     if isinstance(net, EmitterNetDense):
         from simcode.detector.model import crop_arguments
         return net.window_features(frames, nbr, illum, **crop_arguments(net, origin))

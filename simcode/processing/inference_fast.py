@@ -377,7 +377,8 @@ class QueuedFront:
                 inputs = frame_caches[nm].windows() if nm in self._frame else frames
                 il = pad_batch(illum) if self.emitters[nm].illum else None
                 if nm in self._det_features:
-                    features[nm] = fn(pad_batch(inputs), pad_batch(nbr), il, pad_batch(det_features))
+                    features[nm] = fn(pad_batch(inputs), pad_batch(nbr), il, pad_batch(det_features),
+                                      **crop_arguments(self.emitters[nm], origin))
                 else:
                     net = self.emitters[nm]
                     context = net.window_context(frames, nbr) if nm in self._frame else nbr
@@ -495,6 +496,10 @@ class QueuedFront:
             npend = 0
 
         frame_caches = self._frame_caches(frames, starts, det_batch, origin)
+        detector_cache = None
+        if getattr(self.detector, 'shared_frame_ch', 0):
+            encode = functools.partial(self.detector.encode_frames, origin=origin)
+            detector_cache = FrameFeatureCache(frames, starts, det_batch, self.detector.T, encode)
         dense_masks = []
         previous_head = None
         # Pass 2 keeps the per-piece slot assignment used by its pruning oracle. Pass 1 stores all rows.
@@ -511,6 +516,9 @@ class QueuedFront:
                     if self.detector.illum or (self._window and any(h.illum for h in self.emitters.values())):
                         from simcode.pattern import illumination as IL
                         il = IL.illum_maps(PWall[bi:end], S, S)
+                    if detector_cache is not None:
+                        detector_cache.advance()
+                        det_kwargs['encoded'] = detector_cache.windows()
                     if self._det_features:
                         dd = self.det_fn(x, il if self.detector.illum else None, return_features=True, **det_kwargs)
                     elif self.detector.illum:

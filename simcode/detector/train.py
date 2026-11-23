@@ -46,6 +46,7 @@ def make_pattern_hold(gen, n=24, nb=16, seed=777, *, halo=0):
 def parser():
     ap = argparse.ArgumentParser(description='trainer of the detector (pass 1 and pass 2)')
     ap.add_argument('--out', default='')
+    ap.add_argument('--shared_frame_ch', type=int, help='use a shared per-frame U-Net of this output width')
     ap.add_argument('--norm', choices=('group', 'pixel'), help='default: initialization checkpoint norm, or group from scratch')
     ap.add_argument('--illum', type=int, default=None, help='1: pass-2 detector (illumination inputs); default: that of --init')
     ap.add_argument('--init', default='', help='start checkpoint (pass-1 or pass-2 detector; default: from scratch)')
@@ -103,6 +104,9 @@ def main(argv=None):
     if a.norm is None:
         a.norm = source.get('norm', 'group')
     a.ch = source.get('ch', [48, 96, 160])
+    if init and a.shared_frame_ch not in (None, source.get('shared_frame_ch', 0)):
+        raise ValueError('Shared frame width must match the initial detector checkpoint')
+    a.shared_frame_ch = source.get('shared_frame_ch', 0) if a.shared_frame_ch is None else a.shared_frame_ch
     a.stem_ch = source.get('stem_ch', 16)
     del ck
     for k, v in DEFAULTS[a.illum].items():

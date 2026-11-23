@@ -92,6 +92,11 @@ def run(ds):
         if Tc['grad_steps']: a += ['--grad_steps', *map(str, Tc['grad_steps'])]
         if Tc['nnw'] is not None: a += ['--nnw', str(int(Tc['nnw']))]
         if Tc['export_scenes']: a += ['--export_scenes', os.path.join(Tc['export_scenes'], name)]
+        if Tc.get('shared_frame_encoder'):
+            if name.startswith('detector'):
+                a += ['--shared_frame_ch', str(Tc['frame_ch'])]
+            else:
+                a += ['--trunk', 'shared_unet2']
         if name.startswith('emitter_pass2'):
             a += ['--ref_detector', det, '--ref_emitter', emitter]
         if name.startswith('emitter'):

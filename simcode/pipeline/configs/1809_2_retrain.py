@@ -24,7 +24,7 @@ em = ('--opt lion --lr 1e-5 --wd .01 --sched step --hold_steps 51036 --step_ever
 config = base.updated(
     name='1809_2_retrain', out=base.out + '_retrain', process=dict(model=None),
     psf=dict(file=models.model('m1809/calib_1809_2_psf_v4_axis.psf.zip')),
-    train=dict(model=None, readout='free', frame_ch=48, unet_ch=[48, 96, 192], frame_unet_ch=[48, 96, 192],
+    train=dict(model=None, readout='free', shared_frame_encoder=True, frame_ch=48, unet_ch=[48, 96, 192], frame_unet_ch=[48, 96, 192],
                deterministic=True, all_labels=True, nnw=False, derive_scaling=True, dxy_range=1.5,
                photon_scale=PHOTON_SCALE, bright_tail=False, continue_stages=False,
                steps=dict(detector=40000, emitter=102070, detector_pass2=40000, emitter_pass2=102070),

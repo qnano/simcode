@@ -140,7 +140,7 @@ def parser():
     ap.add_argument('--w_slope', type=float, default=50.0)
     ap.add_argument('--emitter_arch', choices=('patch', 'dense', 'dense_frame', 'dense_det'))
     ap.add_argument('--readout', choices=('psf', 'free'), default='psf')
-    ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2'))
+    ap.add_argument('--trunk', choices=('dense', 'unet1', 'unet2', 'shared_unet2'))
     mix = ap.add_mutually_exclusive_group()
     mix.add_argument('--aux_mix', type=float, default=0., metavar='W', help='training-only pixel count and mixture weight')
     mix.add_argument('--cand_mix', action='store_true', help='train the joint Gaussian with a two-pixel candidate mixture')
@@ -209,7 +209,7 @@ def main(argv=None, *, checkpoint_callback=None):
     a.trunk = a.trunk or ('unet2' if a.readout == 'free' else 'dense')
     if not math.isfinite(a.aux_mix) or a.aux_mix < 0:
         raise SystemExit('--aux_mix must be finite and nonnegative')
-    if a.frame_unet_ch is not None and a.trunk != 'unet2':
+    if a.frame_unet_ch is not None and a.trunk not in ('unet2', 'shared_unet2'):
         raise SystemExit('--frame_unet_ch requires --trunk unet2')
     if a.sched == 'step' and (not a.step_every or a.step_every < 1 or not 0 < a.gamma <= 1):
         raise SystemExit('--sched step requires positive --step_every and 0 < --gamma <= 1')
