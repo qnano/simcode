@@ -19,11 +19,13 @@ PHOTON_SCALE = 0.8
 # with the zip camera; decode_replay_match_6582261/check_diag/bgreal.py), i.e. 1.4-3.4 per frame. Training range 0.5-4 per frame
 # (3-24 per 6-sum; user choice 2026-11-23: covers the data with a safety margin), instead of the generator default 1-30 (6-180 per 6-sum).
 BGR = (0.5, 4.0)
+# Emitter density (per px^2, all four stages): 5 x the generator / T_BASE range 0.0005-0.04, for faster learning (user, 2026-11-23).
+DENS = '0.0025,0.2'
 
 base = ConfigDict.load(Path(__file__).with_name('1809_2.py'))
-det = '--opt lion --lr 1e-4 --wd .01 --sched step --hold_steps 20000 --step_every 4000 --gamma .5'
+det = f'--opt lion --lr 1e-4 --wd .01 --sched step --hold_steps 20000 --step_every 4000 --gamma .5 --dens {DENS}'
 em = ('--opt lion --lr 1e-5 --wd .01 --sched step --hold_steps 51036 --step_every 10207 '
-      '--halo 16 --unet_norm batch --head_ch 64 --head_blocks 3')
+      f'--halo 16 --unet_norm batch --head_ch 64 --head_blocks 3 --dens {DENS}')
 
 config = base.updated(
     name='1809_2_retrain', out=base.out + '_retrain', process=dict(model=None),
