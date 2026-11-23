@@ -123,6 +123,15 @@ def replay(folder, threshold, consume=None, *, live=None, steps=None):
                 photon_only_inside_core=counts[2].tolist())
 
 
+WARMUP = 512
+
+
+def warmup_lr(base, n, steps=WARMUP):
+    """lr to set before optimizer step number n (0-based); None once the warm-up is over (as train_v3.py wrap())."""
+    if n < steps: return base*(0.01 + 0.99*n/steps)
+    return base if n == steps else None
+
+
 def epoch_batches(hp, batch):
     # Acquisition mode, no padding, three-frame context, drop_last=True.
     return max(1, (hp['pseudo_ds_size'] - 2) // batch)
@@ -137,13 +146,12 @@ class DecodeTrainer:
 
         p = param_io.load_params(str(reference))
         hp = p.HyperParameter
-        # Some decode2 revisions omit this SigmaMUNet.parse input from reference.yaml. Do NOT take the template's
-        # init_custom: true: SigmaMUNet.weight_init then Kaiming-normal-inits every Conv2d (the output heads too, with the
-        # ReLU gain, overwriting the heads' linear init) of this unnormalised ELU network, and the freshly initialised net
-        # already outputs saturated values (p clamped at sigmoid(-8), photons / xyz at their limits, sigmas at their clamps)
-        # for any input, so the loss is flat. PyTorch's default init plus the output layer's own p-bias of -6 is sane.
-        if not hasattr(hp.arch_param, 'init_custom'):
-            hp.arch_param.init_custom = False
+        # Published DECODE configuration (the paper runs: out/paper2/decode/lutpsf/dec_m25v6/param_train.yaml, built by
+        # ~/decode-fast/simcode_side/dec_common.make_param): depth_union 2 and init_custom True. Some decode2 revisions omit
+        # init_custom from reference.yaml; set it explicitly. The Kaiming init is seed-dependent saturated at step 0, which
+        # the published runs survive through the LR warm-up and the auto-restart below.
+        hp.arch_param.depth_union = 2
+        hp.arch_param.init_custom = True
         self.threshold = hp.emitter_label_photon_min
         if isinstance(validation, Live):
             self.valid = [packet(v, self.threshold) for v in validation.packets(8, seed=validation.generator_seed)]
@@ -173,13 +181,35 @@ class DecodeTrainer:
         p.Hardware.device = device
         self.hp = hp.to_dict()
         self.params = p
-        self.net = SigmaMUNet.parse(p).to(device)
-        self.loss = self.net.create_loss(p)
+        self.device = device
+        self.restarts = 0
+        self._start = 0
+        self.emitter_avg = float(np.mean([len(v.labels)/len(v.frames) for v in self.valid]))
+        self.loss = None
+        self._init_model()
         self.frame_scale = scale_transform.AmplitudeRescale.parse(p)
         self.target_scale = scale_transform.ParameterListRescale.parse(p)
+
+    def _init_model(self):
+        import torch
+        from decode.neuralfitter.models import SigmaMUNet
+        p, hp = self.params, self.params.HyperParameter
+        self.net = SigmaMUNet.parse(p).to(self.device)
+        self.loss = self.net.create_loss(p)
         self.opt = getattr(torch.optim, hp.optimizer)(self.net.parameters(), **hp.opt_param.to_dict())
         self.scheduler = getattr(torch.optim.lr_scheduler, hp.learning_rate_scheduler)(
             self.opt, **hp.learning_rate_scheduler_param.to_dict())
+        # Published 512-step linear LR warm-up, lr/100 -> lr, exactly as the paper trainer
+        # ~/decode-fast/simcode_side/train_v3.py (main(): `wrap(inst.optimizer)`, run with --warmup 512): the wrapped
+        # optimizer.step sets every param group's lr before each step; from step WARMUP on, the plateau scheduler owns the lr.
+        base, step0, n = hp.opt_param.lr, self.opt.step, [0]
+        def step(*args, **kw):
+            lr = warmup_lr(base, n[0])
+            if lr is not None:
+                for g in self.opt.param_groups: g['lr'] = lr
+            n[0] += 1
+            return step0(*args, **kw)
+        self.opt.step = step
 
     def objective(self, q):
         import torch
@@ -223,8 +253,27 @@ class DecodeTrainer:
             torch.nn.utils.clip_grad_norm_(self.net.parameters(), .03)
         self.opt.step()
         every = epoch_batches(self.hp, len(q.frames))
+        r = step+1 - self._start                  # updates since the (re)initialisation
+        if r == every:
+            # DECODE auto-restart (decode.neuralfitter.train.live_engine / decode.instance: GMMHeuristicCheck with ref_epoch 1,
+            # threshold auto_restart_param.restart_treshold): after the first training epoch, mean validation loss per frame
+            # divided by the mean emitters per frame >= threshold -> re-initialise net, optimizer, scheduler and warm-up. The
+            # stream is not rewound; the epoch count restarts as in the reference.
+            self.net.eval()
+            with torch.no_grad():
+                score = sum(float(self.objective(v))*len(v.frames) for v in self.valid) / sum(len(v.frames) for v in self.valid)
+            ar = self.params.HyperParameter.auto_restart_param
+            if score/self.emitter_avg >= ar.restart_treshold:
+                if self.restarts >= ar.num_restarts:
+                    raise ValueError(f'DECODE training aborted after {ar.num_restarts} restarts (pathological loss)')
+                self.restarts += 1
+                print(f'pathological loss {score/self.emitter_avg:.1f} per emitter, re-initialising (DECODE auto-restart '
+                      f'{self.restarts})', flush=True)
+                self._init_model()
+                self._start = step+1
+                return
         # decode.instance starts training at epoch 0 and steps its scheduler from epoch 1.
-        if (step+1) % every == 0 and (step+1)//every >= 2:
+        if r % every == 0 and r//every >= 2:
             self.net.eval()
             with torch.no_grad():
                 score = sum(float(self.objective(v))*len(v.frames) for v in self.valid)

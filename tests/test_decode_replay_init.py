@@ -1,4 +1,4 @@
-"""DecodeTrainer at initialisation: SigmaMUNet's input layout and non-saturated outputs (needs ~/decode2 and a GPU-free CPU run)."""
+"""DecodeTrainer: published configuration (paper dec_m25v6 / make_param), LR warm-up, input layout (needs ~/decode2 and a GPU-free CPU run)."""
 import sys
 from pathlib import Path
 
@@ -32,26 +32,58 @@ def _stream(seed):
     return Stream(seed)
 
 
-def test_init_outputs_not_saturated():
+def _trainer(seed=0):
     sys.path.insert(0, str(ROOT))
     from examples.baselines import decode_replay as R
-    ref = ROOT/'decode/utils/reference_files/reference.yaml'
-    torch.manual_seed(0)
-    T = R.DecodeTrainer(ref, _stream(1), _stream(2), 'cpu', {})
-    assert T.params.HyperParameter.channels_in == 3
+    torch.manual_seed(seed)
+    return R, R.DecodeTrainer(ROOT/'decode/utils/reference_files/reference.yaml', _stream(1), _stream(2), 'cpu', dict(lr=6e-4, patience=20, cooldown=10))   # as the live command: --lr 6e-4 --patience 20 --cooldown 10
+
+
+def test_published_configuration():
+    R, T = _trainer()
+    hp = T.params.HyperParameter
+    assert hp.arch_param.depth_union == 2 and hp.arch_param.init_custom is True
+    ap = hp.arch_param
+    assert (ap.activation, ap.depth_shared, ap.num_shared, ap.initial_features, ap.inter_features) == ('ELU', 2, 2, 48, 48)
+    assert ap.norm is None and ap.pool_mode == 'StrideConv' and ap.upsample_mode == 'nearest'
+    assert hp.channels_in == 3 and hp.optimizer == 'AdamW' and hp.opt_param.lr == 6e-4 and hp.opt_param.weight_decay == 0.1
+    assert hp.grad_mod and hp.learning_rate_scheduler == 'ReduceLROnPlateau'
+    assert (hp.learning_rate_scheduler_param.factor, hp.learning_rate_scheduler_param.patience,
+            hp.learning_rate_scheduler_param.cooldown) == (0.5, 20, 10)
+    assert hp.emitter_label_photon_min == 100 and hp.auto_restart_param.num_restarts == 5
+    assert sum(p.numel() for p in T.net.parameters()) == 3455061       # paper make_param network (depth_union 2)
+
+
+def test_warmup_schedule():
+    from examples.baselines import decode_replay as R
+    base = 6e-4
+    assert R.WARMUP == 512
+    assert R.warmup_lr(base, 0) == pytest.approx(base/100)
+    assert R.warmup_lr(base, 256) == pytest.approx(base*(0.01 + 0.99*0.5))
+    assert R.warmup_lr(base, 511) == pytest.approx(base*(0.01 + 0.99*511/512))
+    assert R.warmup_lr(base, 512) == base
+    assert R.warmup_lr(base, 513) is None
+
+
+def test_warmup_applied_to_optimizer():
+    R, T = _trainer()
+    seen = []
+    for n in range(515):
+        for g in T.opt.param_groups: g['lr'] = 123.      # a scheduler change after the warm-up must survive
+        T.opt.step()
+        seen.append(T.opt.param_groups[0]['lr'])
+    assert seen[0] == pytest.approx(6e-6) and seen[256] == pytest.approx(6e-4*(0.01 + 0.99*0.5))
+    assert seen[512] == 6e-4 and seen[513] == 123.
+
+
+def test_init_layout_and_finite_loss():
+    R, T = _trainer()
     q = T.valid[0]
     x = T.frame_scale.forward(torch.from_numpy(q.frames).float())
-    assert x.unsqueeze(2).shape[1:3] == (3, 1)          # (B, ch_in, 1, H, W): _forward_core runs x[:, i] -> (B, 1, H, W)
-    for mode in ('eval', 'train'):
-        getattr(T.net, mode)()
-        with torch.no_grad():
-            o = T.net(x.unsqueeze(2))
-        assert o.shape[1] == 10 and o.shape[2:] == x.shape[2:]
-        assert o[:, 0].std() >= 0 and o[:, 0].max() < 0.05       # p near sigmoid(-6), not clamped to sigmoid(-8)=3.35e-4
-        assert o[:, 0].min() > 1e-3
-        for c in (1, 2, 3, 4, 9):                                 # photons, xyz, bg: away from the activation limits
-            assert 0.01 < o[:, c].median().abs() < 0.99 or c in (2, 3, 4)
-            assert (o[:, c].abs() > 0.999).float().mean() < 0.5
-        assert (o[:, 5:9] > 2.99).float().mean() < 0.5            # sigma channels not pinned at the 3 clamp
-    loss = T.objective(q)
-    assert torch.isfinite(loss)
+    assert x.unsqueeze(2).shape[1:3] == (3, 1)          # (B, ch_in, 1, H, W)
+    T.net.eval()
+    with torch.no_grad():
+        o = T.net(x.unsqueeze(2))
+    assert o.shape[1] == 10 and o.shape[2:] == x.shape[2:]
+    assert torch.isfinite(T.objective(q))
+    assert T.emitter_avg > 0
