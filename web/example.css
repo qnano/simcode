@@ -117,3 +117,19 @@
   margin-top: 0.45rem;
   font-variant-numeric: tabular-nums;
 }
+
+.focus-comparison {
+  grid-column: 1/-1;
+}
+.crop-pair {
+  display: flex;
+  gap: 1rem;
+}
+.crop-pair figure {
+  margin: 0;
+  max-width: 46%;
+}
+.crop-pair canvas {
+  width: 160px;
+  image-rendering: pixelated;
+}

@@ -1,14 +1,18 @@
 import { VecEngine } from 'torch-web/gpu/ops';
 import type { MovieIteration } from 'torch-dense/movie';
 
-export function drawPsf(canvas: HTMLCanvasElement, pixels: Float32Array) {
+export function drawPsf(
+  canvas: HTMLCanvasElement,
+  pixels: Float32Array,
+  exposure = Math.max(...pixels, 1e-12),
+) {
   const side = Math.sqrt(pixels.length);
   canvas.width = canvas.height = side;
   const ctx = canvas.getContext('2d')!,
     image = ctx.createImageData(side, side);
-  const max = Math.max(...pixels, 1e-12);
+
   pixels.forEach((p, i) => {
-    const value = (255 * Math.max(0, p)) / max;
+    const value = (255 * Math.max(0, p)) / exposure;
     image.data.set([value, value, value, 255], 4 * i);
   });
   ctx.putImageData(image, 0, 0);
