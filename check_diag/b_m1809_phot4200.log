@@ -1,0 +1,28 @@
+scaling {'input_scale': 10.579515380859375, 'input_offset': 18.0, 'bg_max': 36.0, 'phot_max': 4200.0, 'z_max': np.float32(479.2666)} batch 16
+== output stats init: 204800 px; p median 0.000335 p99 1 max 1 frac p>0.5 0.0393 frac p>0.1 0.05443
+   [all px] x@+-1 0.979 y@+-1 0.926 z@+-1 0.889 | sigma clamps (0.001 / 3) sig_phot: lo 0.175 hi 0.317 sig_x: lo 0.034 hi 0.702 sig_y: lo 0.493 hi 0.121 sig_z: lo 0.967 hi 0.000
+   [px p>0.1] x@+-1 0.955 y@+-1 0.878 z@+-1 0.865 | sigma clamps (0.001 / 3) sig_phot: lo 0.082 hi 0.474 sig_x: lo 0.209 hi 0.256 sig_y: lo 0.301 hi 0.200 sig_z: lo 0.915 hi 0.000
+val0 63836.86657714844
+step 50 t 12s val 8162.68 lr 6.28e-05 4.14 steps/s (incl eval) restarts 0
+step 100 t 24s val 12513.6 lr 1.21e-04 4.50 steps/s (incl eval) restarts 0
+step 150 t 35s val 10110.4 lr 1.79e-04 4.64 steps/s (incl eval) restarts 0
+step 200 t 46s val 5531.95 lr 2.37e-04 4.68 steps/s (incl eval) restarts 0
+step 250 t 57s val 4604.15 lr 2.95e-04 4.44 steps/s (incl eval) restarts 0
+step 300 t 69s val 4545.94 lr 3.53e-04 4.53 steps/s (incl eval) restarts 0
+step 350 t 80s val 4523.77 lr 4.11e-04 4.72 steps/s (incl eval) restarts 0
+step 400 t 92s val 4466.56 lr 4.69e-04 4.40 steps/s (incl eval) restarts 0
+step 450 t 103s val 5205.56 lr 5.27e-04 4.33 steps/s (incl eval) restarts 0
+step 500 t 116s val 4438.77 lr 5.85e-04 4.24 steps/s (incl eval) restarts 0
+step 550 t 126s val 4384.64 lr 6.00e-04 4.79 steps/s (incl eval) restarts 0
+step 600 t 137s val 4383.42 lr 6.00e-04 5.02 steps/s (incl eval) restarts 0
+pathological loss 247.2 per emitter, re-initialising (DECODE auto-restart 1) at step 624
+step 650 t 148s val 141987 lr 3.50e-05 4.48 steps/s (incl eval) restarts 1
+step 700 t 160s val 8245.61 lr 9.30e-05 4.39 steps/s (incl eval) restarts 1
+step 750 t 172s val 5772.01 lr 1.51e-04 4.34 steps/s (incl eval) restarts 1
+step 800 t 184s val 4567.83 lr 2.09e-04 4.42 steps/s (incl eval) restarts 1
+step 850 t 195s val 4476.79 lr 2.67e-04 4.59 steps/s (incl eval) restarts 1
+step 900 t 207s val 8436.82 lr 3.25e-04 4.42 steps/s (incl eval) restarts 1
+== 936 steps in 215s = 4.35 steps/s; final val 4963.83
+== grad norms first 50 steps (pre-clip) mean: {'p': 226721.2153, 'phot_xyz': 68431735.5767, 'sig': 6696745.6898, 'bg': 1600.0648, 'trunk': 1484369988.4725, 'total': 1486299963.6894} clipped fraction 1.0
+== output stats final: 204800 px; p median 0.0491 p99 0.0638 max 0.0889 frac p>0.5 0 frac p>0.1 0
+   [all px] x@+-1 0.075 y@+-1 0.925 z@+-1 0.972 | sigma clamps (0.001 / 3) sig_phot: lo 0.000 hi 0.000 sig_x: lo 0.000 hi 0.000 sig_y: lo 0.000 hi 0.000 sig_z: lo 0.000 hi 0.000
