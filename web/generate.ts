@@ -6,7 +6,7 @@ import type { Acquisition } from './settings';
 export const size = 400,
   frameCount = 100;
 export const pitchNm = 200;
-export const zDriftPeakToPeakNm = 2000;
+export const zDriftPeakToPeakNm = 1000;
 const beadCount = 12000,
   // Keep the broad, defocused bead footprints in the rendered image.
   roi = 33,
