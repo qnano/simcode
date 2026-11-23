@@ -5,7 +5,8 @@ import type { Acquisition } from './settings';
 
 export const size = 400,
   frameCount = 100;
-export const pitchNm = 400;
+export const pitchNm = 200;
+export const zDriftPeakToPeakNm = 400;
 const beadCount = 12000,
   roi = 13,
   shifts = 3,
@@ -62,7 +63,7 @@ export async function generateMovie(
       const time = (tau * t) / frameCount,
         dx = 0.28 * Math.sin(time),
         dy = 0.21 * Math.sin(2 * time + 0.5),
-        dz = 0.12 * Math.sin(time),
+        dz = (zDriftPeakToPeakNm / 2000) * Math.sin(time),
         focus = radius + 0.08 + dz;
       const images = [];
       for (let sy = 0; sy < shifts; sy++)
