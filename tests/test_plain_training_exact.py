@@ -39,6 +39,8 @@ def record(folder):
     captured = {}
     for kind in ('detector', 'emitter'):
         c[kind].update(steps=1, batch=2)
+        if hasattr(getattr(train, 'loop', None), 'side_rng'):
+            c[kind]['eval_every'] = 0   # the TensorBoard validation scene (own RNG) is not part of the reference capture
         step = 0
         simulate = train.PlainSim.scene
         loss_name = 'loss_of' if kind == 'detector' else 'loss_terms'

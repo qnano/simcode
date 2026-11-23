@@ -76,6 +76,15 @@ def validation_metrics(net, detector, source, scene, a):
         return metrics if loss is not None else dict(n=0)
 
 
+def side_rng():
+    """A separate random state for TensorBoard validation and images: they never consume the training stream, so a run
+    with or without them trains on the same scenes."""
+    return torch.random.fork_rng(devices=[torch.cuda.current_device()] if torch.cuda.is_available() else [])
+
+
+VALIDATION_SEED = 2026112301
+
+
 def watch_outputs(net, stack):
     """Retain gradients at the raw readout channels for one explicitly requested update."""
     layers = {'position':net.out} if hasattr(net, 'out') else {'detector':net.head[-1]}
@@ -135,7 +144,8 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
         writer = stage.enter_context(SummaryWriter(str(path)))
         validation_scene = validation_scenes[0] if validation_scenes else None
         if validation_scene is None and a.eval_every > 0:
-            with torch.no_grad():
+            with side_rng(), torch.no_grad():
+                torch.manual_seed(VALIDATION_SEED)
                 validation_scene = source.batch(a.batch)
         if a.export_scenes:
             directory = Path(a.export_scenes)
@@ -154,7 +164,8 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
             checking = step in a.grad_steps
             logging = step % a.log_every == 0 or step == a.steps or checking
             if validation_scene is not None and a.eval_every > 0 and (step % a.eval_every == 0 or step == a.steps):
-                metrics = validation_metrics(net, detector, source, validation_scene, a)
+                with side_rng():
+                    metrics = validation_metrics(net, detector, source, validation_scene, a)
                 events.scalars(writer, 'validation', metrics, step)
             images = a.image_every > 0 and step % a.image_every == 0
             outputs = watch_outputs(net, hooks) if checking else {}
@@ -165,8 +176,9 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
             else:
                 c, m, nbr, lgm, features = emitter.proposals(source, scene, detector, net, a.halo, a.all_labels)
                 if images:
-                    events.emitter_images(writer, dict(scene, gt=source.truth(scene)), c, net, source.column(scene),
-                                          scene.get('illum_input'), nbr, step, features)
+                    with side_rng():
+                        events.emitter_images(writer, dict(scene, gt=source.truth(scene)), c, net, source.column(scene),
+                                              scene.get('illum_input'), nbr, step, features)
                 if m is None and not (a.aux_mix or a.cand_mix):
                     if checking: write_log(log, dict(step=step, gradients=None, n=0))
                     sched.step()
