@@ -9,8 +9,6 @@ Emitters: Tubulin's 204,142 emitter batches split between the two passes (16 x 6
 held for half of each stage's budget, then halved every tenth, as the Tubulin emitter. Detectors: 40k updates each with
 Lion 1e-4 held for half, then halved every 4k (as the Tubulin detector), from scratch. Trainer steps are inclusive.
 """
-from pathlib import Path
-
 from simcode import config as models
 from simcode.util.config_dict import ConfigDict
 
@@ -22,7 +20,8 @@ BGR = (0.5, 4.0)
 # Emitter density (per px^2, all four stages): 5 x the generator / T_BASE range 0.0005-0.04, for faster learning (user, 2026-11-23).
 DENS = '0.0025,0.2'
 
-base = ConfigDict.load(Path(__file__).with_name('1809_2.py'))
+# the base dataset config from the installed package, so a copy of this file next to a run (outside the repository) works too
+base = ConfigDict.load(models.REPO/'simcode'/'pipeline'/'configs'/'1809_2.py')
 det = f'--opt lion --lr 1e-4 --wd .01 --sched step --hold_steps 20000 --step_every 4000 --gamma .5 --dens {DENS}'
 em = ('--opt lion --lr 1e-5 --wd .01 --sched step --hold_steps 51036 --step_every 10207 '
       f'--halo 16 --unet_norm batch --head_ch 64 --head_blocks 3 --dens {DENS}')
