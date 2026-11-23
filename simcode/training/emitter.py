@@ -62,7 +62,8 @@ def training_objective(a, head, col, o, il, c, m, nbr, lgm, det_features, z_px, 
         p = lgm[b, iy, ix].sigmoid()
         out = apply_to_candidates(head, col, fr, il, b, iy, ix, rows['x'], rows['y'], nbr, p,
                                   features=features, det_features=det_features)
-        monitor.outputs(out)
+        if monitor is not None:
+            monitor.outputs(out)
         if a.cand_mix:
             if covered:
                 loss = candidate_mix.nll(out, gt, z_px(gt['z']), g, k, F.logsigmoid(rows['logit']))

@@ -759,6 +759,8 @@ class SharedFrameEmitter(_OrderedFrameWindow, EmitterNetDenseDet):
         if det_features is None or det_features.shape != expected:
             raise ValueError(f'shared_unet2 requires paired detector frame features shaped {expected}')
         ordered = det_features.flatten(1, 2)
+        if not self.bf16:
+            ordered = ordered.float()  # detector inference may have cached bfloat16 features
         return self.fuse_windows(ordered, self.window_context(frames, nbr), illum, origin=origin)
 
 

@@ -149,7 +149,10 @@ def train(a):
         ref['pass2_init'] = evaluate()
         os.makedirs(a.out, exist_ok=True)
         with open(os.path.join(a.out, 'eval_ref.json'), 'w') as f: json.dump(ref, f, indent=1)
-    loop.train(net, source, args, args, a.out, evaluate=evaluate)
+    from simcode.training.evaluation import heldout
+    draw = scene_source(a, gen).batch
+    validation = heldout(draw, 1, a.batch, a.seed + 701) if a.eval_every > 0 else ()
+    loop.train(net, source, args, args, a.out, evaluate=evaluate, validation_scenes=validation)
 
 
 def stats(n):

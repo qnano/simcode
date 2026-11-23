@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import torch
 
+from simcode.util import training_events as events
 from simcode.emitter.monitor import EmitterMonitor
 from simcode.io.work import atomic_json
 from simcode.simulate.targets import assign, complete_positives, weights
@@ -18,6 +19,7 @@ from simcode.util.optim import check_emitter_divergence, make_optimizer, make_sc
 
 
 def options(parser):
+    parser.add_argument('--image_every', type=int, default=2000, help='TensorBoard image interval (0 disables images)')
     from argparse import SUPPRESS
     for name in ('smoke', 'deterministic', 'all_labels'):
         parser.add_argument('--' + name, action='store_true', default=SUPPRESS)
@@ -33,7 +35,7 @@ def seed(value, deterministic=False):
     torch.manual_seed(value)
 
 
-def detector_batch(net, source, o, a, logging=True):
+def detector_batch(net, source, o, a, logging=True, image_writer=None, step=0):
     with torch.no_grad():
         gt = source.truth(o)
         h = a.halo
@@ -48,6 +50,8 @@ def detector_batch(net, source, o, a, logging=True):
         pm, w, wmap = weights(dict(gt=gt), label, tid, a.nnw, halo=h)
     with torch.autocast('cuda', dtype=torch.bfloat16):
         pred = net(o['frames'], o.get('illum_input'))
+    if image_writer is not None:
+        events.detector_images(image_writer, dict(o, gt=gt), pred, step)
     if h: pred = {k:v[..., h:-h, h:-h] for k,v in pred.items()}
     if a.loss == 'bce_count':
         loss, det, offset, error, lg = losses.bce_count_loss(pred, label, ign, off, pm, w, a.w_off, a.w_count)
@@ -61,6 +65,17 @@ def detector_batch(net, source, o, a, logging=True):
     return loss, rec
 
 
+def validation_metrics(net, detector, source, scene, a):
+    with events.evaluation(net):
+        if detector is None:
+            return detector_batch(net, source, scene, a)[1]
+        props = emitter.proposals(source, scene, detector, net, a.halo, a.all_labels)
+        loss, metrics, *_ = emitter.training_objective(
+            a, net, source.column(scene), scene, scene.get('illum_input'), *props,
+            lambda z: source.z_px(scene, z), None)
+        return metrics if loss is not None else dict(n=0)
+
+
 def watch_outputs(net, stack):
     """Retain gradients at the raw readout channels for one explicitly requested update."""
     layers = {'position':net.out} if hasattr(net, 'out') else {'detector':net.head[-1]}
@@ -68,6 +83,8 @@ def watch_outputs(net, stack):
     outputs = {}
     def hook(name):
         def retain(module, inputs, value):
+            if not value.requires_grad:
+                return
             value.retain_grad()
             outputs[name] = value
         return retain
@@ -99,11 +116,12 @@ def write_log(stream, record):
 def train(net, source, settings, args, folder, *, detector=None, evaluate=None, eval_initial=False, checkpoint_callback=None, validation_scenes=()):
     """Run one stage. A frozen detector supplies proposals for an emitter stage."""
     cfg = dict(halo=0, nnw=True, all_labels=False, loss='focal', w_count=1., aux_mix=0., cand_mix=False,
-               log_every=200 if detector is not None else 250, grad_steps=(), checkpoint_steps=(), export_scenes=None)
+               image_every=2000, eval_every=2500, log_every=200 if detector is not None else 250, grad_steps=(), checkpoint_steps=(), export_scenes=None)
     cfg.update(settings)
     a = SimpleNamespace(**cfg)
     if a.all_labels and a.cand_mix:
         raise ValueError('all_labels requires the matched emitter objective; cand_mix marginalizes over detector candidates')
+    from torch.utils.tensorboard import SummaryWriter
     path = Path(folder)
     path.mkdir(parents=True, exist_ok=True)
     (path/'args.json').write_text(json.dumps(args, indent=1))
@@ -114,6 +132,11 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
     start = time.time()
     if cfg.get('data_seed') is not None: torch.manual_seed(a.data_seed)
     with (path/'log.jsonl').open('w') as log, (path/'eval.jsonl').open('w') as elog, ExitStack() as stage, ExitStack() as hooks:
+        writer = stage.enter_context(SummaryWriter(str(path)))
+        validation_scene = validation_scenes[0] if validation_scenes else None
+        if validation_scene is None and a.eval_every > 0:
+            with torch.no_grad():
+                validation_scene = source.batch(a.batch)
         if a.export_scenes:
             directory = Path(a.export_scenes)
             directory.mkdir(parents=True, exist_ok=True)
@@ -130,13 +153,20 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
             hooks.close()
             checking = step in a.grad_steps
             logging = step % a.log_every == 0 or step == a.steps or checking
+            if validation_scene is not None and a.eval_every > 0 and (step % a.eval_every == 0 or step == a.steps):
+                metrics = validation_metrics(net, detector, source, validation_scene, a)
+                events.scalars(writer, 'validation', metrics, step)
+            images = a.image_every > 0 and step % a.image_every == 0
             outputs = watch_outputs(net, hooks) if checking else {}
             with torch.no_grad(): scene = source.batch(a.batch)
             if a.export_scenes: export_scene(a.export_scenes, step, source, scene, a.halo)
             if detector is None:
-                loss, rec = detector_batch(net, source, scene, a, logging)
+                loss, rec = detector_batch(net, source, scene, a, logging, writer if images else None, step)
             else:
                 c, m, nbr, lgm, features = emitter.proposals(source, scene, detector, net, a.halo, a.all_labels)
+                if images:
+                    events.emitter_images(writer, dict(scene, gt=source.truth(scene)), c, net, source.column(scene),
+                                          scene.get('illum_input'), nbr, step, features)
                 if m is None and not (a.aux_mix or a.cand_mix):
                     if checking: write_log(log, dict(step=step, gradients=None, n=0))
                     sched.step()
@@ -169,13 +199,16 @@ def train(net, source, settings, args, folder, *, detector=None, evaluate=None, 
                 else:
                     row = dict(step=step, t=round(time.time()-start), lr=sched.get_last_lr()[0], **rec,
                                mem_gb=round(torch.cuda.max_memory_allocated()/1e9, 2))
-                    if net.illum: row['w_st'] = float(net.stem[0].weight[:, 1:].abs().mean())
+                    if net.illum and not getattr(net, 'shared_frame_ch', 0): row['w_st'] = float(net.stem[0].weight[:, 1:].abs().mean())
                 if getattr(net, 'cin_il', None) is not None: row['w_il'] = float(net.cin_il.weight.abs().mean())
                 if checking: row['gradients'] = gradients
+                events.scalars(writer, 'train', row, step)
                 write_log(log, row)
                 if monitor: check_emitter_divergence(row)
-            if evaluate and step % a.eval_every == 0 and (step or eval_initial):
-                write_log(elog, dict(step=step, t=round(time.time()-start), **evaluate()))
+            if evaluate and a.eval_every > 0 and step % a.eval_every == 0 and (step or eval_initial):
+                metrics = evaluate()
+                events.scalars(writer, 'heldout', metrics, step)
+                write_log(elog, dict(step=step, t=round(time.time()-start), **metrics))
             if step and (step % a.ckpt_every == 0 or step in a.checkpoint_steps):
                 save(dict(model=net.state_dict(), args=args, step=step), str(path/f'ckpt_{step}.pt'))
                 if checkpoint_callback: checkpoint_callback(net, detector, step)

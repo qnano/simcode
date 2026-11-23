@@ -63,6 +63,12 @@ Dependencies:
 The baselines of the paper (`analysis/baselines`, on the `paper_figures` branch) need more: the preprint's SIMCODE needs
 `smlmtorch` and its paper models (`--smlmtorch_models`), DECODE the `decode` fork.
 
+### TensorBoard training diagnostics
+
+Run `tensorboard --logdir <training-output-root>` to compare detector and emitter stages. Both passes write training scalars, the validation objective on a fixed simulated minibatch, and available held-out metrics to each stage's output directory. Validation runs at step zero, every `--eval_every` updates and at the final step.
+
+Every `--image_every` steps (default 2000), the Images tab shows input frames, a summed image with ground truth in cyan and detections in magenta, and output maps. Detector and emitter x/y images show displacements from the detection pixel in camera pixels. Emitter maps also show z, uncertainty, per-frame brightness, background and intensity covariance. Set `--image_every 0` to disable images.
+
 ## Run
 
 ```bash

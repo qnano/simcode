@@ -296,8 +296,11 @@ def train(a, checkpoint_callback=None, references=()):
         validate_halo(Hd, a.halo)
         extra = dict(band=(200,2000), extra=True) if os.path.basename(a.hold) == HOLD5_NAME or 'rs25p' in Hd else {}
         evaluate = lambda: eval_hold(head, Hd, detector=det, **extra)
+    from simcode.training.evaluation import heldout
+    draw = scene_source(a, gen, emitter=True).batch
+    validation = heldout(draw, 1, a.batch, a.seed + 701) if a.eval_every > 0 else ()
     loop.train(head, source, vars(a), args, a.out, detector=det, evaluate=evaluate, eval_initial=not a.illum,
-               checkpoint_callback=checkpoint_callback)
+               checkpoint_callback=checkpoint_callback, validation_scenes=validation)
 
 
 def check():
