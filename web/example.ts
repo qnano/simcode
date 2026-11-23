@@ -1,5 +1,5 @@
 import { drawPsf, plot } from './live';
-import { frameCount, generateMovie, size } from './generate';
+import { frameCount, generateMovie, pitchNm, size } from './generate';
 import type { Acquisition } from './settings';
 import './example.css';
 
@@ -10,7 +10,7 @@ export function installMovieExample(settings: () => Acquisition) {
   const view = document.createElement('details');
   view.className = 'movie-example';
   view.innerHTML =
-    '<summary>Example: randomly generated bead movie</summary><div class="example-content"><canvas aria-label="Live preview of generated bead frames"></canvas><div class="truth"><figure><figcaption>True PSF</figcaption><canvas class="psf" aria-label="True point PSF at the current frame"></canvas></figure><figure><figcaption>True drift from frame 1 (nm)</figcaption><canvas class="trace" aria-label="True XYZ drift by frame"></canvas></figure></div><div class="example-actions"><p>400 × 400 pixels · 100 frames · 12,000 beads</p><p class="frame-status" aria-live="polite"></p><progress aria-label="Movie generation progress"></progress><p><input type="button" class="estimate-example" value="Estimate generated movie" hidden> <input type="button" class="again" value="Generate again" hidden> <a download="random-bead-movie.tif" hidden>Download TIFF</a></p></div></div>';
+    `<summary>Example: randomly generated bead movie</summary><div class="example-content"><canvas aria-label="Live preview of generated bead frames"></canvas><div class="truth"><figure><figcaption>True PSF</figcaption><canvas class="psf" aria-label="True point PSF at the current frame"></canvas></figure><figure><figcaption>True drift from frame 1 (nm)</figcaption><canvas class="trace" aria-label="True XYZ drift by frame"></canvas></figure></div><div class="example-actions"><p>400 × 400 pixels · 100 frames · 12,000 beads � ${pitchNm} nm illumination pitch</p><p class="frame-status" aria-live="polite"></p><progress aria-label="Movie generation progress"></progress><p><input type="button" class="estimate-example" value="Estimate generated movie" hidden> <input type="button" class="again" value="Generate again" hidden> <a download="random-bead-movie.tif" hidden>Download TIFF</a></p></div></div>`;
   inputs.after(view);
   const canvas = view.querySelector('canvas')!,
     g = canvas.getContext('2d')!;

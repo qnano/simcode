@@ -5,6 +5,7 @@ import type { Acquisition } from './settings';
 
 export const size = 400,
   frameCount = 100;
+export const pitchNm = 400;
 const beadCount = 12000,
   roi = 13,
   shifts = 3,
@@ -54,7 +55,7 @@ export async function generateMovie(
           [0, 0, -node],
         ]
       : [[0, 0, 0]];
-    const q = (Math.PI * s.diameterNm) / 200;
+    const q = (Math.PI * s.diameterNm) / pitchNm;
     const transfer = q < 0.001 ? 1 : (3 * (Math.sin(q) - q * Math.cos(q))) / q ** 3;
     for (let t = 0; t < frameCount; t++) {
       signal.throwIfAborted();
@@ -89,7 +90,7 @@ export async function generateMovie(
       const frame = new Float32Array(size * size).fill(25);
       const dir = Math.floor((t % 6) / 3),
         angle = ((dir ? 104 : 13) * Math.PI) / 180,
-        k = (tau * s.pixelNm) / 200;
+        k = (tau * s.pixelNm) / pitchNm;
       for (const bead of beads) {
         const x = bead.x + dx,
           y = bead.y + dy;
