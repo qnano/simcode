@@ -90,6 +90,8 @@ class Live:
         self.halo, self.batch = int(e.get('halo', 0)), int(batch or e['batch'])
         self.source = scene_source(c, train.make_sim(c, e['size'], self.halo))
         self.generator_seed = seed
+        sim_bg = (c.get('sim') or {}).get('bg')                 # the recipe's nominal background range (photoelectrons / px / frame)
+        self.bg_range = tuple(map(float, sim_bg)) if sim_bg else None
         torch.manual_seed(seed)
 
     def packets(self, n, seed=None):
@@ -139,6 +141,7 @@ class SimLive(Live):
         self.source = scene_source(e, self.gen, emitter=True)
         self.min_on, self.label_min = self.source.min_on, self.source.min_phot
         self.photon_scale = self.gen.photon_scale
+        self.bg_range = (self.WINDOW*1., self.WINDOW*30.)        # emitter_batch bgr (1, 30) photoelectrons / px / frame, x 6 frames per sum
         self.generator_seed = seed
         torch.manual_seed(seed)
 
@@ -193,6 +196,7 @@ def replay(folder, threshold, consume=None, *, live=None, steps=None):
 
 
 WARMUP = 512
+DEAD_CHECK = 25          # steps between dead-network checks in the first epoch after a (re)initialisation
 
 
 def warmup_lr(base, n, steps=WARMUP):
@@ -247,7 +251,11 @@ class DecodeTrainer:
         p.Simulation.intensity_mu_sig = [float(ph.mean()), float(ph.std())]
         zmax = max(np.abs(v.targets[:, 3]).max(initial=0.) for v in sample)
         p.Simulation.emitter_extent[2] = [-max(zmax, 1.), max(zmax, 1.)]
-        p.Simulation.bg_uniform = [float(min(v.bg.min() for v in sample)), float(max(v.bg.max() for v in sample))]
+        # DECODE sets input_offset / bg_max from the NOMINAL background range of the training simulation (autoset_scaling: mid of
+        # bg_uniform, 1.2 x its upper end), not from the extremes of sampled maps (which would give the 1.8 .. 142 of 8 packets).
+        nominal = getattr(training, 'bg_range', None)
+        p.Simulation.bg_uniform = ([float(nominal[0]), float(nominal[1])] if nominal is not None else
+                                   [float(min(v.bg.min() for v in sample)), float(max(v.bg.max() for v in sample))])
         p = param_io.autoset_scaling(p)
         p.Simulation.img_size = [size, size]
         p.Simulation.psf_extent = [[-.5, size-.5], [-.5, size-.5], None]
@@ -284,6 +292,28 @@ class DecodeTrainer:
             n[0] += 1
             return step0(*args, **kw)
         self.opt.step = step
+
+    def _dead(self):
+        """True when the validation output p sits at its floor sigmoid(-8) at every supervised pixel: DECODE clamps the p logit to [-8, 8] in
+        OutputLocsLayer, so no gradient reaches the net any more and the state is absorbing (a Kaiming-saturated init + the first
+        large steps can end here; the epoch-end auto-restart only fires one epoch later, and only on the loss threshold)."""
+        import torch
+        was = self.net.training
+        self.net.eval()
+        with torch.no_grad():
+            top = max(float(self.net(self.frame_scale.forward(torch.from_numpy(v.frames).float().to(self.device)).unsqueeze(2))
+                            [:, 0, v.halo:v.halo+v.size, v.halo:v.halo+v.size].max()) for v in self.valid[:2])   # the supervised square
+        self.net.train(was)
+        return top < 2*float(torch.sigmoid(torch.tensor(-8.)))
+
+    def _restart(self, step, why):
+        ar = self.params.HyperParameter.auto_restart_param
+        if self.restarts >= ar.num_restarts:
+            raise ValueError(f'DECODE training aborted after {ar.num_restarts} restarts ({why})')
+        self.restarts += 1
+        print(f'{why}, re-initialising (DECODE auto-restart {self.restarts}) at step {step+1}', flush=True)
+        self._init_model()
+        self._start = step+1
 
     def objective(self, q):
         import torch
@@ -338,14 +368,11 @@ class DecodeTrainer:
                 score = sum(float(self.objective(v))*len(v.frames) for v in self.valid) / sum(len(v.frames) for v in self.valid)
             ar = self.params.HyperParameter.auto_restart_param
             if score/self.emitter_avg >= ar.restart_treshold:
-                if self.restarts >= ar.num_restarts:
-                    raise ValueError(f'DECODE training aborted after {ar.num_restarts} restarts (pathological loss)')
-                self.restarts += 1
-                print(f'pathological loss {score/self.emitter_avg:.1f} per emitter, re-initialising (DECODE auto-restart '
-                      f'{self.restarts})', flush=True)
-                self._init_model()
-                self._start = step+1
+                self._restart(step, f'pathological loss {score/self.emitter_avg:.1f} per emitter')
                 return
+        elif r < 4*every and r % DEAD_CHECK == 0 and self._dead():
+            self._restart(step, 'dead network (every p logit clamped at -8: zero gradient, absorbing state)')
+            return
         if self.log_every and (step+1) % self.log_every == 0:      # diagnostic only: no scheduler step
             self.net.eval()
             with torch.no_grad():

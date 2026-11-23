@@ -1,0 +1,22 @@
+scaling {'input_scale': 10.48206787109375, 'input_offset': 93.0, 'bg_max': 216.0, 'phot_max': 3719.1724853515625, 'z_max': np.float32(479.31778)} batch 16
+== output stats init: 524288 px; p median 0.000335 p99 0.000335 max 1 frac p>0.5 0.002508 frac p>0.1 0.003508
+   [all px] x@+-1 0.998 y@+-1 0.968 z@+-1 0.957 | sigma clamps (0.001 / 3) sig_phot: lo 0.066 hi 0.805 sig_x: lo 0.001 hi 0.979 sig_y: lo 0.953 hi 0.010 sig_z: lo 1.000 hi 0.000
+   [px p>0.1] x@+-1 0.977 y@+-1 0.947 z@+-1 0.930 | sigma clamps (0.001 / 3) sig_phot: lo 0.176 hi 0.512 sig_x: lo 0.026 hi 0.785 sig_y: lo 0.836 hi 0.042 sig_z: lo 1.000 hi 0.000
+val0 4980124.40625
+step 50 t 26s val 1.89498e+07 lr 6.28e-05 1.91 steps/s (incl eval) restarts 0
+dead network (every p logit clamped at -8: zero gradient, absorbing state), re-initialising (DECODE auto-restart 1) at step 75
+step 100 t 52s val 1.95978e+06 lr 3.38e-05 1.99 steps/s (incl eval) restarts 1
+step 150 t 78s val 13469.5 lr 9.19e-05 1.98 steps/s (incl eval) restarts 1
+dead network (every p logit clamped at -8: zero gradient, absorbing state), re-initialising (DECODE auto-restart 2) at step 200
+step 200 t 105s val 391381 lr 6.00e-04 1.97 steps/s (incl eval) restarts 2
+step 250 t 131s val 12332.4 lr 6.28e-05 1.97 steps/s (incl eval) restarts 2
+dead network (every p logit clamped at -8: zero gradient, absorbing state), re-initialising (DECODE auto-restart 3) at step 300
+step 300 t 157s val 1.77892e+06 lr 6.00e-04 1.97 steps/s (incl eval) restarts 3
+dead network (every p logit clamped at -8: zero gradient, absorbing state), re-initialising (DECODE auto-restart 4) at step 325
+step 350 t 184s val 2.54147e+06 lr 3.38e-05 1.95 steps/s (incl eval) restarts 4
+dead network (every p logit clamped at -8: zero gradient, absorbing state), re-initialising (DECODE auto-restart 5) at step 400
+step 400 t 210s val 3.86947e+07 lr 6.00e-04 1.97 steps/s (incl eval) restarts 5
+== 408 steps in 215s = 1.90 steps/s; final val 63809.8
+== grad norms first 50 steps (pre-clip) mean: {'p': 34240204.5041, 'phot_xyz': 507124018.9822, 'sig': 92310907.7771, 'bg': 55.6081, 'trunk': 9216464806.87, 'total': 9239487838.36} clipped fraction 1.0
+== output stats final: 524288 px; p median 0.000335 p99 0.000335 max 0.000335 frac p>0.5 0 frac p>0.1 0
+   [all px] x@+-1 1.000 y@+-1 1.000 z@+-1 1.000 | sigma clamps (0.001 / 3) sig_phot: lo 0.520 hi 0.220 sig_x: lo 0.000 hi 1.000 sig_y: lo 0.000 hi 1.000 sig_z: lo 0.000 hi 1.000

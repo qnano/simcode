@@ -1,0 +1,13 @@
+scaling {'input_scale': 14.500208740234376, 'input_offset': 73.03854370117188, 'bg_max': 172.87055053710938, 'phot_max': 7228.146667480469, 'z_max': np.float32(899.84595)} batch 16
+== output stats init: 524288 px; p median 1 p99 1 max 1 frac p>0.5 0.7332 frac p>0.1 0.7643
+   [all px] x@+-1 0.959 y@+-1 0.970 z@+-1 0.967 | sigma clamps (0.001 / 3) sig_phot: lo 0.003 hi 0.988 sig_x: lo 0.977 hi 0.005 sig_y: lo 0.010 hi 0.956 sig_z: lo 0.982 hi 0.004
+   [px p>0.1] x@+-1 0.968 y@+-1 0.973 z@+-1 0.969 | sigma clamps (0.001 / 3) sig_phot: lo 0.001 hi 0.994 sig_x: lo 0.988 hi 0.003 sig_y: lo 0.011 hi 0.950 sig_z: lo 0.983 hi 0.003
+val0 3820828.5625
+step 25 t 9s val 4915.83 lr 3.38e-05 2.73 steps/s (incl eval) restarts 0
+step 50 t 19s val 2202.48 lr 6.28e-05 2.75 steps/s (incl eval) restarts 0
+step 75 t 29s val 14588.2 lr 9.19e-05 2.89 steps/s (incl eval) restarts 0
+== 77 steps in 30s = 2.54 steps/s; final val 38427.5
+== grad norms first 50 steps (pre-clip) mean: {'p': 14910170.2865, 'phot_xyz': 24387920.8548, 'sig': 74594674.2805, 'bg': 15423.1672, 'trunk': 991752778.5538, 'total': 996763238.6875} clipped fraction 1.0
+== output stats final: 524288 px; p median 0.000335 p99 1 max 1 frac p>0.5 0.08431 frac p>0.1 0.1082
+   [all px] x@+-1 0.978 y@+-1 0.994 z@+-1 0.978 | sigma clamps (0.001 / 3) sig_phot: lo 0.001 hi 0.987 sig_x: lo 0.808 hi 0.062 sig_y: lo 0.032 hi 0.872 sig_z: lo 0.000 hi 0.999
+   [px p>0.1] x@+-1 0.942 y@+-1 0.991 z@+-1 0.966 | sigma clamps (0.001 / 3) sig_phot: lo 0.001 hi 0.982 sig_x: lo 0.801 hi 0.063 sig_y: lo 0.066 hi 0.773 sig_z: lo 0.000 hi 1.000

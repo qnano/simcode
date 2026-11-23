@@ -1,0 +1,68 @@
+DECODE version vINVALID-recent-0.1-SIMFLUX
+Pytorch version 2.13.0
+Model path: /mnt/data/dmdsf/simcode2_out/decode_replay_match_6582261/check_diag/orig_scratch/lutpsf/dec_diag_orig/
+Sampled dataset in 2.79s. 160954 emitters on 4096 frames.
+Sampled dataset in 0.12s. 5285 emitters on 128 frames.
+Sampled dataset in 2.54s. 163470 emitters on 4096 frames.
+scaling RecursiveNamespace(input_scale=30.66291151691728, input_offset=39.0, bg_max=84.0, phot_max=16000.0, z_max=480.0) steps/epoch 63
+== output stats init: p median 0.000335 p99 0.000335 max 1 frac p>0.5 0.000496 frac p>0.1 0.0009921
+   [all px] x@+-1 0.999 y@+-1 0.998 z@+-1 0.995 | sigma clamps (0.001 / 3) sig_phot: lo 0.864 hi 0.011 sig_x: lo 0.003 hi 0.975 sig_y: lo 0.781 hi 0.037 sig_z: lo 0.055 hi 0.659
+   [px p>0.1] x@+-1 0.940 y@+-1 0.860 z@+-1 0.975 | sigma clamps (0.001 / 3) sig_phot: lo 0.175 hi 0.140 sig_x: lo 0.000 hi 0.920 sig_y: lo 0.940 hi 0.000 sig_z: lo 0.310 hi 0.205
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+Saved model to file: /mnt/data/dmdsf/simcode2_out/decode_replay_match_6582261/check_diag/orig_scratch/lutpsf/dec_diag_orig/model_0.pt
+Sampled dataset in 2.40s. 162362 emitters on 4096 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+epoch 0 (63 steps) t 26s train 93176 val 56017.5 lr 6.00e-04
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+The model will be reinitialized and retrained due to a pathological loss. The max. allowed loss per emitter is 100.0 vs. 1387.2 (observed).
+Sampled dataset in 2.54s. 172325 emitters on 4096 frames.
+Sampled dataset in 0.18s. 5812 emitters on 128 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+Saved model to file: /mnt/data/dmdsf/simcode2_out/decode_replay_match_6582261/check_diag/orig_scratch/lutpsf/dec_diag_orig/model_1.pt
+Sampled dataset in 2.59s. 181434 emitters on 4096 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+epoch 1 (126 steps) t 77s train 1.0372e+05 val 71193.8 lr 6.00e-04
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+The model will be reinitialized and retrained due to a pathological loss. The max. allowed loss per emitter is 100.0 vs. 1767.0 (observed).
+Sampled dataset in 2.39s. 162413 emitters on 4096 frames.
+Sampled dataset in 0.18s. 5475 emitters on 128 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+Saved model to file: /mnt/data/dmdsf/simcode2_out/decode_replay_match_6582261/check_diag/orig_scratch/lutpsf/dec_diag_orig/model_2.pt
+Sampled dataset in 2.59s. 172742 emitters on 4096 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+epoch 2 (189 steps) t 129s train 86904 val 60922.6 lr 6.00e-04
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+The model will be reinitialized and retrained due to a pathological loss. The max. allowed loss per emitter is 100.0 vs. 1514.4 (observed).
+Sampled dataset in 2.55s. 172753 emitters on 4096 frames.
+Sampled dataset in 0.18s. 5481 emitters on 128 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+Saved model to file: /mnt/data/dmdsf/simcode2_out/decode_replay_match_6582261/check_diag/orig_scratch/lutpsf/dec_diag_orig/model_0.pt
+Sampled dataset in 2.37s. 161220 emitters on 4096 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+epoch 3 (252 steps) t 180s train 1.4938e+06 val 7.94012e+06 lr 6.00e-04
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+The model will be reinitialized and retrained due to a pathological loss. The max. allowed loss per emitter is 100.0 vs. 257839.8 (observed).
+Sampled dataset in 2.60s. 177217 emitters on 4096 frames.
+Sampled dataset in 0.13s. 5668 emitters on 128 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+Saved model to file: /mnt/data/dmdsf/simcode2_out/decode_replay_match_6582261/check_diag/orig_scratch/lutpsf/dec_diag_orig/model_1.pt
+Sampled dataset in 2.42s. 170809 emitters on 4096 frames.
+/home/jc/decode2/decode/plot/frame_coord.py:142: UserWarning: You passed both c and facecolor/facecolors for the markers. c has precedence over facecolor/facecolors. This behavior may change in the future.
+  plt.scatter(pos[:, 0].numpy(), pos[:, 1].numpy(),
+epoch 4 (315 steps) t 232s train 1.033e+07 val 1.09966e+07 lr 6.00e-04
+== output stats final: p median 0.000335 p99 0.000335 max 1 frac p>0.5 0.000625 frac p>0.1 0.000625
+   [all px] x@+-1 1.000 y@+-1 1.000 z@+-1 1.000 | sigma clamps (0.001 / 3) sig_phot: lo 1.000 hi 0.000 sig_x: lo 1.000 hi 0.000 sig_y: lo 0.000 hi 1.000 sig_z: lo 1.000 hi 0.000
+   [px p>0.1] x@+-1 1.000 y@+-1 1.000 z@+-1 1.000 | sigma clamps (0.001 / 3) sig_phot: lo 1.000 hi 0.000 sig_x: lo 1.000 hi 0.000 sig_y: lo 0.000 hi 1.000 sig_z: lo 1.000 hi 0.000

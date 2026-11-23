@@ -1,0 +1,41 @@
+DECODE version vINVALID-recent-0.1-SIMFLUX
+Pytorch version 2.13.0
+Model path: /mnt/data/dmdsf/simcode2_out/decode_replay_match_6582261/check_diag/swap_scratch/lutpsf/dec_diag_swap/
+Sampled dataset in 5.42s. 324968 emitters on 8192 frames.
+Sampled dataset in 0.16s. 5250 emitters on 128 frames.
+Sampled dataset in 5.17s. 340239 emitters on 8192 frames.
+replay scaling {'input_scale': 30.66291151691728, 'input_offset': 39.0, 'bg_max': 84.0, 'phot_max': 16000.0, 'z_max': 480.0}
+scaling {'input_scale': 30.66291151691728, 'input_offset': 39.0, 'bg_max': 84.0, 'phot_max': 16000.0, 'z_max': 480.0} batch 64
+== output stats init: 201600 px; p median 0.000335 p99 0.987 max 1 frac p>0.5 0.02887 frac p>0.1 0.04888
+   [all px] x@+-1 0.974 y@+-1 0.892 z@+-1 0.838 | sigma clamps (0.001 / 3) sig_phot: lo 0.156 hi 0.167 sig_x: lo 0.005 hi 0.657 sig_y: lo 0.400 hi 0.082 sig_z: lo 0.937 hi 0.000
+   [px p>0.1] x@+-1 0.922 y@+-1 0.795 z@+-1 0.781 | sigma clamps (0.001 / 3) sig_phot: lo 0.052 hi 0.304 sig_x: lo 0.039 hi 0.192 sig_y: lo 0.204 hi 0.081 sig_z: lo 0.814 hi 0.000
+val0 2466.455062624008
+step 25 t 8s val 1913.09 lr 3.38e-05 3.13 steps/s (incl eval) restarts 0
+step 50 t 16s val 1493.1 lr 6.28e-05 3.24 steps/s (incl eval) restarts 0
+step 75 t 22s val 1146.46 lr 9.19e-05 3.96 steps/s (incl eval) restarts 0
+step 100 t 29s val 751.618 lr 1.21e-04 3.97 steps/s (incl eval) restarts 0
+step 125 t 36s val 635.473 lr 1.50e-04 3.96 steps/s (incl eval) restarts 0
+Sampled dataset in 5.02s. 340423 emitters on 8192 frames.
+step 150 t 48s val 493.074 lr 1.79e-04 2.11 steps/s (incl eval) restarts 0
+step 175 t 54s val 790.015 lr 2.08e-04 3.84 steps/s (incl eval) restarts 0
+step 200 t 61s val 452.139 lr 2.37e-04 3.99 steps/s (incl eval) restarts 0
+step 225 t 68s val 413.503 lr 2.66e-04 3.99 steps/s (incl eval) restarts 0
+step 250 t 74s val 488.791 lr 2.95e-04 3.95 steps/s (incl eval) restarts 0
+Sampled dataset in 5.26s. 349334 emitters on 8192 frames.
+step 275 t 87s val 547.79 lr 3.24e-04 2.05 steps/s (incl eval) restarts 0
+step 300 t 93s val 1012.51 lr 3.53e-04 3.97 steps/s (incl eval) restarts 0
+{"step": 311, "validation_loss": 1135.5357627263145, "lr": 0.00036680859374999995}
+step 325 t 100s val 541.472 lr 3.82e-04 3.80 steps/s (incl eval) restarts 0
+step 350 t 107s val 424.409 lr 4.11e-04 3.99 steps/s (incl eval) restarts 0
+step 375 t 113s val 523.502 lr 4.40e-04 3.98 steps/s (incl eval) restarts 0
+Sampled dataset in 5.05s. 333688 emitters on 8192 frames.
+step 400 t 125s val 481.398 lr 4.69e-04 2.13 steps/s (incl eval) restarts 0
+step 425 t 132s val 620.713 lr 4.98e-04 3.88 steps/s (incl eval) restarts 0
+step 450 t 139s val 734.752 lr 5.27e-04 3.95 steps/s (incl eval) restarts 0
+{"step": 467, "validation_loss": 713.2947717091394, "lr": 0.0005477929687499999}
+step 475 t 145s val 352.003 lr 5.56e-04 3.84 steps/s (incl eval) restarts 0
+== 493 steps in 150s = 3.28 steps/s; final val 411.526
+== grad norms first 50 steps (pre-clip) mean: {'p': 29755.1455, 'phot_xyz': 110365.8292, 'sig': 12405.2721, 'bg': 834.8351, 'trunk': 2299601.85, 'total': 2304878.8222} clipped fraction 1.0
+== output stats final: 201600 px; p median 0.0195 p99 0.163 max 0.696 frac p>0.5 1.488e-05 frac p>0.1 0.05211
+   [all px] x@+-1 0.003 y@+-1 0.062 z@+-1 0.000 | sigma clamps (0.001 / 3) sig_phot: lo 0.000 hi 0.000 sig_x: lo 0.000 hi 0.000 sig_y: lo 0.000 hi 0.000 sig_z: lo 0.000 hi 0.000
+   [px p>0.1] x@+-1 0.004 y@+-1 0.162 z@+-1 0.000 | sigma clamps (0.001 / 3) sig_phot: lo 0.000 hi 0.000 sig_x: lo 0.000 hi 0.000 sig_y: lo 0.000 hi 0.000 sig_z: lo 0.000 hi 0.000

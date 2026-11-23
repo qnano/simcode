@@ -87,3 +87,33 @@ def test_init_layout_and_finite_loss():
     assert o.shape[1] == 10 and o.shape[2:] == x.shape[2:]
     assert torch.isfinite(T.objective(q))
     assert T.emitter_avg > 0
+
+
+def test_scaling_uses_nominal_background_range():
+    """input_offset / bg_max follow DECODE's autoset_scaling on the recipe's NOMINAL bg range (mid, 1.2 x max), not on the extremes of the sampled bg maps."""
+    sys.path.insert(0, str(ROOT))
+    from examples.baselines import decode_replay as R
+    S = _stream(1)
+    S.bg_range = (6., 80.)
+    T = R.DecodeTrainer(ROOT/'decode/utils/reference_files/reference.yaml', S, _stream(2), 'cpu', dict(lr=6e-4))
+    assert T.params.Scaling.input_offset == pytest.approx(43.) and T.params.Scaling.bg_max == pytest.approx(96.)
+    S.bg_range = None                                     # no recipe range: the sampled maps (20 everywhere here)
+    T = R.DecodeTrainer(ROOT/'decode/utils/reference_files/reference.yaml', S, _stream(2), 'cpu', dict(lr=6e-4))
+    assert T.params.Scaling.input_offset == pytest.approx(20.) and T.params.Scaling.bg_max == pytest.approx(24.)
+    from simcode.setups.widefield import scene_source  # the live classes expose the range of their stored config / recipe
+    assert hasattr(R.Live, 'packets') and 'bg_range' in R.Live.__init__.__code__.co_names and 'bg_range' in R.SimLive.__init__.__code__.co_names
+
+
+def test_dead_network_restarts():
+    """p logits clamped at -8 everywhere = zero gradient, absorbing: detected within DEAD_CHECK steps and re-initialised (DECODE auto-restart)."""
+    R, T = _trainer()
+    assert not T._dead() or T.net is not None
+    head = T.net.output_layer.mt_heads[0].out_conv
+    with torch.no_grad():
+        head.weight.zero_(); head.bias.fill_(-50.)
+    assert T._dead()
+    q = T.valid[0]
+    assert q.halo > 0                                    # p outside the supervised square (halo) is not part of the check
+    for n in range(R.DEAD_CHECK):
+        T.update(n, q)
+    assert T.restarts == 1 and T._start == R.DEAD_CHECK and not T._dead()
