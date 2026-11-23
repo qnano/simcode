@@ -20,6 +20,7 @@ def main():
     ap.add_argument('--bnoise', default='')
     ap.add_argument('--size', type=int, default=64, help='side of the scoring square, as in the detector trainer')
     ap.add_argument('--halo', type=int, default=0, help='simulated context on each side')
+    ap.add_argument('--bgr', help='lo,hi: scene background range, photoelectrons/px/frame (default 1,30; the config\'s train.bgr)')
     ap.add_argument('--seed', type=int, default=777)
     ap.add_argument('--batches', type=int, default=24)
     ap.add_argument('--batch', type=int, default=16)
@@ -30,7 +31,8 @@ def main():
         ap.error('--halo must be nonnegative')
     side = a.size + 2*a.halo
     gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(a.calib)],
-                          p_std=P_STD, bnoise=parse_bnoise(a.bnoise))
+                          p_std=P_STD, bnoise=parse_bnoise(a.bnoise),
+                          bgr=tuple(map(float, a.bgr.split(','))) if a.bgr else None)
     held = make_pattern_hold(gen, n=a.batches, nb=a.batch, seed=a.seed, halo=a.halo)
     for path in a.checkpoints:
         net, _ = load(path)

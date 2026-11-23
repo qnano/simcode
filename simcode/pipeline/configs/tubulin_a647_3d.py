@@ -7,7 +7,13 @@ train with Lion: detector 1e-4 (a 6000-step race on this recipe: within 1 % of A
 half its steps, then halved every 4k; emitter 1e-5, held for half, then halved every 20k.
 Simulated photons: 0.45 x the plain defaults (180 - 2700 per field median instead of 400 - 6000). Through the v2 model as
 the measuring instrument this gave detected photons 5 / 25 / 50 / 75 / 95 % close to the movie's 314 / 562 / 950 / 1763 /
-3842 (0.5 x: 304 / 613 / 1090 / 1880 / 3826; 0.35 x: 271 / 514 / 874 / 1446 / 2739)."""
+3842 (0.5 x: 304 / 613 / 1090 / 1880 / 3826; 0.35 x: 271 / 514 / 874 / 1446 / 2739).
+Scene background (2026-11-23, matched to the data): the movie's per-pixel background per frame (15 x 15 median filter on 2x-subsampled
+frames, tub3d_bead.json camera; check_diag/bgmeasure.py tub, 120 frames over the 4 stacks) is 4.88 / 8.73 / 14.5 / 22.2 / 32.1 / 56.7 / 92.3
+e-/px at 1 / 5 / 25 / 50 / 75 / 95 / 99 %. Target of the simulated PER-PIXEL background: 0.8 x p1 .. 1.2 x p99 = 3.9 - 111. The spatial structure
+terms (bg_sd .25, bg_hp .04, bg_fluct .03, unchanged) widen the per-pixel distribution beyond the per-field level (a level range of 3.9 - 111 gave
+per-pixel p1 / p99 = 2.85 / 132), so plain.sim.bg is the per-field LEVEL range 5.3 - 93 (log-uniform; before: 6 - 80), which gives per-pixel 3.9 - 111.
+The same range is what DECODE trains on (examples/baselines/decode_replay.py reads it from this config)."""
 from pathlib import Path
 
 
@@ -19,7 +25,7 @@ def config(data='data/Tubulin-A647-3D', work='out/plain_smlm'):
                 movie=str(Path(data)/'Tubulin-A647-3D-stacks_*.tif'), out=str(Path(work)/'localization'),
                 plain=dict(psf=[str(Path(work)/'psf/tub3d_bead.psf.zip')], window=3,
                            pixel_nm=117., pixel_nm_y=127., camera=dict(adu_per_e=15.34, offset=394.1, rn_adu=4.5),
-                           sim=dict(zr=[-.75, .6], phot=[180., 2700.]),
+                           sim=dict(zr=[-.75, .6], phot=[180., 2700.], bg=[5.3, 93.]),
                            detector=dict(steps=40000, opt='lion', lr=1e-4, wd=.01, sched='step', hold_steps=20000, step_every=4000, gamma=.5,
                                          ckpt_every=10000, eval_every=10000, checkpoint_steps=[15259, 30518],
                                          min_on=0., min_phot=100.),          # DECODE's label rule: >= 100 photons in the frame

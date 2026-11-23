@@ -80,8 +80,9 @@ def _packet(p, path, threshold):
 
 class Live:
     """Scenes of a SIMCODE plain stage, drawn live: the simulator and labels of its stored config (args.json)."""
-    def __init__(self, args_json, seed, batch=None, size=None, halo=None):
-        """size / halo: the supervised square and the context border simulated around it (default: the stored config's, 64 + 16).
+    def __init__(self, args_json, seed, batch=None, size=None, halo=None, bg=None):
+        """bg: override of the background range (photoelectrons / px / frame); default: the stored config's sim.bg (the range SIMCODE trained on).
+        size / halo: the supervised square and the context border simulated around it (default: the stored config's, 64 + 16).
         The scene distribution (emitter density per area, photons, background, PSF) is the config's whatever the geometry: a smaller
         size / halo 0 simulates the same scenes on a smaller frame."""
         import torch
@@ -92,10 +93,13 @@ class Live:
         e = c['emitter']
         self.halo, self.batch = int(e.get('halo', 0) if halo is None else halo), int(batch or e['batch'])
         self.size = int(e['size'] if size is None else size)
+        from simcode.plain.simulate import RANGES
+        if bg is not None:
+            c = dict(c, sim=dict(c.get('sim') or {}, bg=list(bg)))
         self.source = scene_source(c, train.make_sim(c, self.size, self.halo))
         self.generator_seed = seed
-        sim_bg = (c.get('sim') or {}).get('bg')                 # the recipe's nominal background range (photoelectrons / px / frame)
-        self.bg_range = tuple(map(float, sim_bg)) if sim_bg else None
+        sim_bg = (c.get('sim') or {}).get('bg') or RANGES['bg']      # the nominal background range of the scenes (photoelectrons / px / frame), SIMCODE's own
+        self.bg_range = tuple(map(float, sim_bg))
         torch.manual_seed(seed)
 
     def packets(self, n, seed=None):
@@ -127,7 +131,7 @@ class SimLive(Live):
         import torch
         from simcode import config
         from simcode.setups.widefield import scene_source
-        from simcode.simulate.batches import TrainingBatches, parse_bnoise
+        from simcode.simulate.batches import TrainingBatches, parse_bnoise, BGR
         a = json.loads(Path(args_json).read_text())
         # the detector's halo is 0; the pass-1 emitter trains with halo 16 (supervised 64 x 64 square, 16 px context)
         self.halo = int(a.get('halo') or 16) if halo is None else int(halo)
@@ -135,22 +139,20 @@ class SimLive(Live):
         self.batch = int(batch or a.get('batch', 16))
         side = self.size + 2*self.halo
         calib = calib or a['calib']
-        self.gen = TrainingBatches(side, side, self.WINDOW*self.NWIN, seed=int(a.get('seed', 0)),
+        # background range per frame: the override (bg, per 6-sum), else the stage's own --bgr (the config's train.bgr), else the generator default
+        bgr = ([v/self.WINDOW for v in bg] if bg is not None else
+               tuple(map(float, a['bgr'].split(','))) if a.get('bgr') else None)
+        self.gen = TrainingBatches(side, side, self.WINDOW*self.NWIN, seed=int(a.get('seed', 0)), bgr=bgr,
                                    calib=[config.resolve(c) for c in str(calib).split(',')],
                                    bnoise=parse_bnoise(a.get('bnoise', '')), photon_scale=float(a.get('photon_scale', 1.)),
                                    bright_tail=not a.get('no_bright_tail', False))
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=0, no_illum=0,
                             med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
                             pert_model='v1', bnoise=a.get('bnoise', ''))
-        if bg is not None:
-            # bg: background range per 6-frame sum (photoelectrons / px). The recipe draws the level per frame (emitter_batch bgr,
-            # log-uniform, default 1-30 per frame); only that range changes, to bg / WINDOW per frame. Everything else is the recipe.
-            import functools
-            self.gen.emitter_batch = functools.partial(self.gen.emitter_batch, bgr=(bg[0]/self.WINDOW, bg[1]/self.WINDOW))
         self.source = scene_source(e, self.gen, emitter=True)
         self.min_on, self.label_min = self.source.min_on, self.source.min_phot
         self.photon_scale = self.gen.photon_scale
-        self.bg_range = tuple(map(float, bg)) if bg is not None else (self.WINDOW*1., self.WINDOW*30.)        # emitter_batch bgr (1, 30) photoelectrons / px / frame, x 6 frames per sum
+        self.bg_range = tuple(self.WINDOW*v for v in self.gen.bgr or BGR)        # per 6-frame sum: the per-frame range x 6
         self.generator_seed = seed
         torch.manual_seed(seed)
 
@@ -415,6 +417,7 @@ def main(argv=None):
     parser.add_argument('--size', type=int, help="--live: supervised square of the simulated scenes (default: the stored config's; DECODE: 40)")
     parser.add_argument('--halo', type=int, help="--live: context border around it (default: the stored config's; DECODE: 0)")
     parser.add_argument('--init-custom', type=int, choices=(0, 1), help='override of DECODE init_custom (default: the published True)')
+    parser.add_argument('--bg', type=lambda v: tuple(map(float, v.split(','))), help="--live: override of the background range, 'lo,hi' per 6-sum (SimLive) or per frame (plain Live); default: the stage's stored config (what SIMCODE trained on)")
     parser.add_argument('--decode-root', type=Path, default=Path.home()/'decode2')
     parser.add_argument('--out', type=Path, help='native DECODE state dict, with a .params.json alongside')
     parser.add_argument('--validation', type=Path, help='fixed exported validation stream (default STREAM/validation)')
@@ -430,8 +433,8 @@ def main(argv=None):
         if args.steps is None or args.stream is not None:
             parser.error('--live needs --steps and no stream')
         kind = SimLive if 'config' not in json.loads(args.live.read_text()) else Live      # widefield / SIM stage vs plain
-        live, valid_live = (kind(args.live, args.seed, args.batch, size=args.size, halo=args.halo),
-                            kind(args.live, args.seed + 7, args.batch, size=args.size, halo=args.halo))
+        live, valid_live = (kind(args.live, args.seed, args.batch, size=args.size, halo=args.halo, bg=args.bg),
+                            kind(args.live, args.seed + 7, args.batch, size=args.size, halo=args.halo, bg=args.bg))
         threshold = getattr(live, 'label_min', None) or threshold
         nvalid = 8
     else:

@@ -22,7 +22,7 @@ def test_default_background_range_unchanged():
 
 @pytest.mark.parametrize('kind', ['emitter_batch', 'detector_batch'])
 def test_bgr_limits_scene_background(kind):
-    lo, hi = 1.35, 3.5
+    lo, hi = 0.5, 4.0
     gen = TrainingBatches(32, 32, 6, seed=1, calib=[PSF], bgr=(lo, hi))
     bg = _bg(gen, kind)
     assert bg.numel() and bg.min() > 0
