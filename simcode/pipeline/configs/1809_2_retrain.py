@@ -16,9 +16,9 @@ from simcode.util.config_dict import ConfigDict
 
 PHOTON_SCALE = 0.8
 # Scene background (photoelectrons / px / FRAME, log-uniform): the real 1809/2 background per 6-frame sum is 8.6-20.6 (1-99 %,
-# with the zip camera; decode_replay_match_6582261/check_diag/bgreal.py), i.e. 1.35-3.5 per frame (8.1-21 per 6-sum), instead of
-# the generator default 1-30 (6-180 per 6-sum).
-BGR = (1.35, 3.5)
+# with the zip camera; decode_replay_match_6582261/check_diag/bgreal.py), i.e. 1.4-3.4 per frame. Training range 0.5-4 per frame
+# (3-24 per 6-sum; user choice 2026-11-23: covers the data with a safety margin), instead of the generator default 1-30 (6-180 per 6-sum).
+BGR = (0.5, 4.0)
 
 base = ConfigDict.load(Path(__file__).with_name('1809_2.py'))
 det = '--opt lion --lr 1e-4 --wd .01 --sched step --hold_steps 20000 --step_every 4000 --gamma .5'
