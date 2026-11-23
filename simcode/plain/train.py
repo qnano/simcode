@@ -147,8 +147,8 @@ def _emitter(c, out, detector, init):
                 z3d=1, plain=1, config=c, detector=os.path.abspath(detector), init=init)
     loop.seed(e['seed'], e.get('deterministic'))
     sim = make_sim(c, e['size'], halo)
-    det, _ = dmodel.load(detector)
-    for p_ in det.parameters(): p_.requires_grad_(False)
+    det, det_args = dmodel.load(detector)
+    det.requires_grad_(bool(e.get('joint_detector')))
     if det.T != T:
         raise ValueError(f'detector window {det.T} does not match config window {T}')
     if args['emitter_arch'] == 'dense_det':
@@ -168,7 +168,7 @@ def _emitter(c, out, detector, init):
             raise ValueError('Free intensity range must match the initial checkpoint')
         head.load_state_dict(state)
     Hd = hold_batches(sim, 16, 16, 909)
-    loop.train(head, source, e, args, out, detector=det, validation_scenes=Hd,
+    loop.train(head, source, e, args, out, detector=det, detector_args=det_args, validation_scenes=Hd,
                evaluate=lambda: eval_emitter(head, det, source, Hd, c['pixel_nm'], halo))
 
 
@@ -208,8 +208,11 @@ def main(argv=None):
     ap.add_argument('--dxy_range', type=float)
     ap.add_argument('--derive_scaling', action='store_true', default=None)
     loop.options(ap)
+    loop.joint_options(ap)
     a = ap.parse_args(argv)
     c = pconf.load(a.config)
+    if a.net == 'detector' and any(k in vars(a) for k in ('joint_detector', 'joint_det_lr', 'joint_det_weight')):
+        ap.error('joint detector training options apply to the emitter stage')
     if a.net == 'detector' and any(v is not None for v in (a.arch, a.ch, a.head_ch, a.head_blocks, a.trunk, a.unet_ch, a.unet_norm, a.frame_unet_ch, a.frame_ch, a.readout, a.dxy_range, a.derive_scaling)):
         ap.error('emitter architecture and scaling options apply to the emitter')
     if a.net == 'emitter' and a.norm is not None:

@@ -181,11 +181,10 @@ def main():
     fronts = a.fronts.split(',')
     assert fronts == ['sc'], 'only the sc front-end is available (SIMCODE preprint: archive-2026-11-15:simcode/benchmark/preprint_gate.py; pass 2: simcode.processing.gate_dump)'
     from simcode.emitter import model as EM
-    from simcode.detector import model as DM
-    det_, _ = DM.load(a.detector)
+    det_, head = EM.load_pair(a.detector, a.emitter)
     from simcode.solve.solve import solve_cal
     from simcode.simulate.crlb import BRIGHTNESS_NOISE        # the gate scenes' constant emitter brightness: c = 0
-    SC = (det_, EM.load(config.resolve(a.emitter)), EM.PSFCol(sim), solve_cal(config.resolve(a.cal), BRIGHTNESS_NOISE) if a.cal else {})
+    SC = (det_, head, EM.PSFCol(sim), solve_cal(config.resolve(a.cal), BRIGHTNESS_NOISE) if a.cal else {})
     for sc in a.scen.split(','):
         for seed in [int(s_) for s_ in a.seeds.split(',')]:
             t0 = time.time(); GT, OUTS = [], {f: [] for f in fronts}; need = a.ntarget; it = 0; fov0 = 0

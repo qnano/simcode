@@ -45,6 +45,9 @@ class PlainSetup(Setup):
                       *(('derive_scaling','dxy_range','readout','unet_ch','frame_unet_ch','frame_ch') if name == 'emitter' else ())):
                 if t[k] is not None and (t[k] or k == 'nnw'):
                     settings[k] = t[k]
+            joint = t['joint_detector']
+            if name == 'emitter' and joint['on']:
+                settings.update(joint_detector=True, joint_det_lr=joint['lr'], joint_det_weight=joint['weight'])
             if t.get('shared_frame_encoder'):
                 if name == 'detector':
                     settings['shared_frame_ch'] = t['frame_ch']
@@ -68,7 +71,11 @@ class PlainSetup(Setup):
         train.train_detector(c, os.path.join(d, 'detector'), resolve(init['detector']) or '')
         train.train_emitter(c, os.path.join(d, 'emitter'), os.path.join(d, 'detector', 'final.pt'), resolve(init['emitter']) or '')
         m = os.path.join(d, 'model'); os.makedirs(m, exist_ok=True)
-        shutil.copy(os.path.join(d, 'detector', 'final.pt'), os.path.join(m, 'detector.pt'))
+        if c['emitter'].get('joint_detector'):
+            from simcode.util.checkpoint import export_joint_detector
+            export_joint_detector(os.path.join(d, 'emitter', 'final.pt'), os.path.join(m, 'detector.pt'))
+        else:
+            shutil.copy(os.path.join(d, 'detector', 'final.pt'), os.path.join(m, 'detector.pt'))
         shutil.copy(os.path.join(d, 'emitter', 'final.pt'), os.path.join(m, 'emitter.pt'))
         return dict(model=m, checks=[])
 

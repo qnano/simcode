@@ -17,7 +17,6 @@ usage: python -m simcode.plain.run --config <plain.yaml> --model <dir with detec
 """
 import argparse, json, os, time
 import numpy as np, torch
-from simcode.detector import model as dmodel
 from simcode.emitter import model as emodel
 from simcode.plain import config as pconf
 from simcode.plain.train import Template, plain_candidates
@@ -26,9 +25,12 @@ dev = 'cuda'
 
 
 def load_model(d):
-    det, a = dmodel.load(os.path.join(d, 'detector.pt') if os.path.isdir(d) else d.split(',')[0])
-    head = emodel.load(os.path.join(d, 'emitter.pt') if os.path.isdir(d) else d.split(',')[1])
-    return det, head
+    if os.path.isdir(d):
+        return emodel.load_pair(os.path.join(d, 'detector.pt'), os.path.join(d, 'emitter.pt'))
+    paths = os.fspath(d).split(',', 1)
+    if len(paths) == 1:
+        return emodel.load_pair(None, paths[0])
+    return emodel.load_pair(*paths)
 
 
 @torch.no_grad()

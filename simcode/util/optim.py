@@ -44,7 +44,8 @@ def make_scheduler(opt, cfg, steps):
     """the per-step learning-rate schedule of a trainer section cfg (keys sched, lr, pct; step: step_every, gamma)"""
     name = cfg.get('sched', 'onecycle')
     if name == 'onecycle':
-        return torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg['lr'], total_steps=steps + 1, pct_start=cfg['pct'])
+        rates = cfg['lr'] if len(opt.param_groups) == 1 else [group['lr'] for group in opt.param_groups]
+        return torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=rates, total_steps=steps + 1, pct_start=cfg['pct'])
     if name == 'step':
         every, gamma = int(cfg['step_every']), float(cfg.get('gamma', 0.5))
         hold = every if cfg.get('hold_steps') is None else int(cfg['hold_steps'])

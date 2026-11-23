@@ -246,14 +246,14 @@ if __name__ == '__main__':
     if a.halo < 0: ap.error('--halo must be nonnegative')
     out = a.out or default_path(a.set, a.windows, a.halo)
     if a.eval:
-        from simcode.emitter.model import load
+        from simcode.emitter.model import load, load_pair
         data = torch.load(out, weights_only=False, map_location='cpu')
         validate_halo(data, a.halo)
-        detector = None
         if a.detector:
-            from simcode.detector.model import load as load_detector
-            detector, _ = load_detector(a.detector)
-        print(json.dumps(eval_hold(load(a.eval), data, band=(200, 2000) if a.set == 5 else (500, 5000),
+            detector, head = load_pair(a.detector, a.eval)
+        else:
+            detector, head = None, load(a.eval)
+        print(json.dumps(eval_hold(head, data, band=(200, 2000) if a.set == 5 else (500, 5000),
                                    extra=a.set == 5, detector=detector), indent=2))
     elif a.set == 4:
         prep(out=out, windows=a.windows, halo=a.halo, detector=a.detector)

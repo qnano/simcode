@@ -6,6 +6,14 @@ import os, shutil, sys
 import torch
 
 
+def export_joint_detector(emitter, path):
+    """Materialize the paired detector for standalone consumers and later pipeline stages."""
+    checkpoint = torch.load(emitter, map_location='cpu', weights_only=False)
+    if save(checkpoint['detector'], str(path)) is False:
+        raise OSError(f'could not export joint detector to {path}')
+    return path
+
+
 def save(obj, path, min_free_gb=10.0):
     d = os.path.dirname(os.path.abspath(path))
     free = shutil.disk_usage(d).free / 1e9

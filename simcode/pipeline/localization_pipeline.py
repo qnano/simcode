@@ -52,7 +52,8 @@ STAGE_SETTINGS = dict(order=['movie', 'pattern.pattern_frames', 'pattern.cache']
 # left out of a stage's settings, so a stage recorded before the key does not become stale (another value does).
 # psf.pixel_integration: 'box' = the fits before the key; the default is 'exact' since 2026-11-19, so a psf stage fitted with
 # box becomes stale under the default (intended)
-LATE_DEFAULTS = {'psf.pixel_integration': 'box', 'train.bgr': None}      # train.bgr: null = the generators' default scene background (1-30 e-/px/frame)
+LATE_DEFAULTS = {'psf.pixel_integration': 'box', 'train.bgr': None,
+                 'train.joint_detector': C.DEFAULTS['train']['joint_detector']}
 FULL_HASH_MAX = 1 << 30            # files up to 1 GB are fingerprinted by sha256; larger ones (a movie) by size and mtime
 
 

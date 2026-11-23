@@ -5,17 +5,27 @@ import torch.nn.functional as F
 from simcode.emitter import aux_mix, candidate_mix
 from simcode.emitter.model import (apply_to_candidates, shared_features, mod_slope, detector_maps,
                                    candidates_from_maps, EmitterNetDenseDet)
-from simcode.simulate.targets import nn_weights, candidate_count, match_gt, training_matches, matched_targets
+from simcode.simulate.targets import nn_weights, candidate_count, match_gt, training_matches, matched_targets, label_mask
 from simcode.detector.select import select_subpixel
 from simcode.training.losses import loss_terms, hard_regularizers
 
 
+def detector_predictions(det, head, o, *, track_grad=False):
+    return detector_maps(det, o['frames'], o.get('illum_input'), return_features=isinstance(head, EmitterNetDenseDet),
+                         track_grad=track_grad)
+
+
 @torch.no_grad()
 def proposals(source, o, det, head, halo, all_labels):
+    dd = detector_predictions(det, head, o)
+    return proposals_from_maps(source, o, head, halo, all_labels, dd)
+
+
+@torch.no_grad()
+def proposals_from_maps(source, o, head, halo, all_labels, dd):
     fr = o['frames']
-    dd = detector_maps(det, fr, o.get('illum_input'), return_features=isinstance(head, EmitterNetDenseDet))
     k = candidate_count(fr.shape[-1], halo, source.k)
-    c, nbr, lgm = candidates_from_maps(dd, k)
+    c, nbr, lgm = candidates_from_maps(dict(logit=dd['logit'].detach(), dxy=dd['dxy'].detach()), k)
     target = dict(o, gt=source.truth(o))
     if all_labels:
         low = select_subpixel(lgm, dd['dxy'].float(), k, p_min=.02, radius=.7)
@@ -24,6 +34,21 @@ def proposals(source, o, det, head, halo, all_labels):
         high = dict(c, logit=c['logit'].masked_fill(c['logit'] < 0, -torch.inf))
         m = match_gt(target, high, halo=halo)
     return c, m, nbr, lgm, dd.get('features')
+
+
+@torch.no_grad()
+def proposal_recall(source, scene, candidates, halo):
+    """Fraction of core labels matched within one pixel by real proposals at p >= 0.5."""
+    gt = source.truth(scene)
+    labels = label_mask(gt, *scene['frames'].shape[-2:], source.min_on, source.min_phot, halo)
+    n = int(labels.sum())
+    if not n:
+        return float('nan')
+    labelled = {k: v[labels] for k, v in gt.items()}
+    keep = candidates['logit'] >= 0
+    high = {k: v[keep] for k, v in candidates.items()}
+    matches = match_gt(dict(scene, gt=labelled), high, min_phot=0, active_only=False)
+    return len(matches['g']) / n if matches is not None else 0.
 
 
 @torch.no_grad()

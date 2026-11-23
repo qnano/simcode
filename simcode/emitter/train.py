@@ -188,6 +188,7 @@ def parser():
     ap.add_argument('--bgr', help='lo,hi: scene background range, photoelectrons/px/frame, log-uniform (default 1,30)')
     ap.add_argument('--hold_steps', type=int)
     loop.options(ap)
+    loop.joint_options(ap)
     ap.add_argument('--derive_scaling', action='store_true', default=argparse.SUPPRESS)
     ap.add_argument('--dxy_range', type=float, default=argparse.SUPPRESS)
     return ap
@@ -248,7 +249,7 @@ def train(a, checkpoint_callback=None, references=()):
     from simcode.simulate.batches import TrainingBatches, Z_RANGE_UM, Z_UNIF, BRIGHT_TAIL, P_STD, parse_bnoise
     from simcode.detector.model import load as load_det
     from simcode.emitter.heldout import HOLD5_NAME, eval_hold, validate_halo
-    from simcode.emitter.model import load
+    from simcode.emitter.model import load_pair
     if a.illum:
         a.p_std = P_STD
     args = dict(vars(a), arch=ARCH)
@@ -259,13 +260,13 @@ def train(a, checkpoint_callback=None, references=()):
     if not a.illum:
         args.update(paper=1, bright_tail=None if a.no_bright_tail else ','.join(f'{v:g}' for v in BRIGHT_TAIL), z3d=1,
                     z_range_um=list(Z_RANGE_UM), z_unif=Z_UNIF)
-        det, _ = load_det(a.detector)
+        det, det_args = load_det(a.detector)
     side = a.size + 2*a.halo
     gen = TrainingBatches(side, side, 6, seed=a.seed, calib=[config.resolve(c) for c in a.calib.split(',')],
                           bnoise=parse_bnoise(a.bnoise), p_std=args.get('p_std'),
                           photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail,
                           bgr=tuple(map(float, a.bgr.split(','))) if a.bgr else None)
-    if a.illum: det, _ = load_det(a.detector)
+    if a.illum: det, det_args = load_det(a.detector)
     else: args.update(heights=gen.heights())
     if a.emitter_arch == 'dense_det': args['det_ch'] = det.head[-1].in_channels
     source = scene_source(a, gen, emitter=True)
@@ -286,9 +287,9 @@ def train(a, checkpoint_callback=None, references=()):
         ref = {}
         if references:
             refdet, refhead = references
-            det1, _ = load_det(refdet)
-            ref['p1_ref'] = eval_pattern_hold(det1, load(refhead), source.template, Hd, halo=a.halo)
-            del det1
+            det1, head1 = load_pair(refdet, refhead)
+            ref['p1_ref'] = eval_pattern_hold(det1, head1, source.template, Hd, halo=a.halo)
+            del det1, head1
         ref['init'] = evaluate()
         if Hv1: ref['init_v1'] = ref['init'].pop('v1')
         os.makedirs(a.out, exist_ok=True)
@@ -301,7 +302,7 @@ def train(a, checkpoint_callback=None, references=()):
     from simcode.training.evaluation import heldout
     draw = scene_source(a, gen, emitter=True).batch
     validation = heldout(draw, 1, a.batch, a.seed + 701) if a.eval_every > 0 else ()
-    loop.train(head, source, vars(a), args, a.out, detector=det, evaluate=evaluate, eval_initial=not a.illum,
+    loop.train(head, source, vars(a), args, a.out, detector=det, detector_args=det_args, evaluate=evaluate, eval_initial=not a.illum,
                checkpoint_callback=checkpoint_callback, validation_scenes=validation)
 
 

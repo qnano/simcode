@@ -186,6 +186,10 @@ def load(ck, dev='cuda'):
     net.illum tells whether it needs the illumination maps (pass 2)."""
     from simcode.config import resolve
     c = torch.load(resolve(ck), map_location=dev, weights_only=False)
+    return from_checkpoint(c.get('detector', c), ck, dev)
+
+
+def from_checkpoint(c, ck, dev):
     a = c.get('args') or {}
     if a.get('arch', ARCH) != ARCH or a.get('up', 1) != 1 or a.get('inp', 'stem') != 'stem':
         raise ValueError(f"{ck}: detector arch {a.get('arch')!r} / output grid up={a.get('up')} / input {a.get('inp')!r} is not supported (native grid, per-frame stem)")

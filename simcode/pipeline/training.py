@@ -100,6 +100,10 @@ def run(ds):
         if name.startswith('emitter_pass2'):
             a += ['--ref_detector', det, '--ref_emitter', emitter]
         if name.startswith('emitter'):
+            joint = Tc['joint_detector']
+            if joint['on']:
+                a += ['--joint_detector', '--joint_det_weight', str(joint['weight'])]
+                if joint['lr'] is not None: a += ['--joint_det_lr', str(joint['lr'])]
             if Tc['derive_scaling']: a.append('--derive_scaling')
             for key in ('readout','frame_ch','unet_ch','frame_unet_ch','dxy_range'):
                 value = Tc[key]
@@ -115,23 +119,31 @@ def run(ds):
         trained[name] = os.path.join(d, 'final.pt')
         return trained[name]
 
+    def paired_detector(head, fallback):
+        if not Tc['joint_detector']['on']:
+            return fallback
+        from simcode.util.checkpoint import export_joint_detector
+        return export_joint_detector(head, os.path.join(os.path.dirname(head), 'detector.pt'))
+
     from simcode import config as SC
     det_init = Tc['init']['detector']
     det = stage('detector', ['--init', det_init] if det_init else [])
     em_init = Tc['init']['emitter']      # None: the pass-1 emitter from scratch (no --init)
     emitter = stage('emitter', ['--detector', det] + (['--init', em_init] if em_init else []) + ['--hold', hold or ''])
+    det = paired_detector(emitter, det)
     if Tc['continue_stages']:
         det2 = stage('detector_pass2', ['--illum', '1', '--init', det])
         det2_mix = stage('detector_pass2_mix', ['--init', det2, '--pass1_ref', det])
         det2_cont = stage('detector_pass2_cont', ['--init', det2_mix, '--pass1_ref', det])
         det2_25k = os.path.join(D, 'detector_pass2', 'ckpt_25000.pt')
         emitter2 = stage('emitter_pass2', ['--detector', det2_25k if os.path.exists(det2_25k) else det2, '--init', emitter])
-        emitter2_long = stage('emitter_pass2_long', ['--detector', det2, '--init', emitter2])
-        emitter2_final = stage('emitter_pass2_final', ['--detector', det2, '--init', emitter2_long])
+        emitter2_long = stage('emitter_pass2_long', ['--detector', paired_detector(emitter2, det2), '--init', emitter2])
+        emitter2_final = stage('emitter_pass2_final', ['--detector', paired_detector(emitter2_long, det2), '--init', emitter2_long])
     else:
         det2_cont = stage('detector_pass2', ['--illum', '1', '--pass1_ref', det])
         emitter2_final = stage('emitter_pass2', ['--illum', '1', '--detector', det2_cont])
         steps = {k:steps[k] for k in trained}
+    det2_cont = paired_detector(emitter2_final, det2_cont)
     name = ('q' if quick else 'a') + c['name']
     M = os.path.join(D, 'models'); os.makedirs(M, exist_ok=True)
     files = {}

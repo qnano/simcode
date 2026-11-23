@@ -14,6 +14,8 @@ Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys o
                loss: 'focal' (default: the SIMCODE detector loss) or 'bce_count' (unweighted BCE + DECODE's count term,
                w_count: per window -log N(n_targets; sum p, sum p (1 - p)) over the non-ignored pixels)
   emitter      training of the emitter network: steps, batch, lr, pct, seed, ch, w_mr, w_slope
+  emitter.joint_detector  Enable detector updates on the same scenes. joint_det_lr defaults to emitter.lr and
+                  joint_det_weight defaults to 1. Both optimizer groups use the emitter's schedule and weight decay.
   detector.norm   group (original) | pixel
   emitter.arch    patch (original) | dense | dense_det; ch defaults to 96 for patch / dense and 16 for dense_det
   emitter.trunk   dense (original) | unet1 | unet2 for the dense architecture. unet_ch gives the three level widths

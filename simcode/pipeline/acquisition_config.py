@@ -70,6 +70,8 @@ dict, a yaml / json path, or a Python file that defines `config`. load_all(cfg) 
   psf.spread_nsamples  samples per draw (default 8000; null = psf.nsamples; at most 3/4 of the cb0 samples). The sd is scaled
                 to psf.nsamples by sqrt(spread_nsamples / psf.nsamples) (the 1 / sqrt(n) law held on 1809_2 for 8000 -> 32000
                 within the scatter of the estimates); draws of psf.nsamples cost about 3 x more (1809_2: ~15 instead of ~5 min each)
+  train.joint_detector  Set on=True to continue detector optimization on emitter scenes. lr defaults to the emitter lr,
+                weight to 1. The emitter checkpoint stores the updated detector.
   train.heldout  held-out set of the emitter trainer (python -m simcode.emitter.heldout --set 5 --out <file>; the model
                 recipe's set); null: the trainer runs without it
 A Python config file can define `configs` / `config` as a function of keyword arguments (e.g. the 4Pi configs:
@@ -98,6 +100,7 @@ DEFAULTS = {
                 readnoise_e=1.9, offset_adu=None, camera_maps=None, readnoise_extra_e=0.0, init_blur=True, init_select='refit', init_select_nsamples=8000, lut_sub=4, lut_inner=1, heldout_nsamples=6000, spread_k=3, spread_nsamples=8000, init_nsamples=8000,
                 pixel_integration='exact'),
     'train': dict(model=None, quick=False, quick_steps=30, heldout=None,
+                  joint_detector=dict(on=False, lr=None, weight=1.),
                   deterministic=False, all_labels=False, nnw=None, grad_steps=[], export_scenes=None,
                   photon_scale=1., bright_tail=True, bgr=None, derive_scaling=False, dxy_range=None, readout=None, shared_frame_encoder=False, frame_ch=None, unet_ch=None, frame_unet_ch=None,
                   continue_stages=False, steps=dict(detector=40000, emitter=18000, detector_pass2=40000, detector_pass2_mix=40000, detector_pass2_cont=40000, emitter_pass2=24000,
@@ -141,6 +144,11 @@ def _read(cfg, params=None):
     if src.endswith(('.yaml', '.yml')):
         import yaml
         u = yaml.safe_load(txt)
+        # PyYAML reads the unquoted mapping key 'on' as the Boolean True.
+        if isinstance(u, dict) and isinstance(u.get('train'), dict):
+            joint = u['train'].get('joint_detector')
+            if isinstance(joint, dict) and True in joint:
+                joint['on'] = joint.pop(True)
     else:
         u = json.loads(txt)
     if not isinstance(u, dict): raise ValueError(f'{src}: the top level of a config must be a mapping')
@@ -201,6 +209,14 @@ def slot_of_frame(c):
 
 
 def validate(c):
+    joint = c['train']['joint_detector']
+    if not isinstance(joint, dict) or not isinstance(joint['on'], bool):
+        raise ValueError('train.joint_detector.on must be true or false')
+    for key in ('lr', 'weight'):
+        value = joint[key]
+        if key == 'lr' and value is None: continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f'train.joint_detector.{key} must be finite and nonnegative')
     P = c['pattern']; PF = P['pattern_frames']
     if not (isinstance(PF, (list, tuple)) and len(PF) == 2 and all(isinstance(r, (list, tuple)) and len(r) == 3 for r in PF)):
         raise ValueError(f'pattern.pattern_frames {PF!r}: the networks are trained for 2 orientations x 3 phase steps, '

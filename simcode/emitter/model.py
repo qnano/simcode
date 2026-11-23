@@ -676,7 +676,7 @@ class EmitterNetUNet2(_OrderedFrameWindow, EmitterNetDenseFrame):
 
 
 class EmitterNetDenseDet(EmitterNetDense):
-    """Reuse the frozen detector's last full-resolution activation (2026-11-21).
+    """Reuse the paired detector's last full-resolution activation (2026-11-21).
     A pointwise projection mixes its learned context with the six raw temporal channels in both
     photon scales, window mean and neighbour maps. One residual block refines the projection.
     The detector already sees pass-2 illumination; a direct, zero-initialized pointwise input also
@@ -701,7 +701,7 @@ class EmitterNetDenseDet(EmitterNetDense):
             raise ValueError('dense_det requires the feature map from the detector that processed these windows')
         photons = window_photons(frames, nbr)
         dtype = self.amp_dtype if self.bf16 else self.cin.weight.dtype
-        x = torch.cat([photons.to(dtype), det_features.detach().to(dtype)], 1)
+        x = torch.cat([photons.to(dtype), det_features.to(dtype)], 1)
         with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.bf16):
             h = self.cin(x.contiguous(memory_format=torch.channels_last))
             if self.illum:
@@ -938,13 +938,12 @@ class PSFCol:
             return None
 
 
-@torch.no_grad()
-def detector_maps(det, frames, illum=None, *, return_features=False, origin=(0, 0), encoded=None):
+def detector_maps(det, frames, illum=None, *, return_features=False, origin=(0, 0), encoded=None, track_grad=False):
     from simcode.detector.model import crop_arguments
     kw = crop_arguments(det, origin)
     if encoded is not None:
         kw["encoded"] = encoded
-    with torch.autocast('cuda', dtype=torch.bfloat16):
+    with torch.set_grad_enabled(track_grad and torch.is_grad_enabled()), torch.autocast('cuda', dtype=torch.bfloat16):
         if return_features:
             return det(frames, illum if det.illum else None, return_features=True, **kw)
         return det(frames, illum, **kw) if det.illum else det(frames, **kw)
@@ -1019,6 +1018,26 @@ def load(ck):
     (net.illum: pass 2; net.z3d: False for a 2D checkpoint, whose z outputs are not estimates)"""
     from simcode.config import resolve
     c = torch.load(resolve(ck), map_location=dev, weights_only=False)
+    return _load_checkpoint(c, ck)
+
+
+def load_pair(detector, emitter):
+    """Load the detector saved with a joint emitter, or the supplied standalone detector."""
+    from simcode.config import resolve
+    from simcode.detector import model as dm
+    ck = torch.load(resolve(emitter), map_location=dev, weights_only=False)
+    if 'detector' in ck:
+        det, _ = dm.from_checkpoint(ck['detector'], emitter, dev)
+    else:
+        detector = detector or (ck.get('args') or {}).get('detector')
+        if not detector:
+            raise ValueError('supply the paired detector for this emitter checkpoint')
+        det, _ = dm.load(detector, dev)
+    return det, _load_checkpoint(ck, emitter)
+
+
+def _load_checkpoint(c, ck):
+    from simcode.config import resolve
     a = c.get('args') or {}
     if 'state' in c and 'psf' in c:            # a 4Pi emitter network (simcode/emitter/fourpi.py, by its arch tag)
         from simcode.emitter import fourpi
@@ -1027,7 +1046,7 @@ def load(ck):
         raise ValueError(f"{ck}: emitter network arch {a.get('arch')!r} is not supported (only the neighbour-aware {ARCH!r} network)")
     net = build_emitter(a, is_pass2(c['model']), with_aux=False).to(dev)
     if isinstance(net, EmitterNetDenseDet):
-        net.detector_checkpoint = a.get('detector')
+        net.detector_checkpoint = ck if 'detector' in c else a.get('detector')
     net.z3d = is_3d(c['model'], net.T)
     net.load_state_dict(aux_state(net, pad_out(c['model'], net))); net.eval()
     return net

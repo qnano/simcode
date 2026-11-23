@@ -655,11 +655,9 @@ class Pass1FrontFast:
 
     def __init__(self, calib_path, emitter=EMITTER, detector=DETECTOR, dev='cuda', **opts):
         from simcode.emitter import model as EM
-        from simcode.detector import model as DM
         from simcode.simulate.simulator import Simulator
         self.EM = EM
-        self.detector, _ = DM.load(detector)
-        self.emitter = EM.load(emitter)
+        self.detector, self.emitter = EM.load_pair(detector, emitter)
         self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev)) if EM.uses_psf(self.emitter) else None
         self.dev = dev
         self.front = QueuedFront(self.detector, {'h': self.emitter}, self.col, dev, **opts)     # opts: QueuedFront inference options
@@ -776,13 +774,11 @@ class Pass2FrontFast:
 
     def __init__(self, calib_path, emitter=None, detector=None, dev='cuda', compile='auto', **opts):
         from simcode.emitter import model as EM
-        from simcode.detector import model as DM
         from simcode.solve import z_conditioning as ZC
         from simcode.simulate.simulator import Simulator
         emitter = emitter or EMITTER_PASS2; detector = detector or DETECTOR_PASS2
         self.ZC = ZC
-        self.detector, _ = DM.load(detector)        # a pattern-free (pass-1) detector or network also works (detector-only pass 2)
-        self.emitter = EM.load(emitter)
+        self.detector, self.emitter = EM.load_pair(detector, emitter)
         self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev)) if EM.uses_psf(self.emitter) else None
         self.dev = dev
         self.front = QueuedFront(self.detector, dict(h=self.emitter), self.col, dev, **opts)    # opts: QueuedFront inference options

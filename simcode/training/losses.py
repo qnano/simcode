@@ -28,7 +28,7 @@ def loss_of(out, label, ign, off, pm, w, wmap, w_off, *, halo=0):
     return l_det + w_off * l_off, l_det, l_off, e, lg
 
 
-def bce_count_loss(pr, label, ign, off, pm, w, w_off, w_count):
+def bce_count_loss(pr, label, ign, off, pm, w, w_off, w_count, *, terms=None):
     """unweighted BCE (sum over the non-ignored pixels / n positives) + w_count x the count term of DECODE's GMM loss (per
     window -log N(n_pos; sum p, sum p (1 - p)), mean over the windows) + w_off x the offset NLL of detector/train.loss_of
     (nn weights w) -> loss, l_det, l_off, e, logits (loss_of's outputs)"""
@@ -38,6 +38,8 @@ def bce_count_loss(pr, label, ign, off, pm, w, w_off, w_count):
     p = torch.sigmoid(lg) * keep
     mu = p.sum((1, 2)); var = (p * (1 - p)).sum((1, 2)).clamp(min=1e-3); n = (label * keep).sum((1, 2))
     cnt = (0.5 * (n - mu) ** 2 / var + 0.5 * torch.log(2 * torch.pi * var)).mean()
+    if terms is not None:
+        terms.update(bce=bce.item(), count=cnt.item())
     l_det = bce + w_count * cnt
     l_off, e = offset_nll(dxy, ls, off, pm, w)
     return l_det + w_off * l_off, l_det, l_off, e, lg

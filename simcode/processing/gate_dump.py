@@ -22,7 +22,6 @@ from simcode.simulate.gate_layouts import CD, dev, S
 from simcode.benchmark import gate_scenes as GA
 from simcode.pattern import illumination as IL
 from simcode.emitter import model as EM
-from simcode.detector import model as DM
 
 from simcode import config as _cfg
 
@@ -110,8 +109,7 @@ def main():
         fronts.append(f)
     for f in fronts:
         dp, hp = FRONTS[f]
-        det, _ = DM.load(dp)
-        FR[f] = (det, EM.load(hp), f != 'ctl')
+        FR[f] = (*EM.load_pair(dp, hp), f != 'ctl')
         if f == 'p2': pf_head = EM.load(_cfg.model(_cfg.EMITTER))
     for sc in a.scen.split(','):
         for seed in [int(s) for s in a.seeds.split(',')]:

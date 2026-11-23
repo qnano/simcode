@@ -32,10 +32,8 @@ EMITTER_PASS2 = _cfg.model(_cfg.EMITTER_PASS2)
 class Pass2Front:
     def __init__(self, calib_path, emitter=EMITTER_PASS2, detector=DETECTOR_PASS2, dev='cuda'):
         from simcode.emitter import model as EM
-        from simcode.detector import model as DM
         from simcode.simulate.simulator import Simulator
-        self.detector, _ = DM.load(detector)
-        self.emitter = EM.load(emitter)      # a pattern-free (pass-1) network also works (detector-only pass 2)
+        self.detector, self.emitter = EM.load_pair(detector, emitter)      # a pattern-free (pass-1) network also works (detector-only pass 2)
         self.col = EM.PSFCol(Simulator(calib_path, H=32, W=32, T=T, device=dev)) if EM.uses_psf(self.emitter) else None
         self.dev = dev
 
