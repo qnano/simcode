@@ -3,10 +3,12 @@ import { installMovieExample } from './example';
 import { acquisitionSettings } from './settings';
 import { mount, download } from 'torch-dense/app';
 import { modulation } from './modulation';
+const estimator = liveEstimator();
 mount(
   'SIMCODE bead calibration',
   async (r, out) => {
     const result = modulation(r);
+    estimator.pattern(result);
     download(out, 'modulation.json', JSON.stringify(result), 'application/json');
     const table = document.createElement('table');
     table.innerHTML = '<tr><th>Pattern</th><th>Pitch (nm)</th><th>Wavevector angle</th></tr>';
@@ -59,7 +61,7 @@ mount(
     const blob = await new Promise<Blob | null>((resolve) => c.toBlob(resolve));
     if (blob) download(out, 'fov-overview.png', blob, 'image/png');
   },
-  liveEstimator(),
+  estimator,
 );
 
 installMovieExample(acquisitionSettings());

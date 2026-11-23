@@ -1,3 +1,6 @@
+import { movieView } from './movie-view';
+import { modulation } from './modulation';
+import type { PhotometrySnapshot } from 'torch-dense/movie';
 import { VecEngine } from 'torch-web/gpu/ops';
 import type { MovieIteration } from 'torch-dense/movie';
 
@@ -84,9 +87,23 @@ export function plot(
 export function liveEstimator() {
   let panel: HTMLElement,
     engine: VecEngine | null = null;
-  let frameImage: ImageData | undefined;
-  let brightness = 1;
-  let frameCanvas: HTMLCanvasElement, frameLabel: HTMLElement, frameContext: CanvasRenderingContext2D;
+  let viewer: ReturnType<typeof movieView>;
+  let width = 0,
+    height = 0;
+  function overlay(result: ReturnType<typeof modulation>, name: string) {
+    viewer.setPattern((x, y, t) => {
+      const p = result.patterns[Math.floor((t % 6) / 3)],
+        u = (2 * x) / (width - 1) - 1,
+        v = (2 * y) / (height - 1) - 1;
+      const poly = (c: number[]) => c[0] + c[1] * u + c[2] * v + c[3] * u * u + c[4] * u * v + c[5] * v * v;
+      return (
+        (1 +
+          poly(p.depth) *
+            Math.cos(p.kx_rad_px * x + p.ky_rad_px * y + poly(p.phase) + ((t % 3) * 2 * Math.PI) / 3)) /
+        2
+      );
+    }, name);
+  }
   let scoreStage = '',
     scores: number[][] = [],
     motion: number[][] = [],
@@ -106,14 +123,14 @@ export function liveEstimator() {
       panel.hidden = false;
       panel.tabIndex = -1;
       panel.innerHTML = `
-        <header class="estimator-heading"><h2>Live estimator</h2><a href="#psf-report" hidden>View pupil and aberrations</a><button type="button" hidden>Back to inputs</button></header>
+        <header class="estimator-heading"><h2>Estimating PSF and pattern</h2><a href="#psf-report" hidden>View pupil and aberrations</a><button type="button" hidden>Back to inputs</button></header>
         <div class="estimate-grid">
           <figure class="processing-movie"><figcaption>Input movie</figcaption>
-            <canvas aria-label="Movie frame being processed" hidden></canvas><small>Opening movie�</small>
+            <div class="fit-movie"></div>
           </figure>
-          <div>
-            <figure><figcaption>Current PSF</figcaption><canvas class="psf" aria-label="Current fitted point PSF"></canvas><small class="parameters">Preparing optics�</small></figure>
-            <figure class="objective" hidden><figcaption>Optical search score</figcaption><canvas aria-label="Optical search score by trial"></canvas></figure>
+          <div><figure class="pattern-zoom"></figure>
+            <figure><figcaption>Current PSF</figcaption><canvas class="psf" aria-label="Current fitted point PSF"></canvas><small class="parameters">Preparing optics…</small></figure>
+            <div class="live-pupil"></div><figure class="objective" hidden><figcaption>Optical search score</figcaption><canvas aria-label="Optical search score by trial"></canvas></figure>
             <figure class="motion" hidden><figcaption>Estimated drift from frame 1 (nm)</figcaption><canvas aria-label="Estimated XYZ drift by frame"></canvas></figure>
           </div>
         </div>`;
@@ -126,10 +143,11 @@ export function liveEstimator() {
         purpose.hidden = false;
         form.querySelector<HTMLInputElement>('input')?.focus();
       };
-      frameImage = undefined;
-      frameCanvas = panel.querySelector('.processing-movie canvas')!;
-      frameLabel = panel.querySelector('.processing-movie small')!;
-      frameContext = frameCanvas.getContext('2d')!;
+      viewer = movieView(
+        panel.querySelector('.fit-movie')!,
+        panel.querySelector('.pattern-zoom')!,
+        'Movie frame being processed',
+      );
       panel.focus({ preventScroll: true });
       panel.scrollIntoView({ block: 'start' });
       scoreStage = '';
@@ -139,35 +157,31 @@ export function liveEstimator() {
     },
     frame(
       pixels: Float32Array,
-      width: number,
-      height: number,
+      widthArg: number,
+      heightArg: number,
       index: number,
       total: number,
       stage: 'read' | 'fit',
     ) {
-      if (!frameImage) {
-        frameCanvas.width = width;
-        frameCanvas.height = height;
-        frameCanvas.hidden = false;
-        frameImage = frameContext.createImageData(width, height);
-        const stride = Math.max(1, Math.floor(pixels.length / 4096));
-        const sample = Float32Array.from(
-          { length: Math.ceil(pixels.length / stride) },
-          (_, i) => pixels[i * stride],
-        ).sort();
-        brightness = Math.max(1, sample[Math.floor((sample.length - 1) * 0.995)]);
+      width = widthArg;
+      height = heightArg;
+      viewer.frame(pixels, width, height, index - 1, total, stage === 'fit' ? 'Fitting' : 'Reading');
+    },
+    photometry(snapshot: PhotometrySnapshot) {
+      try {
+        overlay(modulation(snapshot), 'Preliminary fitted pattern');
+      } catch {
+        /* A later exposure group can resolve an underdetermined pattern. */
       }
-      // Fixed exposure across frames preserves temporal intensity modulation.
-      const rgba = frameImage.data;
-      for (let i = 0; i < pixels.length; i++) {
-        const level = 255 * Math.sqrt(pixels[i] / brightness);
-        rgba[4 * i] = rgba[4 * i + 1] = rgba[4 * i + 2] = level;
-        rgba[4 * i + 3] = 255;
-      }
-      frameContext.putImageData(frameImage, 0, 0);
-      frameLabel.textContent = (stage === 'fit' ? 'Fitting' : 'Reading') + ' frame ' + index + ' / ' + total;
+    },
+    pattern(result: ReturnType<typeof modulation>) {
+      overlay(result, 'Fitted pattern');
     },
     async update(dev: GPUDevice, u: MovieIteration) {
+      const report = document.getElementById('psf-report');
+      const destination =
+        u.stage === 'final' ? document.querySelector('article') : panel.querySelector('.live-pupil');
+      if (report && destination && report.parentElement !== destination) destination.prepend(report);
       const pupilLink = panel.querySelector<HTMLAnchorElement>('a[href="#psf-report"]')!;
       pupilLink.hidden = !document.querySelector('#psf-report:not([hidden])');
       const m = u.model;
@@ -225,7 +239,9 @@ export function liveEstimator() {
     },
     end() {
       panel.querySelector('button')!.hidden = false;
-      frameImage = undefined;
+
+      const partial = panel.querySelector('.live-pupil #psf-report');
+      if (partial) document.querySelector('article')!.prepend(partial);
       engine?.destroy();
       engine = null;
     },

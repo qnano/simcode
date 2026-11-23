@@ -7,6 +7,17 @@ export const size = 400,
   frameCount = 100;
 export const pitchNm = 200;
 export const zDriftPeakToPeakNm = 1000;
+export function illumination(pixelNm: number, x: number, y: number, t: number) {
+  const dir = Math.floor((t % 6) / 3),
+    angle = ((dir ? 104 : 13) * Math.PI) / 180,
+    k = (tau * pixelNm) / pitchNm;
+  const u = (2 * x) / size - 1,
+    v = (2 * y) / size - 1;
+  return (
+    (dir ? 0.88 + 0.05 * v : 0.84 + 0.06 * u) *
+    Math.cos(k * (x * Math.cos(angle) + y * Math.sin(angle)) + 0.25 * u * v + (tau * (t % 3)) / 3)
+  );
+}
 const beadCount = 12000,
   // Keep the broad, defocused bead footprints in the rendered image.
   roi = 33,
@@ -18,8 +29,18 @@ const beadCount = 12000,
 export async function generateMovie(
   s: Acquisition,
   signal: AbortSignal,
-  show: (frame: Float32Array, index: number, psf: Float32Array, driftNm: number[]) => void,
+  show: (
+    frame: Float32Array,
+    index: number,
+    psf: Float32Array,
+    driftNm: number[],
+    coefficients: number[],
+  ) => void,
 ) {
+  const noll = [5, 6, 7, 8, 9, 10, 11];
+  const coefficients = noll.map((j) =>
+    j === 6 ? 0.055 + 0.06 * Math.random() : (Math.random() * 2 - 1) * 0.04,
+  );
   const { device } = await getDevice();
   signal.throwIfAborted();
   const engine = new VecEngine(
@@ -33,13 +54,13 @@ export async function generateMovie(
       roisize: roi,
       npupil: 32,
       oversample: 2,
-      zernike_noll: [6],
+      zernike_noll: noll,
     },
     [],
   );
   const frames: Float32Array[] = [];
   try {
-    engine.setZernike([0.075]);
+    engine.setZernike(coefficients);
     const beads = Array.from({ length: beadCount }, () => ({
       x: Math.random() * size,
       y: Math.random() * size,
@@ -90,19 +111,12 @@ export async function generateMovie(
         for (let j = 0; j < nodes.length; j++) stamps[i] += bank[base + j * roi * roi] / nodes.length;
       }
       const frame = new Float32Array(size * size).fill(25);
-      const dir = Math.floor((t % 6) / 3),
-        angle = ((dir ? 104 : 13) * Math.PI) / 180,
-        k = (tau * s.pixelNm) / pitchNm;
+      const dir = Math.floor((t % 6) / 3);
       for (const bead of beads) {
         const x = bead.x + dx,
-          y = bead.y + dy;
-        const u = (2 * x) / size - 1,
-          v = (2 * y) / size - 1;
-        const phase = k * (x * Math.cos(angle) + y * Math.sin(angle)) + 0.25 * u * v + (tau * (t % 3)) / 3;
-        const flux =
-          bead.I *
-          (dir ? 1 : 1.12 - 0.16 * u) *
-          (1 + transfer * (dir ? 0.88 + 0.05 * v : 0.84 + 0.06 * u) * Math.cos(phase));
+          y = bead.y + dy,
+          u = (2 * x) / size - 1;
+        const flux = bead.I * (dir ? 1 : 1.12 - 0.16 * u) * (1 + transfer * illumination(s.pixelNm, x, y, t));
         const xx = Math.round(x * shifts),
           yy = Math.round(y * shifts);
         const left = Math.floor(xx / shifts) - (roi >> 1),
@@ -127,7 +141,13 @@ export async function generateMovie(
           Math.max(0, Math.round(frame[i + 1] + Math.sqrt(frame[i + 1]) * a * Math.sin(b))) / s.gain;
       }
       frames.push(frame);
-      show(frame, t, bank.subarray(bank.length - roi * roi), [dx * s.pixelNm, dy * s.pixelNm, dz * 1000]);
+      show(
+        frame,
+        t,
+        bank.subarray(bank.length - roi * roi),
+        [dx * s.pixelNm, dy * s.pixelNm, dz * 1000],
+        coefficients,
+      );
       await new Promise<void>((resolve) => setTimeout(resolve, 40));
     }
     signal.throwIfAborted();

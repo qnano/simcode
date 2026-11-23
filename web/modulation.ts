@@ -1,4 +1,4 @@
-import type { MovieFit } from 'torch-dense/movie';
+import type { PhotometrySnapshot } from 'torch-dense/movie';
 const tau = 2 * Math.PI;
 function fft(a: Float64Array, b: Float64Array) {
   const n = a.length;
@@ -77,7 +77,7 @@ function robust(x: number[][], y: number[]) {
   }
   return fit;
 }
-function carrier(r: MovieFit, cs: number[][]) {
+function carrier(r: PhotometrySnapshot, cs: number[][]) {
   const amplitudes = cs.map((a) => Math.hypot(a[1], a[2])).sort((a, b) => a - b);
   const cap = Math.max(1, amplitudes[Math.floor(0.85 * amplitudes.length)]);
   const scale = 2,
@@ -144,7 +144,7 @@ function carrier(r: MovieFit, cs: number[][]) {
   }
   return k;
 }
-export function modulation(r: MovieFit) {
+export function modulation(r: PhotometrySnapshot) {
   if (r.drift.length < 6 || r.xy.length < 6)
     throw Error('Modulation maps need six phases and at least six beads across the field.');
   const basis = (x: number, y: number) => {

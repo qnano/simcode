@@ -118,18 +118,42 @@
   font-variant-numeric: tabular-nums;
 }
 
-.focus-comparison {
-  grid-column: 1/-1;
-}
-.crop-pair {
-  display: flex;
-  gap: 1rem;
-}
-.crop-pair figure {
-  margin: 0;
-  max-width: 46%;
-}
-.crop-pair canvas {
+.pattern-zoom canvas {
   width: 160px;
+  max-width: 100%;
+  aspect-ratio: 1;
   image-rendering: pixelated;
+}
+.pattern-zoom small,
+.true-modes,
+.frame-number {
+  display: block;
+}
+.scrub {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  margin-top: 0.5rem;
+}
+.scrub input {
+  flex: 1;
+  min-width: 0;
+}
+.movie-frame {
+  width: 100%;
+  cursor: crosshair;
+}
+.live-pupil .pupil-grid {
+  grid-template-columns: repeat(2, minmax(65px, 1fr));
+  gap: 0.5rem;
+}
+.live-pupil .dense-pupil {
+  font-size: 0.88rem;
+}
+.live-pupil .dense-pupil table {
+  font-size: 0.82rem;
+}
+.live-pupil th,
+.live-pupil td {
+  padding: 3px;
 }

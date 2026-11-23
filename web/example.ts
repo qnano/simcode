@@ -1,5 +1,6 @@
+import { movieView } from './movie-view';
 import { drawPsf, plot } from './live';
-import { frameCount, generateMovie, pitchNm, size, zDriftPeakToPeakNm } from './generate';
+import { frameCount, generateMovie, illumination, pitchNm, size, zDriftPeakToPeakNm } from './generate';
 import type { Acquisition } from './settings';
 import './example.css';
 
@@ -9,12 +10,21 @@ export function installMovieExample(settings: () => Acquisition) {
   const submit = inputs.closest('form')!.querySelector<HTMLButtonElement>('button')!;
   const view = document.createElement('details');
   view.className = 'movie-example';
-  view.innerHTML = `<summary>Example: randomly generated bead movie</summary><div class="example-content"><canvas aria-label="Live preview of generated bead frames"></canvas><div class="truth"><figure><figcaption>True PSF</figcaption><canvas class="psf" aria-label="True point PSF at the current frame"></canvas></figure><figure><figcaption>True drift from frame 1 (nm)</figcaption><canvas class="trace" aria-label="True XYZ drift by frame"></canvas></figure></div><div class="focus-comparison" hidden><h3>Same bead field at two focus positions</h3><div class="crop-pair"><figure><figcaption></figcaption><canvas></canvas></figure><figure hidden><figcaption></figcaption><canvas></canvas></figure></div></div><div class="example-actions"><p>400 × 400 pixels · 100 frames · 12,000 beads · ${pitchNm} nm illumination pitch · ${zDriftPeakToPeakNm} nm peak-to-peak Z drift</p><p class="frame-status" aria-live="polite"></p><progress aria-label="Movie generation progress"></progress><p><input type="button" class="estimate-example" value="Estimate generated movie" hidden> <input type="button" class="again" value="Generate again" hidden> <a download="random-bead-movie.tif" hidden>Download TIFF</a></p></div></div>`;
+  view.innerHTML = `<summary>Example: randomly generated bead movie</summary><div class="example-content"><div class="generated-movie"></div><div class="truth"><figure class="pattern-zoom"></figure><figure><figcaption>True PSF</figcaption><canvas class="psf" aria-label="True point PSF at the current frame"></canvas><small class="true-modes"></small></figure><figure><figcaption>True drift from frame 1 (nm)</figcaption><canvas class="trace" aria-label="True XYZ drift by frame"></canvas></figure></div><div class="example-actions"><p>400 × 400 pixels · 100 frames · 12,000 beads · ${pitchNm} nm illumination pitch · ${zDriftPeakToPeakNm} nm peak-to-peak Z drift</p><p class="frame-status" aria-live="polite"></p><progress aria-label="Movie generation progress"></progress><p><input type="button" class="estimate-example" value="Estimate generated movie" hidden> <input type="button" class="again" value="Generate again" hidden> <a download="random-bead-movie.tif" hidden>Download TIFF</a></p></div></div>`;
   inputs.after(view);
-  const canvas = view.querySelector('canvas')!,
-    g = canvas.getContext('2d')!;
-  canvas.width = canvas.height = size;
-  const image = g.createImageData(size, size);
+  const psfs: Float32Array[] = [];
+  const drift: number[][] = [];
+  let psfExposure = 1;
+  const viewer = movieView(
+    view.querySelector('.generated-movie')!,
+    view.querySelector('.pattern-zoom')!,
+    'Generated bead movie',
+    (i) => {
+      if (psfs[i]) drawPsf(view.querySelector('.psf')!, psfs[i], psfExposure);
+      if (drift[i])
+        plot(view.querySelector('.trace')!, drift.slice(0, i + 1), frameCount, ['X', 'Y', 'Z'], 'Frame');
+    },
+  );
   const progress = view.querySelector('progress')!,
     status = view.querySelector<HTMLElement>('.frame-status')!;
   const again = view.querySelector<HTMLInputElement>('.again')!,
@@ -57,48 +67,28 @@ export function installMovieExample(settings: () => Acquisition) {
     again.hidden = true;
     estimate.hidden = true;
     generated = null;
-    view.querySelector<HTMLElement>('.focus-comparison')!.hidden = true;
+    viewer.reset();
+    psfs.length = 0;
+    drift.length = 0;
     progress.value = 0;
     status.textContent = 'Preparing vectorial PSF…';
-    g.clearRect(0, 0, size, size);
+
     for (const c of view.querySelectorAll<HTMLCanvasElement>('.truth canvas'))
       c.getContext('2d')!.clearRect(0, 0, c.width, c.height);
     try {
       const s = settings();
-      let ceiling = 1,
-        psfExposure = 1;
-      const comparison = view.querySelector<HTMLElement>('.focus-comparison')!;
-      const crops = comparison.querySelectorAll('figure');
-      comparison.hidden = true;
-      crops[1].hidden = true;
-      const drift: number[][] = [];
+      viewer.setPattern((x, y, t) => (1 + illumination(s.pixelNm, x, y, t)) / 2, 'Simulated pattern');
       let first: number[] = [];
-      const file = await generateMovie(s, controller.signal, (frame, t, psf, motion) => {
-        if (!t) first = motion;
+      const file = await generateMovie(s, controller.signal, (frame, t, psf, motion, coefficients) => {
+        if (!t) {
+          first = motion;
+          psfExposure = Math.max(...psf, 1e-12);
+          view.querySelector('.true-modes')!.textContent =
+            coefficients.map((v, i) => 'Z' + (i + 5) + ' ' + v.toFixed(3)).join(' · ') + ' waves RMS';
+        }
+        psfs.push(psf.slice());
         drift.push(motion.map((v, i) => v - first[i]));
-        if (!t) psfExposure = Math.max(...psf, 1e-12);
-        drawPsf(view.querySelector('.psf')!, psf, psfExposure);
-        plot(view.querySelector('.trace')!, drift, frameCount, ['X', 'Y', 'Z'], 'Frame');
-        if (t === 0) {
-          const samples = frame.filter((_, i) => i % 97 === 0).sort();
-          ceiling = Math.max(1, samples[Math.floor(samples.length * 0.995)] - s.offset);
-        }
-        for (let i = 0; i < frame.length; i++) {
-          const level = 255 * Math.sqrt(Math.max(0, (frame[i] - s.offset) / ceiling));
-          image.data[4 * i] = image.data[4 * i + 1] = image.data[4 * i + 2] = level;
-          image.data[4 * i + 3] = 255;
-        }
-        g.putImageData(image, 0, 0);
-        // Same six-phase exposure and display scale. Frame 25 is nearest the positive Z peak.
-        if (t === 0 || t === 6 * Math.round(frameCount / 24)) {
-          const figure = crops[t === 0 ? 0 : 1];
-          const crop = figure.querySelector('canvas')!;
-          crop.width = crop.height = 64;
-          crop.getContext('2d')!.drawImage(canvas, (size - 64) / 2, (size - 64) / 2, 64, 64, 0, 0, 64, 64);
-          figure.querySelector('figcaption')!.textContent =
-            'Frame ' + (t + 1) + ' · Z ' + (motion[2] / 1000).toFixed(2) + ' µm';
-          comparison.hidden = figure.hidden = false;
-        }
+        viewer.frame(frame, size, size, t, frameCount, 'Generating', s.offset);
         progress.value = t + 1;
         status.textContent = 'Generating frame ' + (t + 1) + ' of ' + frameCount;
       });
