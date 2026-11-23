@@ -543,6 +543,29 @@ class AcquisitionSim:
         return bt.clamp(min=0.3), stat
 
     # ----------------------------------------------------------------------------------------------- render
+    @staticmethod
+    def _add_stamps(img, cx, cy, fov, phot, steps, psf, psf1=None):
+        """Add overlapping emitter stamps to their camera frames in emitter order."""
+        _, frames, height, width = img.shape
+        side = psf.shape[-1]
+        offsets = torch.arange(side, device=img.device)
+        footprint = (offsets[:, None] * width + offsets).flatten()
+        stamp_origin = (fov * frames * height + cy) * width + cx
+        frame_offset = torch.arange(frames, device=img.device) * height * width
+        # CUDA deterministic index_add sorts its indices. Bound both the input
+        # and its sort workspace independently of the density and batch size.
+        emitters_per_chunk = max(1, (2 ** 21) // (frames * side * side))
+        for start in range(0, len(cx), emitters_per_chunk):
+            chunk = slice(start, start + emitters_per_chunk)
+            origin = stamp_origin[chunk, None] + frame_offset
+            indices = origin[:, :, None] + footprint
+            stamps = psf[chunk].flatten(1)[:, None, :]
+            if psf1 is not None:
+                first_axis = (steps[fov[chunk]] // 3 == 0)[:, :, None]
+                stamps = torch.where(first_axis, stamps, psf1[chunk].flatten(1)[:, None, :])
+            values = phot[chunk, :, None] * stamps
+            img.view(-1).index_add_(0, indices.flatten(), values.flatten())
+
     def scene(self, nb, em=None, bgmode='fluct', exact_est=False, emitter_var=True, cam_err=None, psf_var=None, **kw):
         cam_err = emitter_var if cam_err is None else cam_err
         psf_var = emitter_var if psf_var is None else psf_var
@@ -591,16 +614,7 @@ class AcquisitionSim:
                 psf = (1 - hh) * psf + hh * gb
                 if ang: psf1 = (1 - hh) * psf1 + hh * gb
             cx = torch.round(xr_).long() + margin + 1; cy = torch.round(yr_).long() + margin + 1
-            oy, ox = torch.meshgrid(torch.arange(R, device=dev), torch.arange(R, device=dev), indexing='ij')
-            iy = (cy[:, None, None] + oy).reshape(N, -1); ix = (cx[:, None, None] + ox).reshape(N, -1)
-            Wp, Hp = img.shape[-1], img.shape[-2]
-            lin = fov[:, None, None] * T * Hp * Wp + torch.arange(T, device=dev)[None, :, None] * Hp * Wp + (iy * Wp + ix)[:, None, :]
-            if ang:   # each frame's PSF follows its pattern angle (step // 3)
-                sel_ = ((steps // 3)[fov] == 0)[..., None]
-                val_ = phot[:, :, None] * torch.where(sel_, psf.reshape(N, 1, -1), psf1.reshape(N, 1, -1))
-            else:
-                val_ = phot[:, :, None] * psf.reshape(N, 1, -1)
-            img.view(-1).index_add_(0, lin.reshape(-1), val_.reshape(-1))
+            self._add_stamps(img, cx, cy, fov, phot, steps, psf, psf1 if ang else None)
         off = margin + hr + 1
         img = img[:, :, off:off + H, off:off + W]
         bgt, bst = self.background(nb, steps, mode=bgmode, **bgkw)
