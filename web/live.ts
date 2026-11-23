@@ -102,7 +102,7 @@ export function liveEstimator() {
       panel.hidden = false;
       panel.tabIndex = -1;
       panel.innerHTML = `
-        <header class="estimator-heading"><h2>Live estimator</h2><button type="button" hidden>Back to inputs</button></header>
+        <header class="estimator-heading"><h2>Live estimator</h2><a href="#psf-report" hidden>View pupil and aberrations</a><button type="button" hidden>Back to inputs</button></header>
         <div class="estimate-grid">
           <figure class="processing-movie"><figcaption>Input movie</figcaption>
             <canvas aria-label="Movie frame being processed" hidden></canvas><small>Opening movie�</small>
@@ -164,6 +164,8 @@ export function liveEstimator() {
       frameLabel.textContent = (stage === 'fit' ? 'Fitting' : 'Reading') + ' frame ' + index + ' / ' + total;
     },
     async update(dev: GPUDevice, u: MovieIteration) {
+      const pupilLink = panel.querySelector<HTMLAnchorElement>('a[href="#psf-report"]')!;
+      pupilLink.hidden = !document.querySelector('#psf-report:not([hidden])');
       const m = u.model;
       engine ??= new VecEngine(
         dev,
