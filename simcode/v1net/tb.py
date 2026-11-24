@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from .infer import aggregate_p
+
 
 PX_NM = 108.33          # nominal pixel size of the m1809 setup, for the nm scale of x / y
 
@@ -12,11 +12,7 @@ PX_NM = 108.33          # nominal pixel size of the m1809 setup, for the nm scal
 def match(out, lab, p_th=0.5, dxy=1., dz=0.5):
     """out [B, 1, C, H, W] (columns p, x, y, z, ...; N_i at 1 + n_base + i), lab: Sim6.labels dict. Matches per frame (Hungarian,
     sqrt((d_xy / 1 px)^2 + (d_z / 0.5 um)^2) <= 1). Returns dict with the estimate rows, the matches and counts."""
-    o = out[:, 0].detach()
-    pa = aggregate_p(o[:, 0], p_th)
-    b, y, x = torch.nonzero(pa > p_th, as_tuple=True)
-    est = o[b, :, y, x].float().cpu().numpy()                       # [n, C]
-    ef = b.cpu().numpy()
+    est, ef = detections(out, p_th)
     gf = lab['fov'].cpu().numpy()
     gx, gy, gz = (lab[k].cpu().numpy() for k in 'xyz')
     ie, ig = [], []
@@ -29,6 +25,23 @@ def match(out, lab, p_th=0.5, dxy=1., dz=0.5):
         ie.append(e[r[k]]); ig.append(g[c[k]])
     ie = np.concatenate(ie) if ie else np.zeros(0, int); ig = np.concatenate(ig) if ig else np.zeros(0, int)
     return dict(est=est, ef=ef, ie=ie, ig=ig, n_est=len(ef), n_gt=len(gf))
+
+
+def detections(out, p_th=0.5):
+    """Detections of the pipeline's default rule (offset-aware merging, simcode.v1net.decode_rules via infer.window_rows) with merged
+    p >= p_th -> est [n, C] in the network's column layout (p, mu ..., sigma ...), frame index [n]."""
+    from .infer import window_rows
+    from .decode_rules import grid_from_v1net
+    r = window_rows(out.detach().float(), p_min=p_th)
+    o = out[:, 0]
+    n = (o.shape[1] - 1)//2
+    cols = [r['p']] + [r[k] for k in ('x', 'y', 'z', 'bg', 'N')]
+    if n > 5 and r['Ni'] is not None: cols += [r['Ni'][:, i] for i in range(r['Ni'].shape[1])]
+    cols += [r[k] for k in ('sx', 'sy', 'sz')] + [torch.zeros_like(r['p']), r['sN']]
+    if n > 5 and r['sNi'] is not None: cols += [r['sNi'][:, i] for i in range(r['sNi'].shape[1])]
+    est = torch.stack([torch.as_tensor(c, device=r['p'].device if torch.is_tensor(r['p']) else None).float() for c in cols], 1)
+    b = r['b']
+    return est.cpu().numpy(), (b.cpu().numpy() if torch.is_tensor(b) else np.asarray(b))
 
 
 BINS = [(0, 200), (200, 500), (500, 1000), (1000, 1e9)]       # window photons (photoelectrons) for the precision / CRLB ratio
@@ -109,16 +122,15 @@ class TB:
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
-        o = out[:, 0].detach()
-        pa = aggregate_p(o[:, 0], 0.5)
+        est, ef = detections(out, 0.5)
         fig, ax = plt.subplots(2, 2, figsize=(8, 8))
         for f, a in zip(range(n), ax.ravel()):
             a.imshow(frames[f, 0].cpu().numpy(), cmap='gray', vmin=0, vmax=max(float(np.percentile(frames[f, 0].cpu().numpy(), 99.5)), 1.))
             g = (lab['fov'] == f).cpu().numpy()
             a.scatter(lab['x'].cpu().numpy()[g], lab['y'].cpu().numpy()[g], s=70, facecolors='none', edgecolors='lime', linewidths=1)
-            yy, xx = torch.nonzero(pa[f] > 0.5, as_tuple=True)
-            a.scatter(o[f, 1, yy, xx].cpu().numpy(), o[f, 2, yy, xx].cpu().numpy(), s=25, marker='x', c='red', linewidths=1)
-            a.set_xticks([]); a.set_yticks([]); a.set_title(f'val frame {f}: GT (green), p>=0.5 (red)', fontsize=8)
+            e = ef == f
+            a.scatter(est[e, 1], est[e, 2], s=25, marker='x', c='red', linewidths=1)
+            a.set_xticks([]); a.set_yticks([]); a.set_title(f'val frame {f}: GT (green), merged p>=0.5 (red)', fontsize=8)
         fig.tight_layout()
         self.w.add_figure('validation/crops', fig, step)
         plt.close(fig)

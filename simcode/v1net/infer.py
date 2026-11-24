@@ -96,5 +96,5 @@ def window_rows(out, raw_th=0.1, p_min=0.3, rule=None, rule_kw=None):
         r = DR._rows(G, pa, (pa > kw['raw_th']) & (pa >= p_min))
     else:
         r = DR.detect(G, rule, p_min=p_min, **kw)
-    r['Ni'], r['sNi'] = r.pop('extra'), r.pop('sextra')
+    r['Ni'], r['sNi'] = r.pop('extra', None), r.pop('sextra', None)        # None for a base V1Net (no intensity branch)
     return r

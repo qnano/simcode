@@ -11,7 +11,9 @@ Rules
   merge      R2       offset-aware merging: every pixel with p > cand_th is a candidate with its own predicted (x, y, z). Candidates whose
                       predicted positions coincide (lateral distance <= sqrt(r0^2 + k^2 (s_i^2 + s_j^2)), z gate likewise, 5 x 5 pixel
                       neighbourhood) are one emitter: greedy in decreasing p, a seed takes all not yet taken candidates inside its gate.
-                      p = sum of the cluster's p (clamped to 1), position / photons = p-weighted (or precision-weighted) mean.
+                      p = sum of the cluster's p (clamped to 1), position / photons = p-weighted (or precision-weighted) mean;
+                      sigma of the merged value = the same weighted mean of the members' sigmas (the members' predictions come from
+                      the same pixels, i.e. fully correlated estimates: averaging them does not shrink the uncertainty).
                       Candidates with distinct predicted positions stay separate even in adjacent pixels.
   merge_soft R3       R2's seeds, but the p mass of a candidate inside the gates of several seeds is shared by distance
                       (weights exp(-sharp d^2), normalised over the seeds) -> cluster p = its share of the mass.
@@ -139,10 +141,10 @@ def _merge(G, soft, cand_th, r0, k, rz, R, weight, sharp, iters, p_min, mass_cap
             sg = shifted(G[sig[nm]]) if nm in sig else torch.zeros_like(wij)
             w = wij/sg.clamp(min=1e-4)**2 if (prec and nm in sig) else wij
             v = shifted(G[nm])
-            xw[nm][0] = xw[nm][0] + w; xw[nm][1] = xw[nm][1] + w*v; xw[nm][2] = xw[nm][2] + (w*sg)**2
+            xw[nm][0] = xw[nm][0] + w; xw[nm][1] = xw[nm][1] + w*v; xw[nm][2] = xw[nm][2] + w*sg
         for e in range(E):
             sg = shifted(G['sextra'][e]); w = wij/sg.clamp(min=1e-4)**2 if prec else wij
-            ex[e][0] = ex[e][0] + w; ex[e][1] = ex[e][1] + w*shifted(ext[e]); ex[e][2] = ex[e][2] + (w*sg)**2
+            ex[e][0] = ex[e][0] + w; ex[e][1] = ex[e][1] + w*shifted(ext[e]); ex[e][2] = ex[e][2] + w*sg
 
     ident = lambda t: t
     acc(pw*seeds.float(), ident)
@@ -160,9 +162,9 @@ def _merge(G, soft, cand_th, r0, k, rz, R, weight, sharp, iters, p_min, mass_cap
     for nm in xw:
         w0, w1, w2 = xw[nm]; w0 = w0.clamp(min=1e-12)
         vals[nm] = w1/w0
-        if nm in sig: vals[sig[nm]] = w2.sqrt()/w0
+        if nm in sig: vals[sig[nm]] = w2/w0
     if E:
-        vals['extra'] = torch.stack([e[1]/e[0].clamp(min=1e-12) for e in ex]); vals['sextra'] = torch.stack([e[2].sqrt()/e[0].clamp(min=1e-12) for e in ex])
+        vals['extra'] = torch.stack([e[1]/e[0].clamp(min=1e-12) for e in ex]); vals['sextra'] = torch.stack([e[2]/e[0].clamp(min=1e-12) for e in ex])
     for nm in _NAMES:
         vals.setdefault(nm, G[nm])
     if grid_out:        # cluster grid (p = unclamped mass at the seed pixels, 0 elsewhere) for a second level

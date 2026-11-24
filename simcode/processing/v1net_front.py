@@ -14,6 +14,8 @@ import numpy as np, torch
 from simcode.processing.common import region, CAND_PMIN
 
 T = 6
+V1_CAND_PMIN = 0.2    # v1net candidates stored from this (merged) p: the best merge threshold on dense SIM scenes (v1net_nms) is ~0.2,
+                      # below the CAND_PMIN 0.3 of the other model types (unchanged)
 RAW_TH = 0.1          # rule 'v1' (DECODE nms): pixels with aggregated p above this are candidates; stored from CAND_PMIN
 
 
@@ -61,7 +63,7 @@ class V1Front:
                 out = self.net(x, il)
             else:
                 out = self.net(x)
-            d = self.infer.window_rows(out, self.raw_th, CAND_PMIN, self.rule, self.rule_kw)
+            d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw)
             sync(); timing['net'] = timing.get('net', 0) + time.time() - t_
             b = d['b']
             if len(b) == 0: continue
