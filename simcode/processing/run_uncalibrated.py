@@ -80,6 +80,13 @@ def build_parser():
     ap.add_argument('--emitter_precision', default=EMITTER_PRECISION, choices=('bf16', 'fp16', 'tf32', 'fp32'),
                     help='precision of the emitter-network trunk: bf16 = autocast as trained (default); fp16 autocast, tf32 or fp32 '
                     'opt-in (fp32 / tf32 are slower)')
+    # a V1NetI model (simcode/v1net; processing/v1net_front.py) instead of the detector + emitter networks of pass 1; it has no pass 2
+    ap.add_argument('--v1net', default='', help='weights (v1net.pt, its v1net.json next to it) of a V1NetI model: pass 1 with it; pass 2 = its pass-1 solve')
+    ap.add_argument('--v1net_meta', default='', help='the v1net.json of --v1net if not next to the weights')
+    ap.add_argument('--v1net_pass2', default='', help='weights of the pass-2 model (stage p2: the intensity net with the illumination input) of a V1NetI model; '
+                    'without it pass 2 = the pass-1 solve')
+    ap.add_argument('--v1net_pass2_meta', default='')
+    ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
     ap.add_argument('--compile_detector', default='off', choices=('auto', 'on', 'off'), help='torch.compile of the detectors')
     return ap
 
@@ -121,7 +128,7 @@ def main(argv=None):
         warnings.warn('--intensity_map 0 is deprecated and ignored: the pattern stage always estimates the per-orientation intensity '
                       'map (2026-11-19)', stacklevel=2)
     from simcode.util.proctitle import set_title; set_title('pipeline')     # recognizable name in nvidia-smi / ps
-    for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2'):
+    for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta'):
         setattr(a, k, config.resolve(getattr(a, k)))
     a.movie = os.path.abspath(os.path.expanduser(a.movie))
     from simcode.processing.common import load_calib, load_pass1_rows, chunk_read_plan
@@ -158,11 +165,17 @@ def main(argv=None):
 
     if 'pass1' in stages:
         t0 = time.time()
-        from simcode.processing.inference_fast import Pass1FrontFast
-        p1 = Pass1FrontFast(a.calib, emitter=a.emitter, detector=a.detector, **front_options(a))
-        RT['networks_pass1'] = dict(emitter=a.emitter, detector=a.detector, cal=a.cal)
-        RT['fast'] = dict(compile=COMPILE, det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch,
-                          **front_options(a), emitter_compiled=p1.front.compiled)
+        if a.v1net:
+            from simcode.processing.v1net_front import V1Front
+            p1 = V1Front(a.v1net, a.v1net_meta or None)
+            RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal)
+            RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
+        else:
+            from simcode.processing.inference_fast import Pass1FrontFast
+            p1 = Pass1FrontFast(a.calib, emitter=a.emitter, detector=a.detector, **front_options(a))
+            RT['networks_pass1'] = dict(emitter=a.emitter, detector=a.detector, cal=a.cal)
+            RT['fast'] = dict(compile=COMPILE, det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch,
+                              **front_options(a), emitter_compiled=p1.front.compiled)
         torch.cuda.synchronize(); RT['setup_nets_s'] = time.time() - t0
         RT.setdefault('pass1', {})
         U = units('pass1')
@@ -171,8 +184,11 @@ def main(argv=None):
             mv1 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
         for f0 in U.todo(chunks):
             tm = {}; t0 = time.time()
-            R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm,
-                                   det_batch=a.det_batch, emitter_batch=a.emitter_batch)
+            if a.v1net:
+                R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch)
+            else:
+                R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm,
+                                       det_batch=a.det_batch, emitter_batch=a.emitter_batch)
             tm['total'] = time.time() - t0
             U.save(f0, **R, X0=info['X0'], Y0=info['Y0'], S=info['S'], own=np.array(info['own']),
                    loaded=np.array(info['loaded']), crop=np.array(crop))
@@ -226,7 +242,47 @@ def main(argv=None):
                 U.save(f0, **O, pattern=pf)
                 U.record(f0, tm); save_rt(f'pass2_{tag}', U)
                 say(f'pass2 [{tag}] f0={f0}: ' + ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
-    if 'pass2' in stages:
+    if 'pass2' in stages and a.v1net and a.v1net_pass2:
+        # pass 2 of a V1NetI model: the pass-1 intensity net with the estimated pattern's illumination as input (stage p2, base frozen: the same
+        # detections and positions as pass 1, new per-frame intensities + sigmas), then the same explicit pattern solve
+        from simcode.processing.v1net_front import V1Front
+        from simcode.processing.inference_fast import run_chunk_pattern_solve_fast
+        from simcode.solve.solve import pattern_cal
+        p2 = V1Front(a.v1net_pass2, a.v1net_pass2_meta or None, pass2=True)
+        pf = f'{a.out}/pattern_est.pt'; Pt = torch.load(pf)
+        RT['networks_pass2'] = dict(v1net=a.v1net_pass2, cal=a.cal_pass2 or a.cal)
+        scal2 = pattern_cal(a.cal_pass2 or a.cal, Pt)
+        RT.setdefault('pass2_est2', {})
+        U = units('pass2_est2')
+        mv2 = movie
+        if prefetch:
+            mv2 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
+        for f0 in U.todo(chunks):
+            tm = {}; t0 = time.time()
+            R, info = p2.run_chunk(mv2, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch, pattern=Pt)
+            with np.load(f'{a.out}/pass1_{f0}.npz') as P1:      # base frozen: the detections are those of pass 1, row for row
+                if len(P1['x']) != len(R['x']) or not np.allclose(P1['x'], R['x'], atol=1e-2) or not np.array_equal(P1['wstart'], R['wstart']):
+                    raise RuntimeError(f'v1net pass 2, chunk {f0}: the detections differ from pass 1 (the pass-2 model must have the pass-1 base)')
+            O = run_chunk_pattern_solve_fast(R, info, Pt, scal2, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
+            O['p1_row'] = np.flatnonzero(R['out']).astype(np.int64)
+            tm['total'] = time.time() - t0
+            U.save(f0, **O, pattern=pf); U.record(f0, tm); save_rt('pass2_est2', U)
+            say(f'pass2 [est2] f0={f0}: v1net pass 2, {len(O["x_hy0"])} localizations; ' + ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
+        if prefetch: mv2.close()
+    elif 'pass2' in stages and a.v1net:
+        # a V1NetI model without a pass-2 model: the 'pass 2' files (tag est2, the result tables) are the pass-1 solve (tag est) with p1_row = the
+        # row itself (the i-th 'out' row of pass1_<f0>.npz), so that the tables, Dataset.from_run and the selection work as for the other models
+        Pt = f'{a.out}/pattern_est.pt'
+        RT.setdefault('pass2_est2', {})
+        U = units('pass2_est2')
+        for f0 in U.todo(chunks):
+            with np.load(f'{a.out}/pass2_est_{f0}.npz') as E, np.load(f'{a.out}/pass1_{f0}.npz') as P1:
+                O = {k: E[k] for k in E.files if k != 'pattern'}
+                O['p1_row'] = np.flatnonzero(P1['out'].astype(bool)).astype(np.int64)
+            assert len(O['p1_row']) == len(O['x_hy0'])
+            U.save(f0, **O, pattern=Pt); U.record(f0, {}); save_rt('pass2_est2', U)
+            say(f'pass2 [est2] f0={f0}: v1net model, the pass-1 solve ({len(O["x_hy0"])} localizations)')
+    elif 'pass2' in stages:
         from simcode.processing.inference_fast import Pass2FrontFast
         t0 = time.time()
         p2 = Pass2FrontFast(a.calib, emitter=a.emitter_pass2, detector=a.detector_pass2, compile=COMPILE, **front_options(a))

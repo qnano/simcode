@@ -29,6 +29,13 @@ by the automatic pipeline's training stage / simcode.pipeline.training.export_mo
 with other files is a model folder. --dataset <name> takes movie, calibration and model of a paper dataset from the
 '_production' entry of models.json (what the paper tables are made with); its movie path is relative to the folder given
 with --data-root (the root of the DMD-SIMFLUX DNA-PAINT data).
+A V1NetI model (simcode/v1net, the preprint-v1 network: DECODE-like GMM localization + per-frame intensities; stage 2 of simcode.v1net.train6)
+is a model folder whose model.json entry has {"v1net": "v1net.pt", "v1net_json": "v1net.json" (default: next to the weights), "cal_sim": optional
+solve calibration (default v1net.infer.DEFAULT_CAL, written to <out>/cal_v1net.json)}: pass 1 = the network on every 6-frame window
+(processing/v1net_front.py: N_i -> I, sigma N_i -> L, position prior x, y, sx, sy), then the same pattern estimation and explicit
+pattern solve as for the other models; pass 2 (model.json "v1net_pass2": weights of a stage-3 V1NetP2, "v1net_pass2_json", optional "cal_sim_pass2"): the
+intensity network with the estimated pattern's illumination maps as extra input (same detections and positions, new N_i and sigmas), then the
+same solve; without it the 'pass 2' tables (locs_p2_*, incl. the result table locs_p2_solve) are the pass-1 solve (p1_index = the row itself). python -m simcode.pipeline: process.model = such a folder.
 Run record: <out>/run_config.json (+ run_config.yaml), written at the start (status 'running') and completed at the end
 ('done'): the fully resolved settings, sha256 of the movie / calibration / every model file, code commit, environment,
 pattern and selection outcome (simcode/util/runconfig.py; README "Run record").
@@ -101,6 +108,11 @@ def resolve(ap, argv):
         N = config.model_set(a.model)
     except (KeyError, ValueError, OSError) as e:
         ap.error(str(e))
+    a.v1net = N.get('v1net', ''); a.v1net_meta = N.get('v1net_json', '')
+    a.v1net_pass2 = N.get('v1net_pass2', ''); a.v1net_pass2_meta = N.get('v1net_pass2_json', '')
+    if a.v1net:      # a V1NetI model (simcode/v1net): weights + v1net.json; no detector / emitter networks, one pass; cal_sim optional
+        a.detector = a.emitter = a.detector_pass2 = a.emitter_pass2 = ''; a.cal_pass2 = N.get('cal_sim_pass2', '')
+        return a, N, N.get('cal_sim') or ''
     a.detector, a.emitter, a.detector_pass2, a.emitter_pass2 = N['detector'], N['emitter'], N['detector_pass2'], N['emitter_pass2']
     a.cal_pass2 = N['cal_sim_pass2']
     cal = N['cal_sim']
@@ -112,7 +124,7 @@ def settings_of(a, cal):
     r = config.resolve
     return dict(dataset=a.dataset, movie=os.path.abspath(os.path.expanduser(a.movie)), calib=r(a.calib), out=os.path.abspath(a.out), model=getattr(a, 'model_name', a.model),
                 detector=r(a.detector), emitter=r(a.emitter), cal=r(cal), detector_pass2=r(a.detector_pass2), emitter_pass2=r(a.emitter_pass2),
-                cal_pass2=r(a.cal_pass2),
+                cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta), v1net_pass2=r(getattr(a, 'v1net_pass2', '')), v1net_pass2_meta=r(getattr(a, 'v1net_pass2_meta', '')),
                 crop=a.crop, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 compile_emitter=a.compile_emitter, emitter_precision=a.emitter_precision,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
@@ -178,9 +190,13 @@ def main(argv=None):
     from simcode.io.work import Units, atomic_json
     os.makedirs(a.out, exist_ok=True)
     # ---- the run record (run_config.json): written now with status 'running', completed at the end
+    os.makedirs(a.out, exist_ok=True)
+    if a.v1net and not cal:      # the default solve calibration of a V1NetI model, written to the run directory (recorded with the run)
+        from simcode.v1net.infer import DEFAULT_CAL
+        cal = os.path.abspath(os.path.join(a.out, 'cal_v1net.json')); atomic_json(cal, DEFAULT_CAL, indent=1)
     S = settings_of(a, cal); FX = fixed_values()
     files = dict(detector=S['detector'], emitter=S['emitter'], cal=S['cal'], detector_pass2=S['detector_pass2'], emitter_pass2=S['emitter_pass2'],
-                 cal_pass2=S['cal_pass2'])
+                 cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'])
     rerun_of = None
     if REC is not None:
         warn = RC.verify(REC, fixed=FX)
@@ -205,6 +221,10 @@ def _stages(a, N, cal, Units, atomic_json):
     common = ['--movie', a.movie, '--calib', a.calib, '--out', a.out, '--chunk', str(a.chunk), '--redo', str(a.redo),
               '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--detector', a.detector, '--emitter', a.emitter,
               '--cal', cal, '--compile_emitter', a.compile_emitter, '--emitter_precision', a.emitter_precision]
+    if a.v1net:
+        common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else [])
+        common += (['--v1net_pass2', a.v1net_pass2] if a.v1net_pass2 else []) + (['--v1net_pass2_meta', a.v1net_pass2_meta] if a.v1net_pass2_meta else []) \
+            + ['--cal_pass2', a.cal_pass2 or cal]
     if a.crop: common += ['--crop', a.crop]
     if a.chunk_list: common += ['--chunk_list', a.chunk_list]
     if a.nframes: common += ['--nframes', str(a.nframes)]
@@ -224,7 +244,8 @@ def _stages(a, N, cal, Units, atomic_json):
     ST['solve_s'] = time.time() - t0
     # 4: pass 2
     t0 = time.time()
-    _uncal(common + ['--detector_pass2', a.detector_pass2, '--emitter_pass2', a.emitter_pass2, '--cal_pass2', a.cal_pass2, '--stages', 'pass2'])
+    _uncal(common + (['--stages', 'pass2'] if a.v1net else
+                     ['--detector_pass2', a.detector_pass2, '--emitter_pass2', a.emitter_pass2, '--cal_pass2', a.cal_pass2, '--stages', 'pass2']))
     ST['pass2_s'] = time.time() - t0
     # 5: tables (with --claim 1 the tables are written by one of the copies; the others skip them)
     from simcode import table as SP

@@ -101,6 +101,55 @@ class V1NetI(V1Net):
         raise NotImplementedError('use trunk_i')
 
 
+class V1NetP2(V1NetI):
+    """Pass 2 of the v1 design: the pass-1 intensity estimator (V1NetI) with the illumination pattern as an extra input of its intensity
+    U-Net. Per frame two channels (the zero-mean modulation rel (1 + m cos(.)) - 1 and the quadrature rel m sin(.) of the estimated pattern,
+    simcode.pattern.illumination.illum_maps) are concatenated to the intensity U-Net's input [ie features of the frame, shared per-frame
+    features]; the weights of these extra input channels (first, 1 x 1 conv) are ZERO at the start (load_pass1), so that the output equals the
+    pass-1 model's exactly. The base (shared U-Net, combiner, main head: p, x, y, z, bg, N) is frozen in the pass-2 stage (freeze_base), the
+    intensity part (ie_outc, unet_intensity, intensity heads) is fine-tuned. forward(images [B, 6, H, W], illum [B, 12, H, W] = cos part of
+    frames 0..5, then the sin parts); illum None = zeros."""
+    ILLUM = 2
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        c = self.unet_intensity.inc.conv
+        new = nn.Conv2d(c.in_channels + self.ILLUM, c.out_channels, kernel_size=1)
+        with torch.no_grad():
+            new.weight.zero_(); new.bias.copy_(c.bias); new.weight[:, :c.in_channels] = c.weight
+        self.unet_intensity.inc.conv = new
+
+    def load_pass1(self, state_dict):
+        """Initialise from a V1NetI (stage 2) state_dict; the illumination input weights stay zero."""
+        sd = dict(state_dict)
+        k = 'unet_intensity.inc.conv.weight'
+        if sd[k].shape[1] == self.unet_intensity.inc.conv.weight.shape[1] - self.ILLUM:
+            sd[k] = torch.cat([sd[k], torch.zeros(sd[k].shape[0], self.ILLUM, *sd[k].shape[2:], dtype=sd[k].dtype, device=sd[k].device)], 1)
+        return self.load_state_dict(sd)
+
+    def trunk_i(self, images, illum=None):
+        b, frames, h, w = images.shape
+        assert frames == self.window
+        x = self.prepare_input(images).reshape(b*frames, 1, h, w)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self._frozen):
+            shared = self.unet_shared(x)
+            hid = unet_hidden(self.unet_combiner, shared.reshape(b, -1, h, w))
+            main = self.output_heads_layer_main(self.unet_combiner.outc(hid))
+        ie = self.ie_outc(hid).reshape(b*frames, self.ie_input_features, h, w)
+        if illum is None:
+            il = torch.zeros(b*frames, self.ILLUM, h, w, device=images.device, dtype=ie.dtype)
+        else:
+            il = illum.float().reshape(b, 2, frames, h, w).permute(0, 2, 1, 3, 4).reshape(b*frames, 2, h, w)
+        ie = self.output_heads_intensities(self.unet_intensity(torch.cat([ie, shared, il], dim=1)))
+        return main[:, None], ie.reshape(b, frames*2, h, w)[:, None]
+
+    def forward(self, images, illum=None):
+        main, ie = self.trunk_i(images, illum)
+        n0 = self.n_base
+        x = torch.cat([main[:, :, :1 + n0], ie[:, :, ::2], main[:, :, 1 + n0:], ie[:, :, 1::2]], dim=2)
+        return self.to_global_coords(self.apply_output_scaling(x))
+
+
 def build_targets_i(active, xyz, bg, photons, intensities):
     """GMM targets [B, 1, S, 1 + n]: [active, x, y, z, bg, N, N_0..N_{w-1}]. photons None: without the total N (the original's layout)."""
     cols = [active[..., None], xyz, bg[..., None]] + ([photons[..., None]] if photons is not None else []) + [intensities]

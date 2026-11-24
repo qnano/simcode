@@ -17,12 +17,40 @@ W = 6
 
 
 class Sim6:
-    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda'):
+    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', illum=False, pert_model='real'):
         from examples.baselines.decode_replay import SimLive
         self.live = SimLive(args_json, seed, batch, size=size, halo=halo)
+        self.illum, self.pert_model = illum, pert_model
+        self.mid = 0 if illum else 1          # index of the input window in the scene (illumination scenes: one 6-frame window, see _illum_source)
+        if illum:
+            self._illum_source(args_json)
         self.halo, self.size, self.batch, self.seed, self.device = self.live.halo, self.live.size, self.live.batch, seed, device
         self.min_on, self.min_phot = self.live.min_on, self.live.label_min
         self.label_min = self.min_phot
+
+    def _illum_source(self, args_json):
+        """Stage 3 (pass 2): the scenes of the pass-2 training of the SIMCODE emitter networks (TrainingBatches.illumination_batch: a generic
+        illumination pattern in a share 1 - P_STD of the fields of view, the acquisition's own pattern in the rest, pair_curr, 'paper'
+        photon mix; ONE 6-frame window: the generic-pattern draw of the simulator is for 6 frames, so no neighbouring windows as blinking context)
+        with the same PSF / camera / photon scale / background range / density as the stage-1/2 scenes (the stored args.json)."""
+        import json
+        from pathlib import Path
+        from types import SimpleNamespace
+        from simcode import config
+        from simcode.setups.widefield import scene_source
+        from simcode.simulate.batches import TrainingBatches, parse_bnoise, P_STD
+        a = json.loads(Path(args_json).read_text()); L = self.live
+        side = L.size + 2*L.halo
+        bgr = tuple(map(float, a['bgr'].split(','))) if a.get('bgr') else None
+        gen = TrainingBatches(side, side, L.WINDOW, seed=int(a.get('seed', 0)), bgr=bgr, p_std=P_STD,
+                              calib=[config.resolve(c) for c in str(a['calib']).split(',')], bnoise=parse_bnoise(a.get('bnoise', '')),
+                              photon_scale=float(a.get('photon_scale', 1.)), bright_tail=not a.get('no_bright_tail', False))
+        e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=1, no_illum=0,
+                            med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
+                            pert_model=self.pert_model, bnoise=a.get('bnoise', ''))
+        L.gen = gen; L.source = scene_source(e, gen, emitter=True)
+        import torch
+        torch.manual_seed(L.generator_seed)
 
     def scenes(self, n, seed=None):
         torch.manual_seed(self.seed if seed is None else seed)
@@ -33,7 +61,7 @@ class Sim6:
 
     def labels(self, scene):
         """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, 6], bg, onf (tensors on the scene's device)."""
-        g, h, mid = scene['gt'], self.halo, 1
+        g, h, mid = scene['gt'], self.halo, self.mid
         sl = slice(mid*W, (mid + 1)*W)
         frames = scene['frames'][:, sl]
         side = frames.shape[-1]
@@ -69,12 +97,21 @@ class Sim6:
         act[fov, pos] = 1.
         return act, out
 
+    def illumination(self, scene):
+        """[B, 12, H, W] illumination input of the centre window: the TRUE pattern of its 6 frames perturbed with the pattern-estimation
+        error model (self.pert_model, simcode.pattern.illumination.MODELS) as in the pass-2 training of the SIMCODE emitter networks."""
+        from simcode.pattern import illumination as IL
+        patt = scene['patt'][:, self.mid*W:(self.mid + 1)*W]
+        h, w = scene['frames'].shape[-2:]
+        return IL.illum_maps(IL.perturb(patt, h, w, 1.0, self.pert_model), h, w)
+
     def make(self, scene, intensities=False):
         """-> (frames [B, 6, H, W], targets). targets: base (x, y, z, bg, N) or, with intensities, + N_0..N_5 (build_targets_i)."""
         lab = self.labels(scene)
-        frames = scene['frames'][:, W:2*W].float()
+        frames = scene['frames'][:, self.mid*W:(self.mid + 1)*W].float()
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
         if intensities:
-            return frames, build_targets_i(act, xyz, p['bg'], p['N'], p['Ni'])
+            t = build_targets_i(act, xyz, p['bg'], p['N'], p['Ni'])
+            return ((frames, self.illumination(scene)) if self.illum else frames), t
         return frames, build_targets(act, xyz, p['bg'], p['N'])

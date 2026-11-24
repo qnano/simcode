@@ -3,7 +3,9 @@
 python -m simcode.v1net.train6 --config RUN/run.json
 
 Config keys (json): live (args.json of the SIMCODE stage), steps, seed, batch, size, halo, out, model {kwargs},
-stage: 'base' (V1Net, window 6: p, x, y, z, bg, total N) | 'int' (V1NetI: + the preprint intensity U-Net, N_0..N_5 per frame),
+stage: 'base' (V1Net, window 6: p, x, y, z, bg, total N) | 'int' (V1NetI: + the preprint intensity U-Net, N_0..N_5 per frame) | 'p2' (stage 3, pass 2: V1NetP2 = V1NetI whose intensity U-Net also gets
+the per-frame illumination pattern (true pattern + estimation error, generic patterns, as the pass-2 training of the SIMCODE emitters; pert_model),
+zero-initialised from the stage-2 V1NetI 'init', base frozen),
 calib (PSF zip for the CRLB scalars), init (state_dict .pt: for 'int' a stage-1 V1Net .pt (base init) or a V1NetI .pt), freeze_base (stage 'int': base frozen, BN eval),
 lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, val_batches, save_every, log_every, resume.
 """
@@ -16,7 +18,7 @@ import numpy as np
 import torch
 
 from .model import V1Net
-from .model_i import V1NetI
+from .model_i import V1NetI, V1NetP2
 from .sim6 import Sim6
 from .train import lr_at
 from .tb import TB
@@ -25,7 +27,7 @@ from .tb import TB
 def build(cfg, dev='cuda'):
     if cfg['stage'] == 'base':
         return V1Net(**cfg['model']).to(dev)
-    return V1NetI(**cfg['model']).to(dev)
+    return (V1NetP2 if cfg['stage'] == 'p2' else V1NetI)(**cfg['model']).to(dev)
 
 
 def main(argv=None):
@@ -41,9 +43,11 @@ def main(argv=None):
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
-    inten = cfg['stage'] == 'int'
-    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'])
-    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+    p2 = cfg['stage'] == 'p2'
+    inten = cfg['stage'] in ('int', 'p2')
+    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'))
+    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'))
+    call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
     dev = 'cuda'
     vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
     vb = [Sv.make(sc, inten) for sc in vsc]
@@ -53,7 +57,9 @@ def main(argv=None):
     if cfg['init'] and not (cfg['resume'] and (out/'last.ckpt').exists()):
         sd = torch.load(cfg['init'], map_location=dev)
         sd = sd.get('net', sd)
-        if inten and not any(k.startswith('unet_intensity') for k in sd):
+        if p2:
+            print('pass-1 init:', net.load_pass1(sd), flush=True)
+        elif inten and not any(k.startswith('unet_intensity') for k in sd):
             print('base init:', net.load_base(sd).missing_keys[:3], '...', flush=True)
         else:
             net.load_state_dict(sd)
@@ -76,12 +82,12 @@ def main(argv=None):
     def validate(step=None, images=False, crlb_ratio=False):
         net.eval()
         with torch.no_grad():
-            outs = [net(f) for f, _ in vb]
+            outs = [call(net, f) for f, _ in vb]
             v = float(np.mean([float(loss_fn(o, t)) for o, (_, t) in zip(outs, vb)]))
             if step is not None:
                 tb.validation(step, v, outs, vl, crlb_ratio)
                 if images:
-                    tb.images(step, vb[0][0], outs[0], vl[0])
+                    tb.images(step, vb[0][0][0] if isinstance(vb[0][0], tuple) else vb[0][0], outs[0], vl[0])
         net.train()
         return v
 
@@ -95,7 +101,7 @@ def main(argv=None):
     for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)
         f, t = S.make(sc, inten)
-        loss = loss_fn(net(f), t)
+        loss = loss_fn(call(net, f), t)
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
