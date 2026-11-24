@@ -7,6 +7,11 @@ Labels (SimLive.packet's rule): round(x), round(y) inside the supervised square,
 Units: frames / photons / bg in detected photoelectrons; x, y px (pixel centre = integer), z um; N = 6-frame window sum, N_i = frame i
 (photoelectrons that frame, incl. the pattern modulation and the on/off state; gt['phot'] of the simulator), bg = the centre-window background
 map summed over the 6 frames at the emitter's pixel.
+photon_label (2026-11-24): 'model' (default; the above, the PSF model's total photons) | 'detected': N and N_i are the photons the
+simulator puts into the image, gt['phot'] x the mass of the emitter's rendered PSF on the render support (exact per emitter and frame:
+AcquisitionSim.record_psf_sum; the v4 PSFs hold ~0.93 of the model photons at z = 0 and ~0.49 at z = 0.7 um on 41 x 41). The label cut
+label_min then applies to the detected window photons (an image-visibility cut); the labels also carry N_model (the model-total N).
+The FOV crop is not counted (a label next to the FOV edge keeps its full on-support photons).
 """
 import torch
 
@@ -17,8 +22,12 @@ W = 6
 
 
 class Sim6:
-    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', illum=False, pert_model='real', label_min=None):
-        """label_min: window-photon cut of the labels (None: the SimLive rule, 60)"""
+    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', illum=False, pert_model='real', label_min=None,
+                 photon_label='model'):
+        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected' (module doc)"""
+        if photon_label not in ('model', 'detected'):
+            raise ValueError(f"photon_label {photon_label!r}: 'model' or 'detected'")
+        self.photon_label = photon_label
         from examples.baselines.decode_replay import SimLive
         self.live = SimLive(args_json, seed, batch, size=size, halo=halo)
         self.illum, self.pert_model = illum, pert_model
@@ -28,6 +37,9 @@ class Sim6:
         self.halo, self.size, self.batch, self.seed, self.device = self.live.halo, self.live.size, self.live.batch, seed, device
         self.min_on, self.min_phot = self.live.min_on, self.live.label_min if label_min is None else float(label_min)
         self.label_min = self.min_phot
+        if photon_label == 'detected':
+            for rs in self.live.gen.all_rs():
+                rs.record_psf_sum = True
 
     def _illum_source(self, args_json):
         """Stage 3 (pass 2): the scenes of the pass-2 training of the SIMCODE emitter networks (TrainingBatches.illumination_batch: a generic
@@ -61,12 +73,16 @@ class Sim6:
             yield sc
 
     def labels(self, scene):
-        """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, 6], bg, onf (tensors on the scene's device)."""
+        """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, 6], bg, onf (+ N_model with photon_label 'detected')
+        (tensors on the scene's device)."""
         g, h, mid = scene['gt'], self.halo, self.mid
         sl = slice(mid*W, (mid + 1)*W)
         frames = scene['frames'][:, sl]
         side = frames.shape[-1]
         phot = g['phot'][:, sl]
+        n_model = phot.sum(1)
+        if self.photon_label == 'detected':
+            phot = phot * g['psf_sum'][:, sl]
         n = phot.sum(1)
         onf = g['onf'][:, sl].sum(1)
         xr, yr = g['x'].round(), g['y'].round()
@@ -74,8 +90,11 @@ class Sim6:
         bgmap = scene['bg'][:, sl].sum(1)
         fov = g['fov'][keep].long()
         xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
-        return dict(fov=fov, x=g['x'][keep] - h, y=g['y'][keep] - h, z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
-                    bg=bgmap[fov, yi, xi])
+        out = dict(fov=fov, x=g['x'][keep] - h, y=g['y'][keep] - h, z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
+                   bg=bgmap[fov, yi, xi])
+        if self.photon_label == 'detected':
+            out['N_model'] = n_model[keep]
+        return out
 
     @staticmethod
     def pad(lab, b):

@@ -197,6 +197,9 @@ class AcquisitionSim:
         # pattern draw: None = the SIMCODE (DMD) pattern of the preset (pass-1 training, gate scenes, sim movies); a number in
         # [0, 1) = the generic pass-2 training draw with this share of FOVs keeping the SIMCODE pattern (set by simulate/batches.TrainingBatches)
         self.p_std = None
+        # record_psf_sum (2026-11-24, V1Net 'detected' photon labels): scene() also returns gt['psf_sum'] [N, T], the mass of each frame's
+        # rendered PSF on the R x R render support (= the share of gt['phot'] that is put into the image before the FOV crop)
+        self.record_psf_sum = False
         self.zmin, self.zmax = self.sim.zmin, self.sim.zmax; self.focus = self.sim.focus
         # per-pixel read noise: the calibration's camera maps when it has them (2026-11-15, as its gain / offset), else the preset's
         self.rn_map = (self.sim.rn_map.float() if self.sim.rn_map is not None
@@ -613,6 +616,9 @@ class AcquisitionSim:
                 hh = hmax * torch.rand(N, 1, 1, device=dev)
                 psf = (1 - hh) * psf + hh * gb
                 if ang: psf1 = (1 - hh) * psf1 + hh * gb
+            if self.record_psf_sum:
+                psf_sum = psf.sum((1, 2))[:, None].expand(N, T)
+                if ang: psf_sum = torch.where(((steps // 3)[fov] == 0), psf_sum, psf1.sum((1, 2))[:, None])
             cx = torch.round(xr_).long() + margin + 1; cy = torch.round(yr_).long() + margin + 1
             self._add_stamps(img, cx, cy, fov, phot, steps, psf, psf1 if ang else None)
         off = margin + hr + 1
@@ -632,5 +638,7 @@ class AcquisitionSim:
             gain = gain * (1 + 0.01 * torch.randn(nb, 1, 1, 1, device=dev))
         frames = (adu - sim.offset) * gain
         gt = dict(fov=fov, x=x, y=y, z=z, bright=bright, t0=t0, t1=t1, onf=onf, phot=phot)
+        if self.record_psf_sum:
+            gt['psf_sum'] = psf_sum.contiguous() if N > 0 else torch.zeros(0, T, device=dev)
         return dict(frames=frames, illum=mk(patt), illum_est=mk(P['patt_est']), patt=patt, patt_est=P['patt_est'],
                     shift_est=P['shift_est'], rn=rn, bg=bgt, bg_static=bst, steps=steps, gt=gt, nb=nb)

@@ -8,7 +8,10 @@ the per-frame illumination pattern (true pattern + estimation error, generic pat
 zero-initialised from the stage-2 V1NetI 'init', base frozen),
 calib (PSF zip for the CRLB scalars), init (state_dict .pt: for 'int' a stage-1 V1Net .pt (base init) or a V1NetI .pt), freeze_base (stage 'int': base frozen, BN eval),
 lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, val_batches, save_every, log_every, resume,
-label_min (window-photon cut of the labels, train and validation; default null = the SimLive rule, 60 photons).
+label_min (window-photon cut of the labels, train and validation; default null = the SimLive rule, 60 photons),
+photon_label ('model' default: N / N_i labels = the PSF model's total photons | 'detected': the photons rendered into the image,
+model x the PSF mass on the render support, simcode.v1net.sim6; label_min then cuts the detected window photons, and the TensorBoard
+photon metrics compare with detected photons; the CRLB uses the model photons).
 """
 import argparse
 import json
@@ -39,15 +42,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
-               init=None, freeze_base=False, tb_image_every=5000, tb_crlb_every=10000, label_min=None)
+               init=None, freeze_base=False, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model')
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')
-    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'])
-    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'])
+    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
+             photon_label=cfg['photon_label'])
+    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
+              photon_label=cfg['photon_label'])
     call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
     dev = 'cuda'
     vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
@@ -121,7 +126,8 @@ def main(argv=None):
             torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
     torch.save(net.state_dict(), out/'v1net.pt')
     (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], stage=cfg['stage'], steps=cfg['steps'],
-              units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum')))
+              units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum',
+              photon_label=cfg['photon_label'])))
 
 
 if __name__ == '__main__':

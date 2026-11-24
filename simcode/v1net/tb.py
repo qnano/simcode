@@ -54,7 +54,8 @@ def gt_crlb(lab, calib, z_range=(0., 0.7), device='cuda'):
     from torch_psf.fit import crlb
     from simcode import psf as spsf
     psf = spsf.calib_psf(calib, 17, device=device, z_range=z_range)
-    th = torch.stack([lab['x'] - lab['x'].round(), lab['y'] - lab['y'].round(), lab['z'], lab['N'], lab['bg']], 1).float()
+    # model-total photons (photon_label 'detected': the labels' N_model; the CRLB's PSF is the model's)
+    th = torch.stack([lab['x'] - lab['x'].round(), lab['y'] - lab['y'].round(), lab['z'], lab.get('N_model', lab['N']), lab['bg']], 1).float()
     return torch.cat([crlb(psf, th[i:i + 8192]) for i in range(0, len(th), 8192)]).cpu().numpy()[:, :4]
 
 
