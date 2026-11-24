@@ -82,6 +82,7 @@ def build_parser():
                     'opt-in (fp32 / tf32 are slower)')
     # a V1NetI model (simcode/v1net; processing/v1net_front.py) instead of the detector + emitter networks of pass 1; it has no pass 2
     ap.add_argument('--v1net', default='', help='weights (v1net.pt, its v1net.json next to it) of a V1NetI model: pass 1 with it; pass 2 = its pass-1 solve')
+    ap.add_argument('--v1net_rule', default='', help='detection rule of --v1net pass 1 (simcode.v1net.decode_rules): a name or a json {"rule": name, kwargs}; default merge, "v1" = the previous rule')
     ap.add_argument('--v1net_meta', default='', help='the v1net.json of --v1net if not next to the weights')
     ap.add_argument('--v1net_pass2', default='', help='weights of the pass-2 model (stage p2: the intensity net with the illumination input) of a V1NetI model; '
                     'without it pass 2 = the pass-1 solve')
@@ -167,8 +168,8 @@ def main(argv=None):
         t0 = time.time()
         if a.v1net:
             from simcode.processing.v1net_front import V1Front
-            p1 = V1Front(a.v1net, a.v1net_meta or None)
-            RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal)
+            p1 = V1Front(a.v1net, a.v1net_meta or None, rule=a.v1net_rule)
+            RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default')
             RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
         else:
             from simcode.processing.inference_fast import Pass1FrontFast
@@ -248,7 +249,7 @@ def main(argv=None):
         from simcode.processing.v1net_front import V1Front
         from simcode.processing.inference_fast import run_chunk_pattern_solve_fast
         from simcode.solve.solve import pattern_cal
-        p2 = V1Front(a.v1net_pass2, a.v1net_pass2_meta or None, pass2=True)
+        p2 = V1Front(a.v1net_pass2, a.v1net_pass2_meta or None, pass2=True, rule=a.v1net_rule)
         pf = f'{a.out}/pattern_est.pt'; Pt = torch.load(pf)
         RT['networks_pass2'] = dict(v1net=a.v1net_pass2, cal=a.cal_pass2 or a.cal)
         scal2 = pattern_cal(a.cal_pass2 or a.cal, Pt)

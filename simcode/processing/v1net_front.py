@@ -14,17 +14,18 @@ import numpy as np, torch
 from simcode.processing.common import region, CAND_PMIN
 
 T = 6
-RAW_TH = 0.1          # DECODE nms: pixels with aggregated p above this are candidates; stored from CAND_PMIN
+RAW_TH = 0.1          # rule 'v1' (DECODE nms): pixels with aggregated p above this are candidates; stored from CAND_PMIN
 
 
 class V1Front:
-    def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False):
+    def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False, rule=None):
         from simcode.v1net import infer
         self.net, self.meta = infer.load_model(weights, meta, dev)
         self.pass2 = pass2
         if pass2 != (self.meta.get('stage') == 'p2'):
             raise ValueError(f'{weights}: stage {self.meta.get("stage")!r}; pass {2 if pass2 else 1} needs a stage {"p2" if pass2 else "int"} model')
         self.infer, self.dev, self.raw_th, self.px_nm = infer, dev, raw_th, px_nm
+        self.rule, self.rule_kw = infer.parse_rule(rule)        # detection rule (simcode.v1net.decode_rules); 'v1' = the previous raw_th + 3 x 3 rule
         assert self.net.window == T
 
     @torch.no_grad()
@@ -60,7 +61,7 @@ class V1Front:
                 out = self.net(x, il)
             else:
                 out = self.net(x)
-            d = self.infer.window_rows(out, self.raw_th, CAND_PMIN)
+            d = self.infer.window_rows(out, self.raw_th, CAND_PMIN, self.rule, self.rule_kw)
             sync(); timing['net'] = timing.get('net', 0) + time.time() - t_
             b = d['b']
             if len(b) == 0: continue

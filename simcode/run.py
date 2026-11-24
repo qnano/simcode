@@ -30,7 +30,9 @@ with other files is a model folder. --dataset <name> takes movie, calibration an
 '_production' entry of models.json (what the paper tables are made with); its movie path is relative to the folder given
 with --data-root (the root of the DMD-SIMFLUX DNA-PAINT data).
 A V1NetI model (simcode/v1net, the preprint-v1 network: DECODE-like GMM localization + per-frame intensities; stage 2 of simcode.v1net.train6)
-is a model folder whose model.json entry has {"v1net": "v1net.pt", "v1net_json": "v1net.json" (default: next to the weights), "cal_sim": optional
+is a model folder whose model.json entry has {"v1net": "v1net.pt", "v1net_json": "v1net.json" (default: next to the weights), "v1net_rule": optional
+detection rule of pass 1 (simcode.v1net.decode_rules: a name -- "merge" (default, offset-aware merging), "merge_soft", "merge2", "v1" (the previous
+raw_th + 3 x 3 aggregation rule), "decode" -- or {"rule": name, kwargs...}), "cal_sim": optional
 solve calibration (default v1net.infer.DEFAULT_CAL, written to <out>/cal_v1net.json)}: pass 1 = the network on every 6-frame window
 (processing/v1net_front.py: N_i -> I, sigma N_i -> L, position prior x, y, sx, sy), then the same pattern estimation and explicit
 pattern solve as for the other models; pass 2 (model.json "v1net_pass2": weights of a stage-3 V1NetP2, "v1net_pass2_json", optional "cal_sim_pass2"): the
@@ -110,6 +112,7 @@ def resolve(ap, argv):
         ap.error(str(e))
     a.v1net = N.get('v1net', ''); a.v1net_meta = N.get('v1net_json', '')
     a.v1net_pass2 = N.get('v1net_pass2', ''); a.v1net_pass2_meta = N.get('v1net_pass2_json', '')
+    a.v1net_rule = json.dumps(N['v1net_rule']) if isinstance(N.get('v1net_rule'), dict) else N.get('v1net_rule', '')
     if a.v1net:      # a V1NetI model (simcode/v1net): weights + v1net.json; no detector / emitter networks, one pass; cal_sim optional
         a.detector = a.emitter = a.detector_pass2 = a.emitter_pass2 = ''; a.cal_pass2 = N.get('cal_sim_pass2', '')
         return a, N, N.get('cal_sim') or ''
@@ -222,7 +225,7 @@ def _stages(a, N, cal, Units, atomic_json):
               '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--detector', a.detector, '--emitter', a.emitter,
               '--cal', cal, '--compile_emitter', a.compile_emitter, '--emitter_precision', a.emitter_precision]
     if a.v1net:
-        common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else [])
+        common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else []) + (['--v1net_rule', a.v1net_rule] if getattr(a, 'v1net_rule', '') else [])
         common += (['--v1net_pass2', a.v1net_pass2] if a.v1net_pass2 else []) + (['--v1net_pass2_meta', a.v1net_pass2_meta] if a.v1net_pass2_meta else []) \
             + ['--cal_pass2', a.cal_pass2 or cal]
     if a.crop: common += ['--crop', a.crop]

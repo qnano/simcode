@@ -63,20 +63,38 @@ def load_model(weights, meta=None, dev='cuda'):
     return net, M
 
 
+DEFAULT_RULE = 'merge'          # detection rule of pass 1 (simcode.v1net.decode_rules): the winner of the sim comparison (v1net_nms/RESULT.md)
+DEFAULT_RULE_KW = dict(r0=0.6, k=1.0, cand_th=0.05)
+PREVIOUS_RULE = 'v1'            # raw_th 0.05 + 3 x 3 aggregation (the rule of the first v1 port; select with rule='v1')
+
+
+def parse_rule(spec):
+    """None / '' -> the default; 'name' -> (name, {}) for the previous rules ('v1', 'decode') or the default parameters of the name;
+    a json string / dict {'rule': name, ...kwargs} -> (name, kwargs)."""
+    import json
+    if not spec: return DEFAULT_RULE, dict(DEFAULT_RULE_KW)
+    if isinstance(spec, str) and spec.lstrip().startswith('{'): spec = json.loads(spec)
+    if isinstance(spec, dict):
+        spec = dict(spec); return spec.pop('rule'), spec
+    return (spec, dict(DEFAULT_RULE_KW) if spec == DEFAULT_RULE else {})
+
+
 @torch.no_grad()
-def window_rows(out, raw_th=0.1, p_min=0.3):
+def window_rows(out, raw_th=0.1, p_min=0.3, rule=None, rule_kw=None):
     """out [B, 1, 1 + 2 n, H, W] (V1NetI output: p, mu(x, y, z, bg, N, N_0..N_5), sigma(same)) -> dict of numpy / torch arrays per
-    detection: b (window index in the batch), ix, iy (the pixel of the maximum), p (aggregated, >= p_min), mu / sigma columns
-    x, y, z, bg, N and Ni [n, 6], sNi [n, 6] (tensors, on the output's device)."""
-    o = out[:, 0]
-    n = (o.shape[1] - 1)//2
-    pa = aggregate_p(o[:, 0], raw_th)
-    b, iy, ix = torch.nonzero((pa > raw_th) & (pa >= p_min), as_tuple=True)
-    g = lambda c: o[b, c, iy, ix].float()
-    names = ['x', 'y', 'z', 'bg', 'N']
-    r = dict(b=b, iy=iy, ix=ix, p=pa[b, iy, ix])
-    for i, nm in enumerate(names):
-        r[nm] = g(1 + i); r['s' + nm] = g(1 + n + i)
-    r['Ni'] = torch.stack([g(1 + len(names) + i) for i in range(n - len(names))], 1)
-    r['sNi'] = torch.stack([g(1 + n + len(names) + i) for i in range(n - len(names))], 1)
+    detection: b (window index in the batch), ix, iy (the pixel of the maximum / the cluster's seed), p (aggregated, >= p_min), mu / sigma
+    columns x, y, z, bg, N and Ni [n, 6], sNi [n, 6] (tensors, on the output's device).
+    rule: a name of decode_rules.detect ('v1' = raw_th (0.1) + 3 x 3 aggregation, the previous rule; 'merge', 'merge_soft', 'merge2',
+    'decode'); None = DEFAULT_RULE with DEFAULT_RULE_KW; rule_kw overrides its keyword arguments. raw_th only belongs to 'v1'."""
+    from . import decode_rules as DR
+    rule, kw = rule, dict(rule_kw or {})
+    if rule is None: rule, kw = DEFAULT_RULE, {**DEFAULT_RULE_KW, **kw}
+    if rule == 'v1': kw.setdefault('raw_th', raw_th)
+    G = DR.grid_from_v1net(out)
+    if rule == 'v1':
+        pa = DR.aggregate_p(G['p'], kw['raw_th'])
+        r = DR._rows(G, pa, (pa > kw['raw_th']) & (pa >= p_min))
+    else:
+        r = DR.detect(G, rule, p_min=p_min, **kw)
+    r['Ni'], r['sNi'] = r.pop('extra'), r.pop('sextra')
     return r
