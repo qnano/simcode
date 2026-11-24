@@ -1,0 +1,116 @@
+"""Train V1Net on the live scenes of examples.baselines.decode_replay (the same stream as the DECODE baseline).
+
+python -m simcode.v1net.train --config RUN/run.json
+
+Config keys (json): live (args.json of the SIMCODE stage), steps, seed, batch, size, halo, out (dir), model {V1Net kwargs},
+lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, label_min, val_batches, save_every, log_every, resume.
+Optimizer and loop follow the preprint trainer (Lion, StepLR) with the step budget scaled: see RESULT.md of the run.
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .model import V1Net, build_targets
+
+
+def packet_to_batch(q, threshold, device):
+    """Packet of decode_replay.packet() -> (frames [B, 3, H, W], targets [B, 1, S, 6]).
+    Labels: the DECODE/SIMCODE rule (eligible and centre-frame photons >= threshold); x, y in pixels (pixel centre = integer, the
+    simulator's convention, as DECODE's targets), z in um, photons of the centre frame (detected photoelectrons, per frame),
+    bg: the centre-frame background map at the emitter's pixel."""
+    b, _, h, w = q.frames.shape
+    t = q.targets                                             # photons, x, y, z (nm)
+    keep = t[:, 0] >= threshold
+    t, fov = t[keep], q.fov[keep]
+    assert len(t) == len(q.labels)
+    s = max(1, int(np.bincount(fov, minlength=b).max(initial=0)))
+    arr = np.zeros((b, s, 6), np.float32)
+    fill = np.zeros(b, int)
+    for row, f in zip(t, fov):
+        i = fill[f]; fill[f] += 1
+        xi, yi = int(np.clip(round(row[1]), 0, w-1)), int(np.clip(round(row[2]), 0, h-1))
+        arr[f, i] = (1, row[1], row[2], row[3]/1000., q.bg[f, yi, xi], row[0])
+    a = torch.from_numpy(arr).to(device)
+    return (torch.from_numpy(q.frames).float().to(device),
+            build_targets(a[..., 0], a[..., 1:4], a[..., 4], a[..., 5]))
+
+
+def lr_at(step, cfg):
+    base = cfg['lr']*cfg['decay_gamma']**(step//cfg['decay_every'])
+    w = cfg['warmup']
+    return base*(0.01 + 0.99*step/w) if step < w else base
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--config', type=Path, required=True)
+    ap.add_argument('--steps', type=int, help='override (smoke runs)')
+    ap.add_argument('--out', type=Path, help='override')
+    a = ap.parse_args(argv)
+    cfg = dict(seed=20261122, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
+               count_loss_weight=0.01, label_min=100., val_batches=8, save_every=10000, log_every=1000, model={}, resume=True)
+    cfg.update(json.loads(a.config.read_text()))
+    if a.steps: cfg['steps'] = a.steps
+    if a.out: cfg['out'] = str(a.out)
+    out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
+    from examples.baselines.decode_replay import Live, packet
+    live = Live(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+    valid = Live(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+    dev = 'cuda'
+    vb = [packet_to_batch(packet(v, cfg['label_min']), cfg['label_min'], dev)
+          for v in valid.packets(cfg['val_batches'], seed=valid.generator_seed)]
+    net = V1Net(**cfg['model']).to(dev)
+    loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight']).to(dev)
+    from lion_pytorch import Lion
+    opt = Lion(net.parameters(), lr=cfg['lr'], weight_decay=cfg['weight_decay'])
+    start = 0
+    ck = out/'last.ckpt'
+    if cfg['resume'] and ck.exists():
+        s = torch.load(ck, map_location=dev)
+        net.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
+        print('resumed at step', start, flush=True)
+    torch.manual_seed(cfg['seed'] + 1000*start)               # the stream starts at its own seed (and a fresh one after a resume)
+    (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
+
+    def validate():
+        net.eval()
+        with torch.no_grad():
+            v = float(np.mean([float(loss_fn(net(f), t)) for f, t in vb]))
+        net.train()
+        return v
+
+    log = open(out/'train.log', 'a')
+    def emit(d):
+        s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
+    emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()), config=cfg))
+    net.train()
+    t0, run = time.time(), []
+    stream = live.packets(cfg['steps'] - start, seed=cfg['seed'] + 1000*start)
+    for step, q in enumerate(stream, start):
+        for g in opt.param_groups: g['lr'] = lr_at(step, cfg)
+        f, t = packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], dev)
+        loss = loss_fn(net(f), t)
+        if not torch.isfinite(loss):
+            raise ValueError(f'non-finite loss at step {step}')
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        run.append(float(loss))
+        if (step + 1) % cfg['log_every'] == 0:
+            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(), lr=opt.param_groups[0]['lr'],
+                      s_per_step=(time.time() - t0)/len(run)))
+            run, t0 = [], time.time()
+        if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
+            torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
+            ck.with_suffix('.tmp').replace(ck)
+            torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
+    torch.save(net.state_dict(), out/'v1net.pt')
+    (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame')))
+
+
+if __name__ == '__main__':
+    main()
