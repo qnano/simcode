@@ -17,7 +17,8 @@ W = 6
 
 
 class Sim6:
-    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', illum=False, pert_model='real'):
+    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', illum=False, pert_model='real', label_min=None):
+        """label_min: window-photon cut of the labels (None: the SimLive rule, 60)"""
         from examples.baselines.decode_replay import SimLive
         self.live = SimLive(args_json, seed, batch, size=size, halo=halo)
         self.illum, self.pert_model = illum, pert_model
@@ -25,7 +26,7 @@ class Sim6:
         if illum:
             self._illum_source(args_json)
         self.halo, self.size, self.batch, self.seed, self.device = self.live.halo, self.live.size, self.live.batch, seed, device
-        self.min_on, self.min_phot = self.live.min_on, self.live.label_min
+        self.min_on, self.min_phot = self.live.min_on, self.live.label_min if label_min is None else float(label_min)
         self.label_min = self.min_phot
 
     def _illum_source(self, args_json):

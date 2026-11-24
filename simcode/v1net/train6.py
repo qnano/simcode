@@ -7,7 +7,8 @@ stage: 'base' (V1Net, window 6: p, x, y, z, bg, total N) | 'int' (V1NetI: + the 
 the per-frame illumination pattern (true pattern + estimation error, generic patterns, as the pass-2 training of the SIMCODE emitters; pert_model),
 zero-initialised from the stage-2 V1NetI 'init', base frozen),
 calib (PSF zip for the CRLB scalars), init (state_dict .pt: for 'int' a stage-1 V1Net .pt (base init) or a V1NetI .pt), freeze_base (stage 'int': base frozen, BN eval),
-lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, val_batches, save_every, log_every, resume.
+lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, val_batches, save_every, log_every, resume,
+label_min (window-photon cut of the labels, train and validation; default null = the SimLive rule, 60 photons).
 """
 import argparse
 import json
@@ -38,15 +39,15 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
-               init=None, freeze_base=False, tb_image_every=5000, tb_crlb_every=10000)
+               init=None, freeze_base=False, tb_image_every=5000, tb_crlb_every=10000, label_min=None)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')
-    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'))
-    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'))
+    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'])
+    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'])
     call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
     dev = 'cuda'
     vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
