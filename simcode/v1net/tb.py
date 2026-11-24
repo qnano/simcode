@@ -1,5 +1,6 @@
 """TensorBoard logging of the v1net trainers (<run dir>/tb/): train loss (every 100 steps), validation loss and the xyz precision / per-frame
-intensity error of the validation set (every log interval), validation crops with GT and estimates (every 5000 steps)."""
+intensity error of the validation set (every log interval), per-frame intensity error / CRLB per photon bin and the
+intensity z-scores (int_crlb/, every tb_crlb_every steps), validation crops with GT and estimates (every 5000 steps)."""
 import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
@@ -59,17 +60,63 @@ def gt_crlb(lab, calib, z_range=(0., 0.7), device='cuda'):
     return torch.cat([crlb(psf, th[i:i + 8192]) for i in range(0, len(th), 8192)]).cpu().numpy()[:, :4]
 
 
+NI_BINS = [(0, 100), (100, 300), (300, 1000), (1000, 1e9)]   # per-frame label photons N_i for the per-frame intensity / CRLB panel
+
+
+def ni_crlb_from_psf(g, n_i, bg, var=0., mass=1.):
+    """CRLB (standard deviation) of the photon count of ONE frame at known position and known background: the PSF image g [n, P, P]
+    (model normalisation: the frame's model photons n_model put n_model * g into the pixels), the label photons n_i [n] of the frame in
+    units where the label = mass x the model photons (mass [n]: the PSF mass on the render support for 'detected' labels, 1 for 'model'
+    labels), per-pixel background bg [n] (uniform over the ROI) and read-noise variance var (e^2). Expected image
+    mu_k = (n_i / mass) g_k + bg; Fisher information I = sum_k (g_k / mass)^2 / (mu_k + var); CRLB = 1 / sqrt(I). -> [n]."""
+    n_i, bg = torch.as_tensor(n_i, dtype=g.dtype, device=g.device), torch.as_tensor(bg, dtype=g.dtype, device=g.device)
+    mass = torch.as_tensor(mass, dtype=g.dtype, device=g.device).expand_as(n_i)
+    var = torch.as_tensor(var, dtype=g.dtype, device=g.device).expand_as(n_i)
+    q = g.flatten(1)/mass[:, None]
+    mu = (n_i[:, None]*q + bg[:, None]).clamp_min(1e-9)
+    return 1./torch.sqrt((q**2/(mu + var[:, None])).sum(1))
+
+
+def gt_ni_crlb(lab, calib, roisize=41, z_range=(0., 0.7), device='cuda'):
+    """Per-frame intensity CRLB [n, 6] of every GT emitter (ni_crlb_from_psf): the scene's PSF (calib_psf of the calibration, roisize 41 =
+    the simulator's render support, mean over the pattern angles) at the emitter's sub-pixel position / height, the frame's label photons
+    N_i, the frame's background at the emitter's pixel (lab['bgi']), the read-noise variance there (lab['rn2']); 'detected' labels:
+    mass = lab['psf_sum'] of the frame (the label units), else 1. Isolated emitter (neighbours ignored), x, y, z, bg known, Poisson +
+    Gaussian read noise (variance mu + rn^2), gain errors / ADU rounding ignored."""
+    from simcode import psf as spsf
+    psf = spsf.calib_psf(calib, roisize, device=device, z_range=z_range)
+    pos = torch.stack([lab['x'] - lab['x'].round(), lab['y'] - lab['y'].round(), lab['z']], 1).float().to(device)
+    w = lab['Ni'].shape[1]
+    out = []
+    for i in range(0, len(pos), 4096):
+        g = psf.render(pos[i:i + 4096]).float()
+        sl = slice(i, i + 4096)
+        rn2 = lab['rn2'][sl].float() if 'rn2' in lab else 0.
+        cols = []
+        for f in range(w):
+            mass = lab['psf_sum'][sl, f].float() if 'psf_sum' in lab else 1.
+            cols.append(ni_crlb_from_psf(g, lab['Ni'][sl, f].float(), lab['bgi'][sl, f].float(), rn2, mass))
+        out.append(torch.stack(cols, 1))
+    return (torch.cat(out) if out else torch.zeros(0, w)).cpu().numpy()
+
+
 class TB:
     def __init__(self, out, start=0, n_base=5, n_int=0, calib=None, labs=None):
         from torch.utils.tensorboard import SummaryWriter
         self.w = SummaryWriter(str(out/'tb'), purge_step=start if start else None)
         self.n_base, self.n_int = n_base, n_int
         self.cr = None
+        self.cr_ni = None
         if calib and labs:
             try:
                 self.cr = [gt_crlb(l, calib) for l in labs]
             except Exception as e:                       # no CRLB for this PSF: the ratio scalars are skipped
                 print('CRLB unavailable, precision/CRLB scalars skipped:', repr(e), flush=True)
+            if n_int:
+                try:
+                    self.cr_ni = [gt_ni_crlb(l, calib) for l in labs]
+                except Exception as e:
+                    print('per-frame intensity CRLB unavailable, int_crlb panel skipped:', repr(e), flush=True)
 
     def train(self, step, loss, lr=None):
         self.w.add_scalar('train/loss', loss, step)
@@ -80,6 +127,7 @@ class TB:
         """outs / labs: per validation batch network output and Sim6.labels. Matched emitters: p >= 0.5, within 1 px / 500 nm z."""
         nt = self.n_base + self.n_int                      # sigma of parameter i at column 1 + nt + i
         err = {k: [] for k in 'xyz'}; zs = {k: [] for k in 'xyz'}; di = []; ratio = []; est_N = []; true_N = []; cr = []
+        zi, ti, cri = [], [], []                           # per-frame intensity z-scores, label N_i, CRLB of N_i (matched emitters)
         ne = ng = nm = 0
         for bi, (out, lab) in enumerate(zip(outs, labs)):
             m = match(out, lab)
@@ -90,7 +138,11 @@ class TB:
                 err[k].append(d); zs[k].append(d/e[:, 1 + nt + i])
             est_N.append(e[:, 1 + 4]); true_N.append(lab['N'].cpu().numpy()[g])
             if self.n_int:
-                di.append(e[:, 1 + self.n_base:1 + nt] - lab['Ni'].cpu().numpy()[g])
+                d = e[:, 1 + self.n_base:1 + nt] - lab['Ni'].cpu().numpy()[g]
+                di.append(d)
+                zi.append(d/e[:, 1 + nt + self.n_base:1 + 2*nt]); ti.append(lab['Ni'].cpu().numpy()[g])
+                if crlb_ratio and self.cr_ni is not None:
+                    cri.append(self.cr_ni[bi][g])
             if crlb_ratio and self.cr is not None:
                 cr.append(self.cr[bi][g])
         c = lambda v: np.concatenate(v) if v else np.zeros(0)
@@ -107,8 +159,13 @@ class TB:
         en, tn = c(est_N), c(true_N)
         w.add_scalar('validation/photon_bias_median_ratio', float(np.median(en/tn)) if nm else float('nan'), step)
         w.add_scalar('validation/photon_rel_rmse', float(np.sqrt(np.mean(((en - tn)/tn)**2))) if nm else float('nan'), step)
+        res = {}
         if self.n_int:
             w.add_scalar('validation/rmse_Ni_photons', r(di), step)
+            if nm:
+                z_ = c(zi); w.add_scalar('validation/zscore_Ni', float(np.std(z_)), step)
+            if cri:
+                res = self.int_crlb(step, c(di), c(zi), c(ti), c(cri))
         if cr:
             crl, tn = c(cr), tn
             for lo, hi in BINS:
@@ -117,7 +174,26 @@ class TB:
                 for i, k in enumerate('xyz'):
                     w.add_scalar(f'crlb_ratio/{k}_N{lo:g}-{hi:g}', float(np.sqrt(np.mean(c(err[k])[sel]**2)/np.mean(crl[sel, i]**2))), step)
         w.flush()
-        return dict(matched=nm, estimates=ne, gt=ng)
+        return dict(matched=nm, estimates=ne, gt=ng, **res)
+
+    def int_crlb(self, step, d, z, t, cr):
+        """Per-frame intensity panel int_crlb/ (every tb_crlb_every steps): per bin of the frame's label photons N_i (NI_BINS), RMSE of N_i,
+        the RMS CRLB (gt_ni_crlb), their ratio (1 = at the bound), mean error / RMS CRLB (bias), z-score std / mean ((N_i est - true) / sigma_i);
+        all-frames ratio and z-score std. d, z, t, cr: [m, 6] matched emitters x frames. Returns the scalars (dict)."""
+        d, z, t, cr = (a.ravel() for a in (d, z, t, cr))
+        w, res = self.w, {}
+        def put(k, v):
+            res[k] = float(v); w.add_scalar('int_crlb/' + k, float(v), step)
+        for lo, hi in NI_BINS:
+            sel = (t >= lo) & (t < hi)
+            if sel.sum() < 20: continue
+            b = f'Ni{lo:g}-{hi:g}' if hi < 1e8 else f'Ni{lo:g}+'
+            rm, crm = np.sqrt(np.mean(d[sel]**2)), np.sqrt(np.mean(cr[sel]**2))
+            put(f'ratio_{b}', rm/crm); put(f'rmse_{b}', rm); put(f'crlb_{b}', crm); put(f'bias_over_crlb_{b}', np.mean(d[sel])/crm)
+            put(f'zscore_std_{b}', np.std(z[sel])); put(f'zscore_mean_{b}', np.mean(z[sel])); put(f'n_{b}', sel.sum())
+        if len(d):
+            put('ratio_all', np.sqrt(np.mean(d**2)/np.mean(cr**2))); put('zscore_std_all', np.std(z))
+        return res
 
     def images(self, step, frames, out, lab, n=4):
         import matplotlib

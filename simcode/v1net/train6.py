@@ -90,12 +90,14 @@ def main(argv=None):
         with torch.no_grad():
             outs = [call(net, f) for f, _ in vb]
             v = float(np.mean([float(loss_fn(o, t)) for o, (_, t) in zip(outs, vb)]))
+            ic = {}
             if step is not None:
-                tb.validation(step, v, outs, vl, crlb_ratio)
+                m = tb.validation(step, v, outs, vl, crlb_ratio)
+                ic = {k: x for k, x in m.items() if k not in ('matched', 'estimates', 'gt')}
                 if images:
                     tb.images(step, vb[0][0][0] if isinstance(vb[0][0], tuple) else vb[0][0], outs[0], vl[0])
         net.train()
-        return v
+        return (v, ic) if step is not None else v
 
     log = open(out/'train.log', 'a')
     def emit(d):
@@ -117,8 +119,9 @@ def main(argv=None):
         if (step + 1) % 100 == 0:
             tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
         if (step + 1) % cfg['log_every'] == 0:
-            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(step + 1, (step + 1) % cfg['tb_image_every'] == 0, (step + 1) % cfg['tb_crlb_every'] == 0), lr=opt.param_groups[0]['lr'],
-                      s_per_step=(time.time() - t0)/len(run)))
+            v, ic = validate(step + 1, (step + 1) % cfg['tb_image_every'] == 0, (step + 1) % cfg['tb_crlb_every'] == 0)
+            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=v, lr=opt.param_groups[0]['lr'],
+                      s_per_step=(time.time() - t0)/len(run), **({'int_crlb': ic} if ic else {})))
             run, t0 = [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))

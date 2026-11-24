@@ -73,8 +73,8 @@ class Sim6:
             yield sc
 
     def labels(self, scene):
-        """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, 6], bg, onf (+ N_model with photon_label 'detected')
-        (tensors on the scene's device)."""
+        """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, 6], bg, onf, bgi [n, 6] (per-frame bg at the pixel),
+        rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, 6] with photon_label 'detected') (tensors on the scene's device)."""
         g, h, mid = scene['gt'], self.halo, self.mid
         sl = slice(mid*W, (mid + 1)*W)
         frames = scene['frames'][:, sl]
@@ -92,8 +92,13 @@ class Sim6:
         xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
         out = dict(fov=fov, x=g['x'][keep] - h, y=g['y'][keep] - h, z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
                    bg=bgmap[fov, yi, xi])
+        # per-frame background at the emitter's pixel [n, 6] and the read-noise variance there [n] (the per-frame intensity CRLB of tb.py)
+        out['bgi'] = scene['bg'][:, sl][fov, :, yi, xi]
+        if scene.get('rn') is not None:
+            out['rn2'] = scene['rn'][fov, 0, yi, xi].float()**2
         if self.photon_label == 'detected':
             out['N_model'] = n_model[keep]
+            out['psf_sum'] = g['psf_sum'][:, sl][keep]          # [n, 6] detected / model photons per frame
         return out
 
     @staticmethod
