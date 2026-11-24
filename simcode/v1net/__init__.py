@@ -15,3 +15,5 @@ from .gmm_loss import GMMLoss
 from .model import V1Net, V1NetLoss, build_targets
 
 __all__ = ['GMMLoss', 'V1Net', 'V1NetLoss', 'build_targets']
+
+# staged training on the SIM scenes (m1809): simcode.v1net.model_i (V1NetI: + the preprint intensity U-Net), simcode.v1net.sim6, simcode.v1net.train6

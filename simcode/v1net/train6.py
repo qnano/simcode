@@ -1,0 +1,121 @@
+"""Staged training of V1Net / V1NetI on the live 6-frame SIM scenes (simcode.v1net.sim6), loop and optimiser as simcode.v1net.train.
+
+python -m simcode.v1net.train6 --config RUN/run.json
+
+Config keys (json): live (args.json of the SIMCODE stage), steps, seed, batch, size, halo, out, model {kwargs},
+stage: 'base' (V1Net, window 6: p, x, y, z, bg, total N) | 'int' (V1NetI: + the preprint intensity U-Net, N_0..N_5 per frame),
+calib (PSF zip for the CRLB scalars), init (state_dict .pt: for 'int' a stage-1 V1Net .pt (base init) or a V1NetI .pt), freeze_base (stage 'int': base frozen, BN eval),
+lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, val_batches, save_every, log_every, resume.
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .model import V1Net
+from .model_i import V1NetI
+from .sim6 import Sim6
+from .train import lr_at
+from .tb import TB
+
+
+def build(cfg, dev='cuda'):
+    if cfg['stage'] == 'base':
+        return V1Net(**cfg['model']).to(dev)
+    return V1NetI(**cfg['model']).to(dev)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--config', type=Path, required=True)
+    ap.add_argument('--steps', type=int, help='override (smoke runs)')
+    ap.add_argument('--out', type=Path, help='override')
+    a = ap.parse_args(argv)
+    cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
+               count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
+               init=None, freeze_base=False, tb_image_every=5000, tb_crlb_every=10000)
+    cfg.update(json.loads(a.config.read_text()))
+    if a.steps: cfg['steps'] = a.steps
+    if a.out: cfg['out'] = str(a.out)
+    out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
+    inten = cfg['stage'] == 'int'
+    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+    dev = 'cuda'
+    vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
+    vb = [Sv.make(sc, inten) for sc in vsc]
+    vl = [Sv.labels(sc) for sc in vsc]
+    del vsc
+    net = build(cfg, dev)
+    if cfg['init'] and not (cfg['resume'] and (out/'last.ckpt').exists()):
+        sd = torch.load(cfg['init'], map_location=dev)
+        sd = sd.get('net', sd)
+        if inten and not any(k.startswith('unet_intensity') for k in sd):
+            print('base init:', net.load_base(sd).missing_keys[:3], '...', flush=True)
+        else:
+            net.load_state_dict(sd)
+    if inten and cfg['freeze_base']:
+        net.freeze_base(True)
+    loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight']).to(dev)
+    from lion_pytorch import Lion
+    opt = Lion([p for p in net.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
+    start = 0
+    ck = out/'last.ckpt'
+    if cfg['resume'] and ck.exists():
+        s = torch.load(ck, map_location=dev)
+        net.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
+        print('resumed at step', start, flush=True)
+    torch.manual_seed(cfg['seed'] + 1000*start)
+    (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
+
+    tb = TB(out, start, n_base=5, n_int=6 if inten else 0, calib=cfg.get('calib'), labs=vl)
+
+    def validate(step=None, images=False, crlb_ratio=False):
+        net.eval()
+        with torch.no_grad():
+            outs = [net(f) for f, _ in vb]
+            v = float(np.mean([float(loss_fn(o, t)) for o, (_, t) in zip(outs, vb)]))
+            if step is not None:
+                tb.validation(step, v, outs, vl, crlb_ratio)
+                if images:
+                    tb.images(step, vb[0][0], outs[0], vl[0])
+        net.train()
+        return v
+
+    log = open(out/'train.log', 'a')
+    def emit(d):
+        s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
+    net.train()
+    emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
+              trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
+    t0, run = time.time(), []
+    for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
+        for g in opt.param_groups: g['lr'] = lr_at(step, cfg)
+        f, t = S.make(sc, inten)
+        loss = loss_fn(net(f), t)
+        if not torch.isfinite(loss):
+            raise ValueError(f'non-finite loss at step {step}')
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        run.append(float(loss.detach()))
+        if (step + 1) % 100 == 0:
+            tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
+        if (step + 1) % cfg['log_every'] == 0:
+            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(step + 1, (step + 1) % cfg['tb_image_every'] == 0, (step + 1) % cfg['tb_crlb_every'] == 0), lr=opt.param_groups[0]['lr'],
+                      s_per_step=(time.time() - t0)/len(run)))
+            run, t0 = [], time.time()
+        if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
+            torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
+            ck.with_suffix('.tmp').replace(ck)
+            torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
+    torch.save(net.state_dict(), out/'v1net.pt')
+    (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], stage=cfg['stage'], steps=cfg['steps'],
+              units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum')))
+
+
+if __name__ == '__main__':
+    main()
