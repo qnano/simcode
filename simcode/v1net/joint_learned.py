@@ -14,14 +14,13 @@ the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTL
   * Weight / background net (full window, conv): inputs = the frames, A's head and projected feature maps, the pass-0 emitter model
     image, the pass-0 weighted residual, b0 -> per-pixel log-weight map(s) m(q) and the bg correction (zero-initialised).
     Learned weights W_t(q) = exp(m(q)) / (mu0_t(q) + rn^2)  (= jfit's last-iteration Poisson weights at m = 0).
-    w_frames 'shared' (default): ONE learned log-weight map per window (all frames; the per-frame part is the Poisson factor), so
-    the learned part cannot act frame by frame on the noise of the frame (a data-dependent per-frame weight / bg map can shrink
-    the per-frame intensities towards the window mean = modulation compression; seen in the first run: fraction slope 0.96 ->
-    0.76 within 500 steps with per-frame maps). 'per_frame': one map per frame. bg_frames 'shared' (default): one correction of
-    A's window bg map, split by f_t: bg_t = (bg_A + q sqrt(bg_A + 1)) f_t; 'per_frame': bg_t = b0_t + q_t sqrt(b0_t + 1).
-    bg_coarse (default 8): q is averaged on cells of bg_coarse px and interpolated bilinearly. A full-resolution q can put an
-    emitter-shaped NEGATIVE bump under an emitter (= + c in every frame) which, with a scale < 1, is linear shrinkage of the
-    per-frame intensities towards their mean (modulation compression; second launch: fraction slope 0.75 at step 1000, scale ~0.9).
+    w_frames 'per_frame' (default): one learned log-weight map per frame; 'shared': one map per window (all frames).
+    bg_frames 'per_frame' (default): bg_t = b0_t + q_t sqrt(b0_t + 1), a learned per-pixel, per-frame map; 'shared': one correction
+    of A's window bg map split by f_t, bg_t = (bg_A + q sqrt(bg_A + 1)) f_t. bg_coarse > 1 (default 1 = off): q averaged on cells of
+    bg_coarse px, interpolated bilinearly.
+    Modulation: the NLL alone rewards shrinking the per-frame intensities towards the window mean (data-dependent weights / bg maps
+    and the scale correction can implement it: fraction slope 0.96 -> 0.75 within 1000 steps, with per-frame maps and also with
+    shared maps + coarse bg); the w_slope loss term (below) holds the fraction slope at 1.
   * Learned solve (differentiable): weighted LS  A u = r, A = Gf^T W Gf, r = Gf^T W (y - bg) per window-frame (Cholesky; the gradient
     flows through torch.linalg.cholesky / cholesky_solve into W and q). Soft nonnegativity: nn_iter re-solves with a quadratic penalty
     nn_rho x A_jj on the intensities that are negative in the previous solve (the active set is not differentiated). solve='nnls'
@@ -112,7 +111,7 @@ class JointLearnedNet(nn.Module):
 
     def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
-                 bf16=True, input_scale=0.01, input_offset=3., w_frames='shared', bg_frames='shared', bg_coarse=8):
+                 bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
