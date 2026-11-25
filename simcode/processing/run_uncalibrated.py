@@ -96,6 +96,9 @@ def build_parser():
                     'v1net_sigma_scale; simcode/v1net/sigma_scale.py), applied to the network sigmas at inference')
     ap.add_argument('--v1net_int', default='', help='json of another per-frame intensity read-out at the V1NetI detections (model.json key '
                     'v1net_int; processing/v1net_alt_front.py: network B, the joint intensity fit, jfit fractions x B total); default the V1NetI head')
+    ap.add_argument('--cov_scale_fit', type=int, default=0, choices=(0, 1), help='pattern stage: fit the covariance scale a of the network '
+                    'intensity covariance together with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2); '
+                    'solve/brightness_noise_fit.estimate_scale; pattern_est.pt cov_scale, used by every solve); 0 = c only (default)')
     ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
     ap.add_argument('--compile_detector', default='off', choices=('auto', 'on', 'off'), help='torch.compile of the detectors')
     return ap
@@ -241,9 +244,11 @@ def main(argv=None):
             # the dataset's brightness noise c on the same clean emitter-windows (pattern_estimation step 6); every solve of the
             # run (pass 1, pass 2) uses it (solve.pattern_cal)
             from simcode.processing.pattern_estimation import estimate_brightness_noise
-            c, binfo = estimate_brightness_noise(a.out, R, clean, P, a.cal, verbose=say)
+            c, binfo = estimate_brightness_noise(a.out, R, clean, P, a.cal, verbose=say, fit_scale=bool(a.cov_scale_fit))
             P['cmult'] = float(c); info['brightness_noise'] = binfo
             RT['pattern'] = dict(load_s=t_load, estimate_s=t_pat, brightness_noise_s=time.time() - t0, cmult=float(c))
+            if a.cov_scale_fit:
+                P['cov_scale'] = float(binfo['cov_scale']); RT['pattern']['cov_scale'] = P['cov_scale']
             atomic_json(f'{a.out}/pattern_est.json', info, indent=1, default=float)
             atomic_torch_save(P, f'{a.out}/pattern_est.pt')
             save_rt(); say(f'pattern estimation {RT["pattern"]["estimate_s"]:.1f}s -> {a.out}/pattern_est.pt')

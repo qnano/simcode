@@ -449,11 +449,13 @@ BN_NMIN_HARD = 300    # fewer: no estimate; c = BN_FALLBACK_C, with a warning
 BN_FALLBACK_C = 0.1   # (the fixed c of the model calibrations before 2026-11-17)
 
 
-def estimate_brightness_noise(out, R, clean, P, cal, nmax=BN_NMAX, n_iter=3, verbose=print):
+def estimate_brightness_noise(out, R, clean, P, cal, nmax=BN_NMAX, n_iter=3, verbose=print, fit_scale=False):
     """step 6: brightness noise c of the run from its clean emitter-windows (indices `clean` into the pass-1 rows R of
     load_pass1_rows, which carry each row's chunk / row; at most nmax, evenly over the movie), the estimated pattern P (with
     its intensity map) and the model's pass-1 solve calibration cal (path or dict, without c): the residual fit of the solve's
-    noise model (brightness_noise_fit.estimate). -> (c, info)"""
+    noise model (brightness_noise_fit.estimate). -> (c, info)
+    fit_scale (2026-11-25): also the covariance scale a of the network intensity covariance (brightness_noise_fit.estimate_scale,
+    Sigma = a^2 Sigma_net + c^2 diag(mu^2)): info['cov_scale'] = a (1.0 with the fallback c); off = exactly the c-only fit."""
     import json, warnings
     from simcode.solve import brightness_noise_fit as BN
     cal = json.load(open(cal)) if isinstance(cal, str) else dict(cal)
@@ -466,12 +468,20 @@ def estimate_brightness_noise(out, R, clean, P, cal, nmax=BN_NMAX, n_iter=3, ver
         msg = (f'brightness noise: only {len(idx)} clean emitter-windows (< {BN_NMIN_HARD}): not estimated, using c {BN_FALLBACK_C:.3f}')
         warnings.warn(msg); verbose('  WARNING ' + msg)
         info.update(c=BN_FALLBACK_C, fallback=True)
+        if fit_scale: info['cov_scale'] = 1.0
         return BN_FALLBACK_C, info
     if len(idx) < BN_NMIN:
         msg = f'brightness noise: only {len(idx)} clean emitter-windows (< {BN_NMIN}): the estimate is noisier'
         warnings.warn(msg); verbose('  WARNING ' + msg)
     by = {int(f0): R['row'][idx[R['chunk'][idx] == f0]] for f0 in np.unique(R['chunk'][idx])}
     rows = BN.chunk_rows(out, P, by)
+    if fit_scale:
+        c, a_, hist, _ = BN.estimate_scale(rows, cal, n_iter=n_iter, log=verbose)
+        q50 = BN.q_table(rows, BN.with_c(cal, c, a_))
+        verbose(f'  brightness noise: c {c:.4f}, covariance scale a {a_:.4f} ({len(idx)} clean emitter-windows); q/dof p50 per photon bin '
+                + ' '.join(f'{lo:g}:{q:.2f}' for lo, q in q50))
+        info.update(c=c, cov_scale=a_, hist=hist, q50_by_photons=q50, rule=rule.replace('Sigma_net + c^2', 'a^2 Sigma_net + c^2'))
+        return c, info
     c, hist, _ = BN.estimate(rows, cal, n_iter=n_iter, log=verbose)
     q50 = BN.q_table(rows, BN.with_c(cal, c))
     verbose(f'  brightness noise: c {c:.4f} ({len(idx)} clean emitter-windows); q/dof p50 per photon bin '

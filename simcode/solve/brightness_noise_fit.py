@@ -24,6 +24,10 @@ were removed: c_a changed neither the same-rows FRC nor the pair precision of re
 simulations (out/model_studies/eval_final.log, ev_real.json), so the noise model is the intensity map + this one c + the full
 Sigma_net, and c is the plain residual fit of that model. (On the networks' intensities it reads lower than the simulator's
 brightness scatter, as the networks shrink part of the fluctuation; the solve uses the noise the residuals show.)
+2026-11-25 (optional, estimate_scale; the pattern stage with --cov_scale_fit 1 / model.json pattern_cov_scale): the covariance scale a of
+the network covariance is fitted together with c, Sigma(a, c) = a^2 Sigma_net + c^2 diag(mu^2), a < 1 allowed (a network whose
+covariance is too large: c >= 0 can only add variance). The same PIT objective over (a, c); the SNR bins (of Sigma_net) separate them:
+low-SNR frames pin a, high-SNR frames / contrasts pin c. Off (estimate) = exactly the c-only fit above.
 The 'q/dof' of the solve uses dof = T + 2 - n_free
 (5 = 6 intensities + 2 prior pseudo-observations - (x, y, B); 3 with the kinetic on/off times)."""
 import numpy as np, torch
@@ -77,10 +81,10 @@ def chunk_rows(d, pattern, rows_of_chunk):
 
 
 # ------------------------------------------------------------------------------------------------------------- solve
-def with_c(cal, c):
-    """the model's solve calibration (without c) + the brightness noise c"""
+def with_c(cal, c, a=None):
+    """the model's solve calibration (without c) + the brightness noise c (+ the covariance scale a, None = none)"""
     from simcode.solve import solve as SV
-    return SV.solve_cal({k: v for k, v in cal.items() if k != SV.BN_KEY}, c)
+    return SV.solve_cal({k: v for k, v in cal.items() if k not in (SV.BN_KEY, SV.CS_KEY)}, c, a)
 
 
 @torch.no_grad()
@@ -112,15 +116,16 @@ def solve_rows(rows, cal, chunk=8192, keep_all=False, fast=True):
     return {k: torch.cat(v) for k, v in acc.items()}
 
 
-def sigma_c(S, c):
-    """Sigma(c) = Sigma_net + c^2 diag(mu^2) of the rows of S"""
+def sigma_c(S, c, a=1.0):
+    """Sigma(c) = Sigma_net + c^2 diag(mu^2) of the rows of S (a != 1: a^2 Sigma_net + c^2 diag(mu^2))"""
     mu = S['mu'].clamp(min=0)
-    return S['Sn'] + torch.diag_embed((c * mu) ** 2) + 1e-6 * torch.eye(T, device=dev)
+    Sn = S['Sn'] if a == 1.0 else (a * a) * S['Sn']
+    return Sn + torch.diag_embed((c * mu) ** 2) + 1e-6 * torch.eye(T, device=dev)
 
 
-def resid_cov(S, c):
+def resid_cov(S, c, a=1.0):
     """V_e = Sigma - J (J^T Sigma^-1 J + P)^-1 J^T"""
-    Sg = sigma_c(S, c)
+    Sg = sigma_c(S, c, a)
     J = S['J']
     Si_J = torch.linalg.solve(Sg, J)
     A = J.transpose(1, 2) @ Si_J
@@ -133,9 +138,9 @@ def wvec(S):
     return torch.where(S['ang'] == 0, 1.0, -1.0)
 
 
-def pit(S, c):
+def pit(S, c, a=1.0):
     """per-frame u [n,T] and contrast u [n]"""
-    V = resid_cov(S, c)
+    V = resid_cov(S, c, a)
     v = V.diagonal(dim1=1, dim2=2).clamp(min=1e-6)
     uF = torch.special.gammainc(torch.full_like(v, 0.5), S['e'] ** 2 / v / 2)
     w = wvec(S)
@@ -160,9 +165,9 @@ def snr_bins(S):
     return lF, eF, lC, eC
 
 
-def bin_medians(S, c, B=None):
+def bin_medians(S, c, B=None, a=1.0):
     lF, eF, lC, eC = B if B is not None else snr_bins(S)
-    uF, uC = pit(S, c)
+    uF, uC = pit(S, c, a)
     rF = []; rC = []
     for i in range(len(eF) - 1):
         m = (lF >= eF[i]) & (lF <= eF[i + 1])
@@ -188,6 +193,51 @@ def fit_c(S, c0, nmax=60000):
         r = minimize(f, [x0], method='Nelder-Mead', options=dict(xatol=1e-3, fatol=1e-8, maxiter=200))
         if best is None or r.fun < best.fun: best = r
     return abs(float(best.x[0])), float(best.fun), B
+
+
+def _subsample(S, nmax):
+    if len(S['e']) > nmax:
+        g = torch.Generator(device='cpu').manual_seed(0)
+        ii = torch.randperm(len(S['e']), generator=g)[:nmax].to(dev)
+        S = {k: (v[ii] if (torch.is_tensor(v) and v.dim() > 0 and len(v) == len(S['e'])) else v) for k, v in S.items()}
+    return S
+
+
+A_BOUNDS = (0.2, 3.0)
+
+
+def fit_ac(S, c0, a0=1.0, nmax=60000):
+    """(a, c) minimising the fit_c objective with Sigma = a^2 Sigma_net + c^2 diag(mu^2) at the fixed solutions of S (S['Sn'] =
+    Sigma_net WITHOUT a scale); multi-start Nelder-Mead on (|c|, log a), a within A_BOUNDS"""
+    S = _subsample(S, nmax)
+    B = snr_bins(S)
+    lo, hi = np.log(A_BOUNDS[0]), np.log(A_BOUNDS[1])
+    def f(x):
+        a = float(np.exp(np.clip(x[1], lo, hi)))
+        rF, rC = bin_medians(S, abs(float(x[0])), B, a)
+        return sum((m - 0.5) ** 2 for _, _, m in rF if np.isfinite(m)) + sum((m - 0.5) ** 2 for _, _, m in rC if np.isfinite(m))
+    best = None
+    for x0 in ((c0, np.log(a0)), (0.05, 0.0), (0.02, np.log(0.8)), (0.1, np.log(0.7)), (0.0, np.log(1.2))):
+        r = minimize(f, list(x0), method='Nelder-Mead', options=dict(xatol=1e-3, fatol=1e-8, maxiter=400))
+        if best is None or r.fun < best.fun: best = r
+    return abs(float(best.x[0])), float(np.exp(np.clip(best.x[1], lo, hi))), float(best.fun), B
+
+
+def estimate_scale(rows, cal0, n_iter=3, c0=0.10, a0=1.0, log=print, fast=True):
+    """fixed-point estimate of (c, a) (cal0 = the model's solve calibration, without c / a); returns c, a, history, the last residual set
+    (its 'Sn' = the network covariance without the scale)"""
+    c = float(c0); a = float(a0); hist = []
+    for it in range(n_iter):
+        S = solve_rows(rows, with_c(cal0, c, a), fast=fast)
+        S['Sn'] = S['Sn'] / (a * a)                       # back to Sigma_net (solve_inputs applied a^2)
+        c_new, a_new, J, B = fit_ac(S, c, a)
+        rF, rC = bin_medians(S, c_new, None, a_new)
+        nfr = int(len(S['e']))
+        hist.append(dict(it=it, c_in=c, a_in=a, c=c_new, a=a_new, J=J, n_rows=nfr, frame_bins=rF, contrast_bins=rC))
+        log(f'  brightness noise + cov scale it {it}: c {c:.3f} -> {c_new:.3f}, a {a:.3f} -> {a_new:.3f} (J {J:.1e}, rows {nfr}) med u frame [SNR]: '
+            + ' '.join(f'{m:.2f}[{x:.0f}]' for x, _, m in rF) + ' | contrast: ' + ' '.join(f'{m:.2f}[{x:.0f}]' for x, _, m in rC))
+        c, a = c_new, a_new
+    return c, a, hist, S
 
 
 def estimate(rows, cal0, n_iter=3, c0=0.10, log=print, fast=True):

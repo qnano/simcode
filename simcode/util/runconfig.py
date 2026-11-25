@@ -46,7 +46,7 @@ FRAME_ORDER = ('blocked: frame f = pattern step f % 6 = orientation (f % 6) // 3
 # arguments of simcode.run that define the results (the others: out, claim, redo, config)
 # (intensity_map: an option 2026-11-19 only, now always on; a record's value is not passed)
 RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb', 'compile_emitter',
-              'emitter_precision', 'phot_scale')
+              'emitter_precision', 'phot_scale', 'cov_scale_fit')
 
 
 def now():

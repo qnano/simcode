@@ -227,20 +227,26 @@ def finish(s, I, Sig, r0, sp):
 
 
 BN_KEY = 'cmult'
+CS_KEY = 'cov_scale'   # (2026-11-25) the covariance scale a of the network intensity covariance: Sigma = a^2 Sigma_net + c^2 diag(mu^2)
 REMOVED_CAL_KEYS = ('cmult', 'cmult_ang')      # a fixed brightness noise in a model's calibration file (removed 2026-11-17)
 
 
-def solve_cal(cal, c):
+def solve_cal(cal, c, a=None):
     """the solve calibration of a dataset: the model's calibration (path or dict: prior_off, box, mix_T) + the brightness noise
     c (cmult: the relative per-frame scatter of the emitter brightness, Sigma = Sigma_net + c^2 diag(mu^2)) of the dataset,
     estimated with its pattern (processing/pattern_estimation.estimate_pattern -> pattern_est.pt 'cmult'; 2026-11-17).
-    A model calibration that still holds a fixed brightness noise is refused (removed 2026-11-17)."""
+    A model calibration that still holds a fixed brightness noise is refused (removed 2026-11-17).
+    a (2026-11-25, optional): the covariance scale of the network intensity covariance, Sigma = a^2 (L L^T + 1e-3 I) + c^2 diag(mu^2),
+    estimated with c by the pattern stage when enabled (model.json pattern_cov_scale; brightness_noise_fit.estimate fit_scale);
+    None = no scale (the key is absent: the calibration and the solve are exactly as before)."""
     import json
     d = json.load(open(cal)) if isinstance(cal, str) else dict(cal)
     old = [k for k in REMOVED_CAL_KEYS if k in d]
     if old: raise ValueError(f'solve calibration {cal if isinstance(cal, str) else ""}: {old} is a fixed brightness noise, removed '
                              '2026-11-17 (c is estimated per dataset with the pattern); delete these keys')
     d[BN_KEY] = float(c)
+    d.pop(CS_KEY, None)
+    if a is not None: d[CS_KEY] = float(a)
     return d
 
 
@@ -254,7 +260,8 @@ def pattern_cal(cal, pattern):
         warnings.warn(f"pattern_est.pt with the per-orientation brightness noise c_a = {float(pattern['cmult_ang']):.3f} (cmult_ang; removed "
                       "2026-11-19): ignored, the solve uses c only (its c was estimated together with c_a; re-run the pattern stage "
                       "for the c of the current estimator)", stacklevel=2)
-    return solve_cal(cal, float(pattern[BN_KEY]))
+    a = pattern.get(CS_KEY)
+    return solve_cal(cal, float(pattern[BN_KEY]), None if a is None else float(a))
 
 
 def brightness_noise(cal):
@@ -268,10 +275,16 @@ def solve_inputs(o, cal, mm=torch.matmul):
     """emitter-network outputs + calibration -> (I [n,T], Sig [n,T,T] = L L^T + 1e-3 (the intensity covariance given the prior
     error), prior position r0 [n,2] (prior_off removed), prior sd sp [n,2] = exp(lsxy), window photons ph [n], Cj [n,T,2]
     (the joint covariance block, EmitterNet)); shared by solve_emitters and solve_fast.solve_emitters_fast. The network's own
-    covariances, no scale factors (the per-photon-bin kap_p / kap_I2 were removed 2026-11-17)."""
+    covariances, no scale factors (the per-photon-bin kap_p / kap_I2 were removed 2026-11-17), except the optional covariance scale a
+    (cal 'cov_scale', 2026-11-25): Sig -> a^2 Sig and the joint block Cj -> a Cj (the intensity rows of the joint Cholesky); absent or
+    1 = unchanged."""
     I = o['I'].float(); L = o['L'].float()
     ph = I.sum(1)
     Sig = mm(L, L.transpose(1, 2)) + 1e-3 * torch.eye(I.shape[1], device=I.device)
     r0 = torch.stack([o['x'], o['y']], 1).float() - torch.tensor(cal['prior_off'], device=I.device, dtype=torch.float32)[None]
     sp = o['lsxy'].float().exp()
-    return I, Sig, r0, sp, ph, o['C'].float()
+    Cj = o['C'].float()
+    a = float(cal.get(CS_KEY, 1.0))
+    if a != 1.0:
+        Sig = (a * a) * Sig; Cj = a * Cj
+    return I, Sig, r0, sp, ph, Cj
