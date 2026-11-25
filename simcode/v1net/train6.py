@@ -24,7 +24,7 @@ import torch
 from .model import V1Net
 from .model_i import V1NetI, V1NetP2
 from .sim6 import Sim6
-from .train import lr_at
+from .train import lr_at, run_tag
 from .tb import TB
 
 
@@ -46,6 +46,8 @@ def main(argv=None):
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
+    from simcode.util.proctitle import set_title
+    set_title(f"v1-{cfg['stage']}", run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')

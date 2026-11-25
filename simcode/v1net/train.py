@@ -45,6 +45,12 @@ def lr_at(step, cfg):
     return base*(0.01 + 0.99*step/w) if step < w else base
 
 
+def run_tag(out):
+    """Short run tag of the process title: the out dir's parent name without the 'v1net_' prefix (e.g. v1net_m1809/int_v4 -> 'm1809')."""
+    n = Path(out).resolve().parent.name
+    return n[len('v1net_'):] if n.startswith('v1net_') else n
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--config', type=Path, required=True)
@@ -56,6 +62,8 @@ def main(argv=None):
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
+    from simcode.util.proctitle import set_title
+    set_title('v1-plain', run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     from examples.baselines.decode_replay import Live, packet
     live = Live(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'])
