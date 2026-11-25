@@ -8,7 +8,8 @@ the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTL
 
   * g_{j,t}: the PSF template at A's position (patch_int.PSFTemplate, detected-photon units, S x S stamp pasted at round(x), round(y),
     clipped to the FOV; 'mean' or 'per_angle' templates), optionally at a learned refined position (refine=True, see below).
-  * bg_t: b0_t = A's window bg map x f_t (the per-frame share of the FOV median levels, as B and jfit) + a learned per-pixel
+  * bg_t: b0_t = A's window bg map x f_t (the per-frame share of the FOV median levels, as B and jfit), or A's own per-frame bg
+    maps for a bg_frames = 6 base (a_bg_frames; forward bg_t0), also the background of pass 0, + a learned per-pixel
     correction (bg_frames, below); P_k the affine per-frame correction of jfit (bg_poly = 3: 1, x, y), fitted.
   * Pass 0 (no gradient): the fixed-weight joint fit (JointIntensityFit, n_irls0 IRLS iterations, Poisson weights, NNLS) -> mu0, I0.
   * Weight / background net (full window, conv): inputs = the frames, A's head and projected feature maps, the pass-0 emitter model
@@ -197,10 +198,11 @@ class JointLearnedNet(nn.Module):
         return torch.stack(out)
 
     # -------------------------------------------------------------- forward
-    def forward(self, frames, head, feat, bgA, det, jf, rn2=0., angle=None, solve='soft', extra=False):
+    def forward(self, frames, head, feat, bgA, det, jf, rn2=0., angle=None, solve='soft', extra=False, bg_t0=None):
         """frames [B, T, H, W] (photons), head / feat: A's maps (patch_int.a_maps), bgA [B, H, W] A's window bg map, det: dict b, x, y, z,
         p, N, sx, sy, sz [n] (A's detections of the joint set), jf: make_fitter(), rn2 read-noise variance map [B, H, W] or scalar,
-        angle [n, T] (per_angle templates). -> dict I [n, T], L [n, T, T], sig [n, T], I_solve, var_solve, vif, scale, bg_t [n, T]
+        angle [n, T] (per_angle templates), bg_t0 [B, T, H, W]: A's per-frame background maps (a bg_frames = T base, a_bg_frames) as
+        the start of the per-frame background instead of bgA x f_t (None: bgA x f_t). -> dict I [n, T], L [n, T, T], sig [n, T], I_solve, var_solve, vif, scale, bg_t [n, T]
         (per-frame bg per pixel at the detection), bgmap [B, T, H, W] (learned map b0 + q, without the affine terms), xyz (refined
         positions) (+ extra: W, mu, Gf ... for fixed-neighbour read-outs of other detections)."""
         Tn, K, eps = self.T, self.K, self.eps
@@ -213,11 +215,12 @@ class JointLearnedNet(nn.Module):
         rn2m = (rn2 if torch.is_tensor(rn2) else torch.tensor(float(rn2), device=dev)).to(dt)
         rn2v = rn2m.reshape(Bn, 1, HW) if rn2m.dim() >= 2 else rn2m
         f = PI.frame_fractions(frames)
-        b0 = (bgA.to(dt)[:, None]*f[:, :, None, None]).reshape(Bn, Tf, HW)
+        b0 = (bgA.to(dt)[:, None]*f[:, :, None, None] if bg_t0 is None else bg_t0.to(dt)).reshape(Bn, Tf, HW)
         Pk = JI.poly_basis(H, W, K, dev, dt)
         # ---- pass 0: fixed-weight joint fit (no gradient)
         with torch.no_grad():
-            o0 = jf.fit(frames, bgA, b, x, y, z, rn2=rn2m, N_init=det['N'], angle=angle, cov=False, cond=False)
+            o0 = jf.fit(frames, bgA, b, x, y, z, rn2=rn2m, N_init=det['N'], angle=angle, cov=False, cond=False,
+                        b0=None if bg_t0 is None else bg_t0.to(dt))
             mu0 = o0['mu'].reshape(Bn, Tf, HW)
             poly0 = torch.einsum('btk,kq->btq', o0['bg_coef'], Pk) if K else torch.zeros_like(mu0)
             model0 = mu0 - b0 - poly0
@@ -239,8 +242,11 @@ class JointLearnedNet(nn.Module):
         if self.bg_frames == 'per_frame':
             bl = b0 + wo[:, self.nw:]*(b0.clamp(min=0) + 1).sqrt()
         else:           # one correction map of the window background, split over the frames by f_t as A's map
-            bA = bgA.to(dt).reshape(Bn, 1, HW)
-            bl = (bA + wo[:, self.nw:]*(bA.clamp(min=0) + 1).sqrt())*f[:, :, None]
+            if bg_t0 is None:
+                bA = bgA.to(dt).reshape(Bn, 1, HW)
+                bl = (bA + wo[:, self.nw:]*(bA.clamp(min=0) + 1).sqrt())*f[:, :, None]
+            else:      # A's per-frame maps: one correction map shared by the frames
+                bl = b0 + wo[:, self.nw:]*(b0.clamp(min=0) + 1).sqrt()
         # ---- optional position refinement (first-order template update, bounded step)
         xyz = torch.stack([x, y, z], 1)
         if self.refine and n:
@@ -393,6 +399,14 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
             if n:
                 loss = loss + w_slope*ls/n
     return loss, parts
+
+
+def a_bg_frames(A, out):
+    """A's per-frame background maps [B, T, H, W] of a bg_frames = T > 1 base (out = patch_int.a_maps' A output; decode_rules.layout:
+    the T maps follow p, mu, sigma), None for a window-bg base (bg_frames 1)."""
+    from .decode_rules import layout
+    n, Tb = layout(out.shape[2])
+    return out[:, 0, 1 + 2*n:1 + 2*n + Tb] if Tb else None
 
 
 def det_dict(r, sel=None):

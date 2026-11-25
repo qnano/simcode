@@ -170,3 +170,32 @@ def test_fraction_slope_bins():
     _, p0 = JL.jsolve_loss(dict(I=I, L=L), Ig, w_slope=10.)
     _, p1 = JL.jsolve_loss(dict(I=I, L=L), Ig, w_slope=10., slope_bins=[0, 600])
     assert abs(p0['slope'] - 1) < 0.1 and abs(p1['slope_600'] - 0.8) < 1e-3 and abs(p1['slope_0'] - 1.2) < 0.02
+
+
+def test_per_frame_bg_start(jf):
+    """A bg_frames = 6 base: its per-frame maps are the bg start (a_bg_frames); with the true per-frame bg (not proportional to the
+    window map: a gradient that changes per frame) the zero-init solve is exact, the window split by f_t is not."""
+    import json
+    from simcode.v1net.model import V1Net
+    yy, xx = torch.meshgrid(torch.arange(H, dtype=torch.float32), torch.arange(W, dtype=torch.float32), indexing='ij')
+    bgt = torch.stack([BG[t] + (0.08*(t - 2.5))*(xx - W/2)/4 for t in range(6)])[None].clamp(min=0.2)     # [1, 6, H, W]
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    fr = fr - BG[None, :, None, None] + bgt
+    C = net(nn_rho=0.)
+    o = C(fr, head, feat, bgt.sum(1), det, jf, rn2=1.0, bg_t0=bgt)
+    assert ((o['I_solve'] - IPAIR).abs() < 0.05).all(), o['I_solve'] - IPAIR
+    o1 = C(fr, head, feat, bgt.sum(1), det, jf, rn2=1.0)
+    assert (o1['I_solve'] - IPAIR).abs().max() > (o['I_solve'] - IPAIR).abs().max()
+    # a_bg_frames: the T maps of a bg_frames 6 V1Net output, None for a window-bg base
+    p = os.path.join(os.path.dirname(BASE), 'v1net.json')
+    if os.path.exists(p):
+        mk = dict(json.load(open(p))['model'])
+        A6 = V1Net(**{**mk, 'bg_frames': 6}).eval()
+        out6, head6, feat6 = PI.a_maps(A6, fr)
+        b6 = JL.a_bg_frames(A6, out6)
+        assert b6.shape == (1, 6, H, W) and torch.allclose(b6.sum(1), out6[:, 0, 4], rtol=1e-5, atol=1e-4)
+        assert head6.shape[1] == 11
+        A1 = V1Net(**mk).eval()
+        assert JL.a_bg_frames(A1, PI.a_maps(A1, fr)[0]) is None
+        o6 = C(fr, head6, feat6, out6[:, 0, 4], det, jf, rn2=1.0, bg_t0=b6)
+        assert torch.isfinite(o6['I']).all()

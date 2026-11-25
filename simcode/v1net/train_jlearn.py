@@ -2,7 +2,8 @@
 
 python -m simcode.v1net.train_jlearn --config RUN/run.json [--steps N --out DIR]
 
-Per step: a batch of live scenes (the base recipe: live args.json, size, label_min, photon_label), A (eval mode, no gradients) -> its
+Per step: a batch of live scenes (the base recipe: live args.json, size, label_min, photon_label), A (eval mode, no gradients; a bg_frames = 6 base also gives
+the per-frame background start, joint_learned.a_bg_frames) -> its
 detections (pipeline default rule 'merge'); the joint set = merged p >= p_joint; ALL of them enter the joint solve of their window.
 Loss targets: the joint-set detections matched to labels (tb.match's Hungarian rule, 1 px / 0.5 um) get the NLL of their true per-frame
 N_i ('detected' photons); unmatched detections (false positives, split duplicates, emitters below the label cut) are emitters of the
@@ -45,10 +46,11 @@ def prepare(S, A, sc, p_joint):
     ie, ig = PI.match_rows(r, lab)
     dev = frames.device
     ang = (sc['steps'][:, sl].long()//3)[det['b'].long()]
+    bg_t0 = JL.a_bg_frames(A, out)                    # A's per-frame bg maps (bg_frames 6 base) or None
     return dict(frames=frames, head=head, feat=feat, bgA=out[:, 0, 4], det=det, ie=torch.as_tensor(ie, device=dev, dtype=torch.long),
                 ig=ig, Ni=lab['Ni'][torch.as_tensor(ig, device=dev, dtype=torch.long)].float(), lab=lab,
                 rn2=(sc['rn'][:, 0].float()**2) if sc.get('rn') is not None else torch.tensor(0., device=dev),
-                bg_true=sc['bg'][:, sl].float(), angle=ang, n_det=len(r['p']), n_gt=len(lab['x']))
+                bg_true=sc['bg'][:, sl].float(), angle=ang, bg_t0=bg_t0, n_det=len(r['p']), n_gt=len(lab['x']))
 
 
 def est_binned(d, e, cr):
@@ -105,7 +107,7 @@ def main(argv=None):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
 
     def run(v):
-        return C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], v['angle'] if per_angle else None)
+        return C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], v['angle'] if per_angle else None, bg_t0=v['bg_t0'])
 
     def validate(step):
         C.eval()

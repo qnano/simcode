@@ -117,7 +117,7 @@ class V1AltFront(V1Front):
         rn2b = rn2[None].expand(frames.shape[0], *rn2.shape)
         # A's raw rows (no sigma rescale) are the model's inputs, as in training
         det = {k: d_raw[k][ih] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
-        o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, solve=self.jsolve_mode, extra=True)
+        o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, solve=self.jsolve_mode, extra=True, bg_t0=self._bg_t0)
         I[ih] = o['I'].float(); L[ih] = o['L'].float(); bg_t[ih] = o['bg_t'].float()
         if len(il):
             Io, vo = self.C.own_readout(o, frames, d['b'][il], d['x'][il], d['y'][il], d['z'][il], self.JFc)
@@ -143,6 +143,7 @@ class V1AltFront(V1Front):
         if self.mode == 'pint':
             I, L, bg_t = self._pint(frames, head, feat, d)
         elif self.mode == 'jsolve':
+            self._bg_t0 = self.JL.a_bg_frames(self.A, out)     # A's per-frame bg maps (bg_frames 6 base) or None
             I, L, bg_t = self._jsolve(frames, head, feat, bgA, d, d_raw, ctx['rn2'])
         else:
             Ij, var, bg_t = self._jfit(frames, bgA, d, d_raw, ctx['rn2'])
