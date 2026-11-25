@@ -37,8 +37,9 @@ class V1NetI(V1Net):
         self.ie_input_features = ie_input_features
         self.param_names = [*self.param_names, *[f'N{i}' for i in range(n_int)]]
         scale = [*self.output_scale[1:1 + n0].tolist(), *[self.output_scale[n0].item()]*n_int]    # intensities scaled like N
+        bg_scale = self.output_scale[1 + 2*n0:].tolist()                                           # bg_frames > 1: the per-frame bg maps
         self.gmm_params = n = n0 + n_int
-        self.output_scale = torch.tensor([1, *scale, *scale], dtype=torch.float32)      # replaces the base buffer (non-persistent)
+        self.output_scale = torch.tensor([1, *scale, *scale, *bg_scale], dtype=torch.float32)      # replaces the base buffer (non-persistent)
         self.eps_features = 1 + n + np.arange(n)
         self.sigmoid_features = [0, *(1 + n + np.arange(n))]
         self.tanh_features = np.arange(1, n + 1)
@@ -55,18 +56,16 @@ class V1NetI(V1Net):
         if freeze_base:
             self.freeze_base(True)
 
-    base_modules = ('unet_shared', 'unet_combiner', 'output_heads_layer_main')
-
     def load_base(self, state_dict):
         """Initialise the base trunk / main head from a V1Net (stage 1) state_dict; the intensity part keeps its own init."""
         r = self.load_state_dict(state_dict, strict=False)
-        assert not r.unexpected_keys and all(k.split('.')[0] not in self.base_modules for k in r.missing_keys), r
+        assert not r.unexpected_keys and all(k.split('.')[0] not in self.present_base_modules() for k in r.missing_keys), r
         return r
 
     def freeze_base(self, on=True):
         """Base frozen: no gradients, BatchNorm in eval mode (also while the module is in train mode)."""
         self._frozen = on
-        for name in self.base_modules:
+        for name in self.present_base_modules():
             for p in getattr(self, name).parameters():
                 p.requires_grad_(not on)
         self.train(self.training)
@@ -74,7 +73,7 @@ class V1NetI(V1Net):
     def train(self, mode=True):
         super().train(mode)
         if self._frozen:
-            for name in self.base_modules:
+            for name in self.present_base_modules():
                 getattr(self, name).eval()
         return self
 
@@ -86,16 +85,19 @@ class V1NetI(V1Net):
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self._frozen):
             shared = self.unet_shared(x)                                       # [b*frames, F, h, w]
             hid = unet_hidden(self.unet_combiner, shared.reshape(b, -1, h, w))
-            main = self.output_heads_layer_main(self.unet_combiner.outc(hid))
+            main = self.head(self.unet_combiner.outc(hid))[:, 0]
         ie = self.ie_outc(hid).reshape(b*frames, self.ie_input_features, h, w)
         ie = self.output_heads_intensities(self.unet_intensity(torch.cat([ie, shared], dim=1)))   # [b*frames, 2, h, w]
         return main[:, None], ie.reshape(b, frames*2, h, w)[:, None]
 
     def forward(self, images):
         main, ie = self.trunk_i(images)
-        n0, w = self.n_base, self.window
-        x = torch.cat([main[:, :, :1 + n0], ie[:, :, ::2], main[:, :, 1 + n0:], ie[:, :, 1::2]], dim=2)    # p, mu, N_i, sigma, sigma N_i
-        return self.to_global_coords(self.apply_output_scaling(x))
+        return self.to_global_coords(self.apply_output_scaling(self.assemble(main, ie)))
+
+    def assemble(self, main, ie):
+        """main head [B, 1, 1 + 2 n0 (+ T bg maps), H, W] + intensity heads -> p, mu, N_i, sigma, sigma N_i (, bg_0 .. bg_{T-1})"""
+        n0 = self.n_base
+        return torch.cat([main[:, :, :1 + n0], ie[:, :, ::2], main[:, :, 1 + n0:1 + 2*n0], ie[:, :, 1::2], main[:, :, 1 + 2*n0:]], dim=2)
 
     def trunk(self, images):
         raise NotImplementedError('use trunk_i')
@@ -134,7 +136,7 @@ class V1NetP2(V1NetI):
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self._frozen):
             shared = self.unet_shared(x)
             hid = unet_hidden(self.unet_combiner, shared.reshape(b, -1, h, w))
-            main = self.output_heads_layer_main(self.unet_combiner.outc(hid))
+            main = self.head(self.unet_combiner.outc(hid))[:, 0]
         ie = self.ie_outc(hid).reshape(b*frames, self.ie_input_features, h, w)
         if illum is None:
             il = torch.zeros(b*frames, self.ILLUM, h, w, device=images.device, dtype=ie.dtype)
@@ -145,9 +147,7 @@ class V1NetP2(V1NetI):
 
     def forward(self, images, illum=None):
         main, ie = self.trunk_i(images, illum)
-        n0 = self.n_base
-        x = torch.cat([main[:, :, :1 + n0], ie[:, :, ::2], main[:, :, 1 + n0:], ie[:, :, 1::2]], dim=2)
-        return self.to_global_coords(self.apply_output_scaling(x))
+        return self.to_global_coords(self.apply_output_scaling(self.assemble(main, ie)))
 
 
 def build_targets_i(active, xyz, bg, photons, intensities):

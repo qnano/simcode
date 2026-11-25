@@ -46,7 +46,7 @@ class V1AltFront(V1Front):
         # the V1NetI's base must be A (frozen base: same detections, positions, bg map)
         sa, sn = self.A.state_dict(), self.net.state_dict()
         for k in sa:
-            if k.split('.')[0] in ('unet_shared', 'unet_combiner', 'output_heads_layer_main'):
+            if k.split('.')[0] in self.A.present_base_modules():
                 if not torch.equal(sa[k].float(), sn[k].float()):
                     raise ValueError(f'v1net_int: base {C["base"]} differs from the V1NetI base at {k}')
         if self.mode in ('pint', 'jfit_pint'):

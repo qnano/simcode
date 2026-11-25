@@ -46,10 +46,11 @@ def a_maps(A, frames):
     b, f, h, w = frames.shape
     x = A.prepare_input(frames).reshape(b*f, 1, h, w)
     feat = A.unet_combiner(A.unet_shared(x).reshape(b, -1, h, w))
-    raw = A.output_heads_layer_main(feat)[:, None]
-    act = A.apply_output_scaling(raw)                       # in place: activations x output_scale
+    raw = A.head(feat)
+    act = A.apply_output_scaling(raw)                       # activations x output_scale
     out = A.to_global_coords(act)
-    head = (act/A.output_scale[None, None, :, None, None])[:, 0]
+    nh = 1 + 2*A.gmm_params                                 # the 11 p / mu / sigma channels (a bg_frames > 1 A: bg mu = window sum, sigma 0)
+    head = (act[:, :, :nh]/A.output_scale[None, None, :nh, None, None])[:, 0]
     return out, head, feat
 
 

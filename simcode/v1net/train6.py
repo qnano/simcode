@@ -13,7 +13,10 @@ default null = lr for all),
 label_min (window-photon cut of the labels, train and validation; default null = the SimLive rule, 60 photons),
 photon_label ('model' default: N / N_i labels = the PSF model's total photons | 'detected': the photons rendered into the image,
 model x the PSF mass on the render support, simcode.v1net.sim6; label_min then cuts the detected window photons, and the TensorBoard
-photon metrics compare with detected photons; the CRLB uses the model photons).
+photon metrics compare with detected photons; the CRLB uses the model photons),
+model.bg_frames (V1Net / V1NetI kwarg, default 1 = one window bg in the GMM; 6 = six per-frame background maps, a separate least-squares
+head, not in the GMM: simcode.v1net.model; targets = the simulator's per-frame bg maps, Sim6.bg_frames), bg_loss_weight (weight of that
+per-frame bg term, default 1; ignored with bg_frames 1); TensorBoard panel bg_frames/ (per-frame bg errors) every log interval.
 """
 import argparse
 import json
@@ -44,12 +47,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
-               init=None, freeze_base=False, base_lr=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model')
+               init=None, freeze_base=False, base_lr=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model',
+               bg_loss_weight=1.)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
     from simcode.util.proctitle import set_title
-    set_title(f"v1-{cfg['stage']}", run_tag(cfg['out']))
+    bgT = int(cfg['model'].get('bg_frames', 1))
+    set_title(f"v1-{cfg['stage']}" + (str(bgT) if bgT > 1 else ''), run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')
@@ -60,8 +65,9 @@ def main(argv=None):
     call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
     dev = 'cuda'
     vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
-    vb = [Sv.make(sc, inten) for sc in vsc]
+    vb = [Sv.make(sc, inten, bgT) for sc in vsc]
     vl = [Sv.labels(sc) for sc in vsc]
+    vang = [Sv.angles(sc) for sc in vsc] if bgT > 1 else None
     del vsc
     net = build(cfg, dev)
     if cfg['init'] and not (cfg['resume'] and (out/'last.ckpt').exists()):
@@ -75,10 +81,10 @@ def main(argv=None):
             net.load_state_dict(sd)
     if inten and cfg['freeze_base']:
         net.freeze_base(True)
-    loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight']).to(dev)
+    loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight'], bg_loss_weight=cfg['bg_loss_weight']).to(dev)
     from lion_pytorch import Lion
     if inten and cfg['base_lr'] is not None:
-        bp = {id(p) for n in net.base_modules for p in getattr(net, n).parameters()}
+        bp = {id(p) for n in net.present_base_modules() for p in getattr(net, n).parameters()}
         groups = [dict(params=[p for p in net.parameters() if p.requires_grad and id(p) not in bp], lr_scale=1.),
                   dict(params=[p for p in net.parameters() if p.requires_grad and id(p) in bp], lr_scale=cfg['base_lr']/cfg['lr'])]
         groups = [g for g in groups if g['params']]
@@ -106,6 +112,10 @@ def main(argv=None):
             if step is not None:
                 m = tb.validation(step, v, outs, vl, crlb_ratio)
                 ic = {k: x for k, x in m.items() if k not in ('matched', 'estimates', 'gt')}
+                if bgT > 1:
+                    bl = [loss_fn.bg_loss(o, t[1]).mean() for o, (_, t) in zip(outs, vb)]
+                    tb.w.add_scalar('validation/loss_bg', float(torch.stack(bl).mean()), step)
+                    ic['bg'] = tb.bg_frames(step, outs, [t[1] for _, t in vb], vang)
                 if images:
                     tb.images(step, vb[0][0][0] if isinstance(vb[0][0], tuple) else vb[0][0], outs[0], vl[0])
         net.train()
@@ -117,10 +127,10 @@ def main(argv=None):
     net.train()
     emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
               trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
-    t0, run = time.time(), []
+    t0, run, run_bg = time.time(), [], []
     for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)*g.get('lr_scale', 1.)
-        f, t = S.make(sc, inten)
+        f, t = S.make(sc, inten, bgT)
         loss = loss_fn(call(net, f), t)
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
@@ -128,20 +138,27 @@ def main(argv=None):
         loss.backward()
         opt.step()
         run.append(float(loss.detach()))
+        if bgT > 1:
+            run_bg.append(loss_fn.last['bg'])
         if (step + 1) % 100 == 0:
             tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
+            if bgT > 1:
+                tb.w.add_scalar('train/loss_bg', float(np.mean(run_bg[-100:])), step + 1)
         if (step + 1) % cfg['log_every'] == 0:
             v, ic = validate(step + 1, (step + 1) % cfg['tb_image_every'] == 0, (step + 1) % cfg['tb_crlb_every'] == 0)
+            bgd = ic.pop('bg', None) if ic else None
             emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=v, lr=opt.param_groups[0]['lr'],
-                      s_per_step=(time.time() - t0)/len(run), **({'int_crlb': ic} if ic else {})))
-            run, t0 = [], time.time()
+                      s_per_step=(time.time() - t0)/len(run), **({'int_crlb': ic} if ic else {}),
+                      **({'train_loss_bg': float(np.mean(run_bg)), 'bg': bgd} if bgT > 1 else {})))
+            run, run_bg, t0 = [], [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
             torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
     torch.save(net.state_dict(), out/'v1net.pt')
     (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], stage=cfg['stage'], steps=cfg['steps'],
-              units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum',
+              units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum'
+                    + (', bg_t per frame (photoelectrons / px / frame)' if bgT > 1 else ''),
               photon_label=cfg['photon_label'])))
 
 

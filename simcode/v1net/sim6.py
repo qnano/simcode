@@ -130,13 +130,29 @@ class Sim6:
         h, w = scene['frames'].shape[-2:]
         return IL.illum_maps(IL.perturb(patt, h, w, 1.0, self.pert_model), h, w)
 
-    def make(self, scene, intensities=False):
-        """-> (frames [B, 6, H, W], targets). targets: base (x, y, z, bg, N) or, with intensities, + N_0..N_5 (build_targets_i)."""
+    def bg_frames(self, scene):
+        """[B, 6, H, W] true per-frame background map of the input window (photoelectrons / px / frame): the simulator's expected
+        background of every frame (AcquisitionSim.background: per-FOV level x per-angle factor x per-frame jitter, + the temporal
+        fluctuation fields in 'fluct' mode), i.e. the background part of the Poisson mean of the rendered frames. Summed over the 6 frames
+        it is the window map of the 'bg' labels."""
+        return scene['bg'][:, self.mid*W:(self.mid + 1)*W].float()
+
+    def angles(self, scene):
+        """[B, 6] pattern angle (step // 3) of every frame of the input window."""
+        return (scene['steps'][:, self.mid*W:(self.mid + 1)*W]//3).long()
+
+    def make(self, scene, intensities=False, bg_frames=1):
+        """-> (frames [B, 6, H, W], targets). targets: base (x, y, z, bg, N) or, with intensities, + N_0..N_5 (build_targets_i);
+        bg_frames > 1 (V1Net(bg_frames=6)): targets = (those GMM targets, the per-frame bg maps [B, 6, H, W], self.bg_frames)."""
         lab = self.labels(scene)
         frames = scene['frames'][:, self.mid*W:(self.mid + 1)*W].float()
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
         if intensities:
             t = build_targets_i(act, xyz, p['bg'], p['N'], p['Ni'])
-            return ((frames, self.illumination(scene)) if self.illum else frames), t
-        return frames, build_targets(act, xyz, p['bg'], p['N'])
+            f = (frames, self.illumination(scene)) if self.illum else frames
+        else:
+            t, f = build_targets(act, xyz, p['bg'], p['N']), frames
+        if bg_frames > 1:
+            t = (t, self.bg_frames(scene))
+        return f, t
