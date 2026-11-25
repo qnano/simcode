@@ -45,6 +45,7 @@ def stamps(tmpl, x, y, z, angle=None):
     cx, cy = torch.round(x.float()).long(), torch.round(y.float()).long()
     off = torch.stack([x.float() - cx.float(), y.float() - cy.float()], 1)
     g = tmpl(off, z, angle)
+    g = torch.where(g > 1e-12, g, torch.zeros_like(g))       # far tails: no float32 denormals (very slow CPU LAPACK / matmul)
     return (g[:, None] if g.dim() == 3 else g), cx, cy
 
 
@@ -184,33 +185,53 @@ class JointIntensityFit:
         if neighbour_fixed is not None:          # hybrid: the model of all OTHER detections at fixed intensities
             fixed_model = torch.zeros(B, Tf, N, device=dev, dtype=dt)
             fixed_model[b, :, slot] = neighbour_fixed.to(dt)
+        if fixed_model is not None:              # weights from the fixed neighbour model (+ the bg coefficients)
+            u[..., :N] = fixed_model
         for it in range(self.n_irls):
-            mu = b0 + (u[..., :, None]*Gf).sum(2)
+            mu = b0 + torch.einsum('btj,btjq->btq', u, Gf)
             w = 1./(mu.clamp(min=self.eps) + rn2m)                          # [B, T, HW]
             Gw = Gf*w[:, :, None]
             A = torch.einsum('btiq,btjq->btij', Gw, Gf)
             r = torch.einsum('btiq,btq->bti', Gw, resid)
-            if fixed_model is not None:         # own intensity only: off-diagonal emitter couplings moved to the right-hand side
-                Aee = A[..., :N, :N]
-                r[..., :N] = r[..., :N] - (Aee*fixed_model[:, :, None, :]).sum(-1) + Aee.diagonal(dim1=-2, dim2=-1)*fixed_model
-                offd = ~torch.eye(N, dtype=torch.bool, device=dev)
-                A[..., :N, :N] = torch.where(offd, torch.zeros_like(Aee), Aee)
+            if fixed_model is not None:
+                # hybrid / independent: (1) the bg coefficients with ALL detections at the fixed model m, (2) each detection's own
+                # intensity alone: I_j = max(0, (r_j - sum_{k != j} A_jk m_k - A_jc c) / A_jj)
+                Aee, Aec, Acc = A[..., :N, :N], A[..., :N, N:], A[..., N:, N:]
+                m = fixed_model
+                if self.K:
+                    rc = r[..., N:] - torch.einsum('btjc,btj->btc', Aec, m)
+                    c = torch.linalg.solve(Acc + 1e-9*torch.eye(self.K, device=dev), rc[..., None])[..., 0]
+                else:
+                    c = torch.zeros(B, Tf, 0, device=dev, dtype=dt)
+                dE = Aee.diagonal(dim1=-2, dim2=-1)
+                rj = r[..., :N] - torch.einsum('btjk,btk->btj', Aee, m) + dE*m - torch.einsum('btjc,btc->btj', Aec, c)
+                Ij = (rj/dE.clamp(min=1e-30)).clamp(min=0)*(1 - pad[..., :N])
+                own = torch.cat([Ij, c], -1)
+                free = torch.cat([Ij > 0, torch.ones_like(c, dtype=torch.bool)], -1).reshape(B*Tf, -1)
+                u = torch.cat([m, c], -1)
+                continue
             A = A*(1 - pad)[..., :, None]*(1 - pad)[..., None, :] + torch.diag_embed(pad)
             r = r*(1 - pad)
             sol, free = nnls(A.reshape(B*Tf, N + self.K, N + self.K), r.reshape(B*Tf, -1), cons, ridge=self.ridge)
             u = sol.reshape(B, Tf, N + self.K)
+        if fixed_model is not None:
+            u_model, u = u, own
         out = dict(I=u[b, :, slot], bg_coef=u[..., N:], free=free.reshape(B, Tf, -1)[b, :, slot])
-        mu = b0 + (u[..., :, None]*Gf).sum(2)
+        mu = b0 + torch.einsum('btj,btjq->btq', u if fixed_model is None else u_model, Gf)
         out['mu'] = mu.reshape(B, Tf, H, W)
         if cov:
             w = 1./(mu.clamp(min=self.eps) + rn2m)
             A = torch.einsum('btiq,btjq->btij', Gf*w[:, :, None], Gf)
-            if fixed_model is not None:
-                A[..., :N, :N] = torch.diag_embed(A[..., :N, :N].diagonal(dim1=-2, dim2=-1))
+            if fixed_model is not None:     # own intensity given the neighbours and the bg: 1 / A_jj
+                out['sig'] = A[..., :N, :N].diagonal(dim1=-2, dim2=-1).clamp(min=1e-30).rsqrt()[b, :, slot]
+                out['vif'] = torch.ones_like(out['sig'])
+                cov = False
+        if cov:
             A = A*(1 - pad)[..., :, None]*(1 - pad)[..., None, :] + torch.diag_embed(pad)
             dA = A.diagonal(dim1=-2, dim2=-1)
             A = A + self.ridge*torch.diag_embed(dA)
-            Ai = torch.linalg.inv(A)
+            L, info = torch.linalg.cholesky_ex(A)
+            Ai = torch.cholesky_inverse(L) if not bool((info > 0).any()) else torch.linalg.pinv(A, hermitian=True)
             var = Ai.diagonal(dim1=-2, dim2=-1)
             out['sig'] = var[b, :, slot].clamp(min=0).sqrt()
             out['vif'] = (var*dA)[b, :, slot]

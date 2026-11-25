@@ -92,3 +92,15 @@ def test_position_kappa(jf):
     o = jf.fit(fr, bgA, b, x, y, z, rn2=1.0, N_init=I.sum(1), sxyz=torch.tensor([[0.3, 0.3, 0.1]]))
     assert (o['kappa'] < 0.99).all() and (o['kappa'] > 0.5).all()
     assert (o['sig_pc'] > o['sig']).all()
+
+
+def test_fixed_neighbour_model(jf):
+    """hybrid mode: neighbours fixed at the true intensities -> exact; neighbours at 0 (independent fit) -> biased up."""
+    I = torch.tensor([[500., 200., 300., 100., 400., 250.], [300., 300., 100., 500., 200., 150.]])
+    fr, bgA, b, x, y, z = render(jf, [15.2, 16.4], [16.0, 16.6], [0.3, 0.2], I)
+    o = jf.fit(fr, bgA, b, x, y, z, rn2=1.0, N_init=I.sum(1), neighbour_fixed=I)
+    assert ((o['I'] - I).abs() < 0.05).all(), o['I'] - I
+    oj = jf.fit(fr, bgA, b, x, y, z, rn2=1.0, N_init=I.sum(1))
+    assert (o['sig'] < oj['sig']).all()                          # own-only sigma ignores the split uncertainty
+    o0 = jf.fit(fr, bgA, b, x, y, z, rn2=1.0, N_init=I.sum(1), neighbour_fixed=torch.zeros_like(I))
+    assert (((o0['I'] - I)/I) > 0.05).all()
