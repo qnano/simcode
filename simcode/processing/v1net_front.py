@@ -40,6 +40,13 @@ class V1Front:
         self.rule, self.rule_kw = infer.parse_rule(rule)        # detection rule (simcode.v1net.decode_rules); 'v1' = the previous raw_th + 3 x 3 rule
         assert self.net.window == T
 
+    def intensities(self, frames, d, d_raw, ctx):
+        """hook of the per-frame intensity read-out: frames [B, 6, S, S] (photons) of the batch, d = the rows (window_rows, sigmas
+        rescaled), d_raw = before the sigma rescale, ctx: rn2 = the read-noise variance map of the region. Returns d with Ni [n, 6], sNi
+        (marginal sds) and optionally L [n, 6, 6] (Cholesky of the full covariance; default diag(sNi)) and bg_t [n, 6] (per-frame bg per
+        pixel; default the window bg / 6). V1NetI: its own intensity head (unchanged); processing/v1net_alt_front.py: other read-outs."""
+        return d
+
     @torch.no_grad()
     def run_chunk(self, movie, cal, f0, f1, crop=(5, 5, 110), margin=5, pad=12, batch=16, timing=None, pattern=None):
         """pattern: the estimated pattern (pattern_est.pt dict) of a pass-2 model (stage 'p2'): its per-frame illumination maps are the network's
@@ -64,6 +71,7 @@ class V1Front:
         PF = pattern_frames(pattern, np.arange(l0, l1), X0, Y0, dev) if self.pass2 else None
         zpx = 1e3 / cal.get('px_nm', self.px_nm)             # um -> px of the lateral pixel
         rows = []
+        ctx = dict(rn2=torch.tensor(cal['rn2'][Y0:Y0 + S, X0:X0 + S], device=dev), X0=X0, Y0=Y0)
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]
             t_ = time.time()
@@ -74,7 +82,9 @@ class V1Front:
             else:
                 out = self.net(x)
             d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw)
+            d_raw = d
             if self.sscale is not None: d = self.SS.apply(self.sscale, d)
+            if len(d['b']): d = self.intensities(x, d, d_raw, ctx)
             sync(); timing['net'] = timing.get('net', 0) + time.time() - t_
             b = d['b']
             if len(b) == 0: continue
@@ -90,9 +100,10 @@ class V1Front:
             fabs = ws.float() + tc
             out = central & inside & (fabs >= own0) & (fabs < own1)
             n = len(b); z0 = torch.zeros(n, device=dev)
-            L = torch.diag_embed(d['sNi'])
+            L = d['L'] if d.get('L') is not None else torch.diag_embed(d['sNi'])
+            bgf = d['bg_t'].mean(1) if d.get('bg_t') is not None else d['bg'] / T
             r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=d['z'] * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
-                     phot=I.sum(1), phot_t=I, I=I, sI=d['sNi'].pow(2).sum(1).sqrt(), bg=d['bg'] / T, L=L, C=torch.zeros(n, T, 2, device=dev),
+                     phot=I.sum(1), phot_t=I, I=I, sI=d['sNi'].pow(2).sum(1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
                      out=out, tc=tc, frame=fabs, x_det=gx, y_det=gy, N_net=d['N'], sN_net=d['sN'])
             rows.append({k_: v.float().cpu().numpy() if v.is_floating_point() else v.cpu().numpy() for k_, v in r.items()})
         if not rows:

@@ -94,6 +94,8 @@ def build_parser():
     ap.add_argument('--v1net_pass2_meta', default='')
     ap.add_argument('--v1net_sigma_scale', default='', help='json of the per-photon-bin sigma rescale of a V1NetI model (model.json key '
                     'v1net_sigma_scale; simcode/v1net/sigma_scale.py), applied to the network sigmas at inference')
+    ap.add_argument('--v1net_int', default='', help='json of another per-frame intensity read-out at the V1NetI detections (model.json key '
+                    'v1net_int; processing/v1net_alt_front.py: network B, the joint intensity fit, jfit fractions x B total); default the V1NetI head')
     ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
     ap.add_argument('--compile_detector', default='off', choices=('auto', 'on', 'off'), help='torch.compile of the detectors')
     return ap
@@ -136,7 +138,7 @@ def main(argv=None):
         warnings.warn('--intensity_map 0 is deprecated and ignored: the pattern stage always estimates the per-orientation intensity '
                       'map (2026-11-19)', stacklevel=2)
     from simcode.util.proctitle import set_title; set_title('pipeline')     # recognizable name in nvidia-smi / ps
-    for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta', 'v1net_sigma_scale'):
+    for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta', 'v1net_sigma_scale', 'v1net_int'):
         setattr(a, k, config.resolve(getattr(a, k)))
     if not a.phot_scale:
         from simcode.processing.v1net_front import V1_PHOT_RATIO
@@ -178,8 +180,14 @@ def main(argv=None):
         t0 = time.time()
         if a.v1net:
             from simcode.processing.v1net_front import V1Front
-            p1 = V1Front(a.v1net, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
+            if a.v1net_int:
+                from simcode.processing.v1net_alt_front import V1AltFront
+                p1 = V1AltFront(a.v1net, a.v1net_int, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
+                say(f'pass1: per-frame intensities from {a.v1net_int}: {json.dumps(p1.cfg)}')
+            else:
+                p1 = V1Front(a.v1net, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
             RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default', sigma_scale=a.v1net_sigma_scale or None,
+                                        intensities=(p1.cfg if a.v1net_int else 'v1net head'),
                                         photons='detected photons (photoelectrons in the image), phot_scale %.3f of model photons' % a.phot_scale)
             RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
         else:
@@ -205,6 +213,7 @@ def main(argv=None):
             U.save(f0, **R, X0=info['X0'], Y0=info['Y0'], S=info['S'], own=np.array(info['own']),
                    loaded=np.array(info['loaded']), crop=np.array(crop))
             U.record(f0, dict(tm, n_det=int(len(R['x'])), n_out=int(R['out'].sum()), frames=int(min(f0 + a.chunk, nf) - f0)))
+            if getattr(p1, 'stats', None) is not None: RT['v1net_int_stats'] = dict(p1.stats)
             save_rt('pass1', U)
             say(f'pass1 f0={f0}: {len(R["x"])} detections, {int(R["out"].sum())} localizations; ' +
                 ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
