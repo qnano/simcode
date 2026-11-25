@@ -33,7 +33,8 @@ A V1NetI model (simcode/v1net, the preprint-v1 network: DECODE-like GMM localiza
 is a model folder whose model.json entry has {"v1net": "v1net.pt", "v1net_json": "v1net.json" (default: next to the weights), "v1net_rule": optional
 detection rule of pass 1 (simcode.v1net.decode_rules: a name -- "merge" (default, offset-aware merging), "merge_soft", "merge2", "v1" (the previous
 raw_th + 3 x 3 aggregation rule), "decode" -- or {"rule": name, kwargs...}), "cal_sim": optional
-solve calibration (default v1net.infer.DEFAULT_CAL, written to <out>/cal_v1net.json)}: pass 1 = the network on every 6-frame window
+solve calibration (default v1net.infer.DEFAULT_CAL, written to <out>/cal_v1net.json), "v1net_sigma_scale": optional json of per-photon-bin
+sigma factors (simcode/v1net/sigma_scale.py)}; its photons are detected photons (processing/v1net_front.V1_PHOT_RATIO): pass 1 = the network on every 6-frame window
 (processing/v1net_front.py: N_i -> I, sigma N_i -> L, position prior x, y, sx, sy), then the same pattern estimation and explicit
 pattern solve as for the other models; pass 2 (model.json "v1net_pass2": weights of a stage-3 V1NetP2, "v1net_pass2_json", optional "cal_sim_pass2"): the
 intensity network with the estimated pattern's illumination maps as extra input (same detections and positions, new N_i and sigmas), then the
@@ -113,6 +114,7 @@ def resolve(ap, argv):
     a.v1net = N.get('v1net', ''); a.v1net_meta = N.get('v1net_json', '')
     a.v1net_pass2 = N.get('v1net_pass2', ''); a.v1net_pass2_meta = N.get('v1net_pass2_json', '')
     a.v1net_rule = json.dumps(N['v1net_rule']) if isinstance(N.get('v1net_rule'), dict) else N.get('v1net_rule', '')
+    a.v1net_sigma_scale = N.get('v1net_sigma_scale', '')
     if a.v1net:      # a V1NetI model (simcode/v1net): weights + v1net.json; no detector / emitter networks, one pass; cal_sim optional
         a.detector = a.emitter = a.detector_pass2 = a.emitter_pass2 = ''; a.cal_pass2 = N.get('cal_sim_pass2', '')
         return a, N, N.get('cal_sim') or ''
@@ -128,6 +130,7 @@ def settings_of(a, cal):
     return dict(dataset=a.dataset, movie=os.path.abspath(os.path.expanduser(a.movie)), calib=r(a.calib), out=os.path.abspath(a.out), model=getattr(a, 'model_name', a.model),
                 detector=r(a.detector), emitter=r(a.emitter), cal=r(cal), detector_pass2=r(a.detector_pass2), emitter_pass2=r(a.emitter_pass2),
                 cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta), v1net_pass2=r(getattr(a, 'v1net_pass2', '')), v1net_pass2_meta=r(getattr(a, 'v1net_pass2_meta', '')),
+                v1net_sigma_scale=r(getattr(a, 'v1net_sigma_scale', '')),
                 crop=a.crop, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 compile_emitter=a.compile_emitter, emitter_precision=a.emitter_precision,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
@@ -199,7 +202,7 @@ def main(argv=None):
         cal = os.path.abspath(os.path.join(a.out, 'cal_v1net.json')); atomic_json(cal, DEFAULT_CAL, indent=1)
     S = settings_of(a, cal); FX = fixed_values()
     files = dict(detector=S['detector'], emitter=S['emitter'], cal=S['cal'], detector_pass2=S['detector_pass2'], emitter_pass2=S['emitter_pass2'],
-                 cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'])
+                 cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'], v1net_sigma_scale=S['v1net_sigma_scale'])
     rerun_of = None
     if REC is not None:
         warn = RC.verify(REC, fixed=FX)
@@ -227,7 +230,7 @@ def _stages(a, N, cal, Units, atomic_json):
     if a.v1net:
         common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else []) + (['--v1net_rule', a.v1net_rule] if getattr(a, 'v1net_rule', '') else [])
         common += (['--v1net_pass2', a.v1net_pass2] if a.v1net_pass2 else []) + (['--v1net_pass2_meta', a.v1net_pass2_meta] if a.v1net_pass2_meta else []) \
-            + ['--cal_pass2', a.cal_pass2 or cal]
+            + ['--cal_pass2', a.cal_pass2 or cal] + (['--v1net_sigma_scale', a.v1net_sigma_scale] if getattr(a, 'v1net_sigma_scale', '') else [])
     if a.crop: common += ['--crop', a.crop]
     if a.chunk_list: common += ['--chunk_list', a.chunk_list]
     if a.nframes: common += ['--nframes', str(a.nframes)]
@@ -257,6 +260,8 @@ def _stages(a, N, cal, Units, atomic_json):
     crop = tuple(float(v) for v in a.crop.split(',')) if a.crop else SP.run_crop(a.out)
     from simcode.processing.common import CAND_PMIN
     summ = dict(movie=a.movie, calib=a.calib, model=N['name'], cal_pass1=cal, cal_pass2=a.cal_pass2, cand_pmin=CAND_PMIN,
+                photons=('detected photons (photoelectrons in the image; V1NetI, photon_label detected): the pattern estimation scales min_phot '
+                         'and its photon constants by processing/v1net_front.V1_PHOT_RATIO' if a.v1net else 'model photons (PSF-model total)'),
                 run_config='run_config.json (the complete, resolved settings of this run)')
     wrote = False
     for _ in Units(a.out, 'table', pattern=SP.DEFAULT_TABLE + '.hdf5', claim=a.claim, redo=not a.claim, title=False).todo(['']):

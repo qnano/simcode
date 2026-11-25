@@ -1,0 +1,155 @@
+"""Per-photon-bin rescale of the sigmas of a V1NetI model (2026-11-25), fitted on held-out simulated scenes.
+
+The base network's z uncertainty is too small (rms z-score ~2.3 on the m1809 SIM scenes). A model folder can carry a rescale json
+(model.json key "v1net_sigma_scale"), applied to the network outputs of every detection before the pass-1 rows are formed
+(processing/v1net_front.V1Front):
+  {"bin": "N", "edges": [0, 200, ...] (window photons of the network, detected photons), "sz": [f_0, ...] (one factor per bin),
+   optional "sx" / "sy" / "sNi" (same form), "fit": {...} (how it was fitted), "note": ...}
+Factor of a detection = the factor of its bin (no interpolation). Only the keys present are applied.
+
+Fit (python -m simcode.v1net.sigma_scale --model <v1net.pt> --live <args.json> --out <json>): scenes of simcode.v1net.sim6.Sim6 (the training
+recipe, a seed not used in training, photon_label 'detected'), the pipeline's detection rule (infer.window_rows, default rule, p >= p_min),
+one-to-one matching per window (Hungarian, sqrt((dxy / 250 nm)^2 + (dz / 500 nm)^2) <= 1, as v1net_m1809/scripts/sim_eval6.py), matched
+emitters with true z in [zlo, zhi]; factor per bin = the 68.27 % quantile of |error / sigma| (robust sigma-equivalent of the z-score;
+the rms z-score is reported next to it, before and after, on a second, independent set of scenes)."""
+import json, os
+import numpy as np
+
+KEYS = ('sx', 'sy', 'sz', 'sNi')
+DEFAULT_EDGES = (0, 200, 400, 700, 1000, 1500, 2500, 1e9)
+
+
+def load(spec):
+    if isinstance(spec, dict): return spec
+    return json.load(open(spec))
+
+
+def factors(S, key, n):
+    """factor per detection of key (tensor / array n = the bin variable)"""
+    import torch
+    e = torch.as_tensor(np.asarray(S['edges'], np.float64)[1:-1], dtype=n.dtype, device=n.device)
+    f = torch.as_tensor(np.asarray(S[key], np.float64), dtype=n.dtype, device=n.device)
+    return f[torch.bucketize(n, e, right=True)]
+
+
+def apply(S, d):
+    """d: window_rows dict (tensors) -> d with the sigmas of the keys in S rescaled"""
+    n = d[S.get('bin', 'N')].float()
+    d = dict(d)
+    for k in KEYS:
+        if k in S and d.get(k) is not None:
+            f = factors(S, k, n)
+            d[k] = d[k] * (f[:, None] if d[k].ndim == 2 else f)
+    return d
+
+
+# ---------------------------------------------------------------------------------------------------- fit
+def _collect(net, S6, nb, seed, p_min, dev):
+    import torch
+    from scipy.optimize import linear_sum_assignment
+    from simcode.v1net import infer
+    PX = 108.33
+    E = {k: [] for k in ('N', 'zt', 'Nt', 'ex', 'ey', 'ez', 'sx', 'sy', 'sz', 'eI', 'sI')}
+    nwin = ngt = ndet = 0
+    for sc in S6.scenes(nb, seed=seed):
+        lab = {k: v.cpu().numpy() for k, v in S6.labels(sc).items()}
+        f6 = sc['frames'][:, S6.mid * 6:(S6.mid + 1) * 6].float().to(dev)
+        with torch.no_grad():
+            d = infer.window_rows(net(f6), p_min=p_min)
+        d = {k: v.float().cpu().numpy() if hasattr(v, 'cpu') else v for k, v in d.items()}
+        B = f6.shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
+        for w in range(B):
+            gi = np.nonzero(lab['fov'] == w)[0]; ri = np.nonzero(d['b'] == w)[0]
+            if not len(gi) or not len(ri): continue
+            dxy = np.hypot(lab['x'][gi][:, None] - d['x'][ri][None], lab['y'][gi][:, None] - d['y'][ri][None]) * PX
+            dz = np.abs(lab['z'][gi][:, None] - d['z'][ri][None]) * 1e3
+            c = np.sqrt((dxy / 250.) ** 2 + (dz / 500.) ** 2); c[c > 1] = 1e6
+            a_, b_ = linear_sum_assignment(c); ok = c[a_, b_] < 1e5
+            g, r = gi[a_[ok]], ri[b_[ok]]
+            E['N'].append(d['N'][r]); E['zt'].append(lab['z'][g]); E['Nt'].append(lab['N'][g])
+            E['ex'].append(d['x'][r] - lab['x'][g]); E['ey'].append(d['y'][r] - lab['y'][g]); E['ez'].append(d['z'][r] - lab['z'][g])
+            for k in ('sx', 'sy', 'sz'): E[k].append(d[k][r])
+            E['eI'].append(d['Ni'][r] - lab['Ni'][g]); E['sI'].append(d['sNi'][r])
+    E = {k: np.concatenate(v) for k, v in E.items()}
+    E['_counts'] = dict(windows=nwin, gt=ngt, det=ndet, matched=int(len(E['N'])))
+    return E
+
+
+def _q68(z):
+    return float(np.quantile(np.abs(z), 0.6827)) if len(z) else float('nan')
+
+
+def _stats(E, S, edges, zr):
+    """per bin: n, robust (q68) and rms z-scores of x, y, z, Ni, with the rescale S applied (None = raw)"""
+    m0 = (E['zt'] >= zr[0]) & (E['zt'] <= zr[1])
+    bins = np.clip(np.searchsorted(np.asarray(edges[1:-1]), E['N'], side='right'), 0, len(edges) - 2)
+    out = []
+    for b in range(len(edges) - 1):
+        m = m0 & (bins == b)
+        r = dict(bin=[edges[b], edges[b + 1]], n=int(m.sum()))
+        for nm, e, s in (('x', E['ex'], E['sx']), ('y', E['ey'], E['sy']), ('z', E['ez'], E['sz']), ('Ni', E['eI'], E['sI'])):
+            key = 's' + nm if nm != 'Ni' else 'sNi'
+            f = 1.0 if (S is None or key not in S) else S[key][b]
+            z = (e[m] / (s[m] * f)).ravel()
+            r[f'q68_{nm}'] = _q68(z); r[f'rms_{nm}'] = float(np.sqrt(np.mean(z ** 2))) if len(z) else float('nan')
+        out.append(r)
+    m = m0
+    tot = {}
+    for nm, e, s in (('x', E['ex'], E['sx']), ('y', E['ey'], E['sy']), ('z', E['ez'], E['sz'])):
+        key = 's' + nm
+        f = 1.0 if (S is None or key not in S) else np.asarray(S[key])[bins[m]]
+        z = e[m] / (s[m] * f)
+        tot[f'q68_{nm}'] = _q68(z); tot[f'rms_{nm}'] = float(np.sqrt(np.mean(z ** 2)))
+    return out, tot
+
+
+def main(argv=None):
+    import argparse, torch
+    ap = argparse.ArgumentParser(description='fit the per-photon-bin sigma rescale of a V1NetI model on held-out simulated scenes')
+    ap.add_argument('--model', required=True, help='v1net.pt (v1net.json next to it)')
+    ap.add_argument('--live', required=True, help='args.json of the training scenes (the run config "live")')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--keys', default='sz', help='sigmas to rescale (comma list of sx, sy, sz, sNi); the others are only reported')
+    ap.add_argument('--nb', type=int, default=150, help='batches of 16 windows per set (fit set + an independent check set)')
+    ap.add_argument('--seed', type=int, default=777001, help='scene seed of the fit set (check set: seed + 1); not a training seed')
+    ap.add_argument('--p_min', type=float, default=0.63, help='detections used: p >= p_min (the tables\' selection)')
+    ap.add_argument('--zr', default='0,0.45', help='true-z range of the matched emitters (um)')
+    ap.add_argument('--label_min', type=float, default=150.0)
+    a = ap.parse_args(argv)
+    from simcode.util.proctitle import set_title; set_title('v1-sigscale')
+    from simcode.v1net import infer
+    from simcode.v1net.sim6 import Sim6
+    dev = 'cuda'
+    net, meta = infer.load_model(a.model, None, dev)
+    S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
+    zr = tuple(float(v) for v in a.zr.split(','))
+    edges = list(DEFAULT_EDGES)
+    Ef = _collect(net, S6, a.nb, a.seed, a.p_min, dev)
+    Ec = _collect(net, S6, a.nb, a.seed + 1, a.p_min, dev)
+    raw_f, _ = _stats(Ef, None, edges, zr)
+    keys = [k for k in a.keys.split(',') if k]
+    S = dict(bin='N', edges=edges)
+    for k in keys:
+        nm = k[1:] if k != 'sNi' else 'Ni'
+        f = [r[f'q68_{nm}'] if r['n'] >= 50 else float('nan') for r in raw_f]
+        f = np.asarray(f); good = np.isfinite(f)
+        f = np.interp(np.arange(len(f)), np.nonzero(good)[0], f[good])          # bins with < 50 matches: the neighbouring factor
+        S[k] = [float(v) for v in f]
+    before, tot_b = _stats(Ec, None, edges, zr); after, tot_a = _stats(Ec, S, edges, zr)
+    S['fit'] = dict(model=os.path.abspath(a.model), live=os.path.abspath(a.live), seeds=[a.seed, a.seed + 1], batches=a.nb, p_min=a.p_min,
+                    z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'), counts_fit=Ef['_counts'], counts_check=Ec['_counts'],
+                    rule='factor = 68.27 % quantile of |error / sigma| per bin of the network window photons N (fit set); check set = independent scenes',
+                    check_before=before, check_after=after, check_total_before=tot_b, check_total_after=tot_a)
+    S['note'] = ('per-photon-bin factors of the V1NetI sigmas (simcode/v1net/sigma_scale.py), applied at inference; bin variable N = the network\'s '
+                 'window photons (detected photons); keys applied: ' + ', '.join(keys))
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    json.dump(S, open(a.out, 'w'), indent=1)
+    print('factors', {k: np.round(S[k], 3).tolist() for k in keys})
+    for nm in ('x', 'y', 'z'):
+        print(f'{nm}: z-score (check set) q68 {tot_b["q68_" + nm]:.2f} -> {tot_a["q68_" + nm]:.2f}, rms {tot_b["rms_" + nm]:.2f} -> {tot_a["rms_" + nm]:.2f}')
+    for b, c in zip(before, after):
+        print(b['bin'], b['n'], ' '.join(f'{nm} {b["q68_" + nm]:.2f}/{b["rms_" + nm]:.2f}->{c["q68_" + nm]:.2f}/{c["rms_" + nm]:.2f}' for nm in ('x', 'y', 'z', 'Ni')))
+
+
+if __name__ == '__main__':
+    main()

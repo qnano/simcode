@@ -7,6 +7,10 @@ noise estimate, the explicit pattern solve (position + modulation-enhanced preci
   joint position / intensity covariance), x, y, sx, sy = the network's position (prior; the solve's prior centre), z, sz in px of the
   lateral pixel (the network's um / pixel size), bz = 0, p = the DECODE spatial-integration probability (v1net.infer.aggregate_p),
   bg = the network's window-sum background / 6 (per frame), phot = sum(N_i); extra: N_net, sN_net (the network's own window total).
+Photon convention: a V1NetI trained with photon_label 'detected' gives DETECTED photons (photoelectrons in the image), not the PSF-model
+total of the detector / emitter models (~V1_PHOT_RATIO x); the pattern estimation scales its photon constants accordingly.
+Optional sigma rescale (model.json v1net_sigma_scale, simcode/v1net/sigma_scale.py): per-window-photon-bin factors of sx, sy, sz, sNi fitted
+on held-out simulated scenes, applied to the network outputs before the rows are formed.
 No pass 2 exists for this model type (no pattern-aware network): see processing/run_uncalibrated (the pass-2 files are the pass-1 solve).
 """
 import time
@@ -16,13 +20,19 @@ from simcode.processing.common import region, CAND_PMIN
 T = 6
 V1_CAND_PMIN = 0.2    # v1net candidates stored from this (merged) p: the best merge threshold on dense SIM scenes (v1net_nms) is ~0.2,
                       # below the CAND_PMIN 0.3 of the other model types (unchanged)
+V1_PHOT_RATIO = 0.70   # (2026-11-25) detected / model photons at the paper heights: a V1NetI model (photon_label 'detected') gives the
+                      # photons in the image, the detector / emitter models the PSF-model total; the v4 PSF of 1809/2 collects 0.69-0.72 of it at
+                      # the emitters' heights (papersim gen.json collected_p50 0.69 / 0.72); the pattern estimation's photon constants and min_phot
+                      # are scaled by it (run_uncalibrated --phot_scale)
 RAW_TH = 0.1          # rule 'v1' (DECODE nms): pixels with aggregated p above this are candidates; stored from CAND_PMIN
 
 
 class V1Front:
-    def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False, rule=None):
-        from simcode.v1net import infer
+    def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False, rule=None, sigma_scale=None):
+        """sigma_scale: json path / dict of simcode.v1net.sigma_scale (per-photon-bin factors of the network sigmas), None = none"""
+        from simcode.v1net import infer, sigma_scale as SS
         self.net, self.meta = infer.load_model(weights, meta, dev)
+        self.SS = SS; self.sscale = SS.load(sigma_scale) if sigma_scale else None
         self.pass2 = pass2
         if pass2 != (self.meta.get('stage') == 'p2'):
             raise ValueError(f'{weights}: stage {self.meta.get("stage")!r}; pass {2 if pass2 else 1} needs a stage {"p2" if pass2 else "int"} model')
@@ -64,6 +74,7 @@ class V1Front:
             else:
                 out = self.net(x)
             d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw)
+            if self.sscale is not None: d = self.SS.apply(self.sscale, d)
             sync(); timing['net'] = timing.get('net', 0) + time.time() - t_
             b = d['b']
             if len(b) == 0: continue

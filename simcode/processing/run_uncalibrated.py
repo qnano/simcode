@@ -53,7 +53,12 @@ def build_parser():
     ap.add_argument('--chunk', type=int, default=6000)
     ap.add_argument('--nframes', type=int, default=0)
     ap.add_argument('--nn_min', type=float, default=3.0)
-    ap.add_argument('--min_phot', type=float, default=300.0)
+    ap.add_argument('--min_phot', type=float, default=300.0, help='window-photon cut of the clean emitter-windows of the pattern estimation, in '
+                    'model photons (the PSF-model total of the detector / emitter models); applied as min_phot x the photon scale of the rows '
+                    '(--phot_scale: 1 for those models, V1_PHOT_RATIO for a V1NetI model, whose photons are detected photons)')
+    ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to model photons (the pattern '
+                    'estimation scales its photon constants and --min_phot with it); 0 = auto: 1, or processing/v1net_front.V1_PHOT_RATIO (detected / '
+                    'model photons) with --v1net')
     # deprecated (2026-11-19): the pattern stage always estimates the per-orientation intensity map (pattern_estimation.estimate_relmap);
     # 1 = that, 0 is ignored with a warning
     ap.add_argument('--intensity_map', type=int, default=1, choices=(0, 1))
@@ -87,6 +92,8 @@ def build_parser():
     ap.add_argument('--v1net_pass2', default='', help='weights of the pass-2 model (stage p2: the intensity net with the illumination input) of a V1NetI model; '
                     'without it pass 2 = the pass-1 solve')
     ap.add_argument('--v1net_pass2_meta', default='')
+    ap.add_argument('--v1net_sigma_scale', default='', help='json of the per-photon-bin sigma rescale of a V1NetI model (model.json key '
+                    'v1net_sigma_scale; simcode/v1net/sigma_scale.py), applied to the network sigmas at inference')
     ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
     ap.add_argument('--compile_detector', default='off', choices=('auto', 'on', 'off'), help='torch.compile of the detectors')
     return ap
@@ -129,8 +136,11 @@ def main(argv=None):
         warnings.warn('--intensity_map 0 is deprecated and ignored: the pattern stage always estimates the per-orientation intensity '
                       'map (2026-11-19)', stacklevel=2)
     from simcode.util.proctitle import set_title; set_title('pipeline')     # recognizable name in nvidia-smi / ps
-    for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta'):
+    for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta', 'v1net_sigma_scale'):
         setattr(a, k, config.resolve(getattr(a, k)))
+    if not a.phot_scale:
+        from simcode.processing.v1net_front import V1_PHOT_RATIO
+        a.phot_scale = V1_PHOT_RATIO if a.v1net else 1.0
     a.movie = os.path.abspath(os.path.expanduser(a.movie))
     from simcode.processing.common import load_calib, load_pass1_rows, chunk_read_plan
     from simcode.io.movie import open_movie, Prefetch
@@ -168,8 +178,9 @@ def main(argv=None):
         t0 = time.time()
         if a.v1net:
             from simcode.processing.v1net_front import V1Front
-            p1 = V1Front(a.v1net, a.v1net_meta or None, rule=a.v1net_rule)
-            RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default')
+            p1 = V1Front(a.v1net, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
+            RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default', sigma_scale=a.v1net_sigma_scale or None,
+                                        photons='detected photons (photoelectrons in the image), phot_scale %.3f of model photons' % a.phot_scale)
             RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
         else:
             from simcode.processing.inference_fast import Pass1FrontFast
@@ -213,7 +224,10 @@ def main(argv=None):
             if po is not None: say(f'pattern: prior_off {po} px removed from the pass-1 priors')
             t_load = time.time() - t0
             t0 = time.time()
-            P, info, clean = estimate_pattern(R, movie.shape, nn_min=a.nn_min, min_phot=a.min_phot, verbose=say, clean_rows=True)
+            if a.phot_scale != 1.0: say(f'pattern: rows in a photon convention {a.phot_scale:.3f} x model photons: min_phot {a.min_phot:g} -> '
+                                        f'{a.min_phot * a.phot_scale:g}, photon weight cap / bins scaled alike')
+            P, info, clean = estimate_pattern(R, movie.shape, nn_min=a.nn_min, min_phot=a.min_phot * a.phot_scale, verbose=say, clean_rows=True,
+                                              phot_scale=a.phot_scale)
             t_pat = time.time() - t0; t0 = time.time()
             # the dataset's brightness noise c on the same clean emitter-windows (pattern_estimation step 6); every solve of the
             # run (pass 1, pass 2) uses it (solve.pattern_cal)
@@ -249,7 +263,7 @@ def main(argv=None):
         from simcode.processing.v1net_front import V1Front
         from simcode.processing.inference_fast import run_chunk_pattern_solve_fast
         from simcode.solve.solve import pattern_cal
-        p2 = V1Front(a.v1net_pass2, a.v1net_pass2_meta or None, pass2=True, rule=a.v1net_rule)
+        p2 = V1Front(a.v1net_pass2, a.v1net_pass2_meta or None, pass2=True, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
         pf = f'{a.out}/pattern_est.pt'; Pt = torch.load(pf)
         RT['networks_pass2'] = dict(v1net=a.v1net_pass2, cal=a.cal_pass2 or a.cal)
         scal2 = pattern_cal(a.cal_pass2 or a.cal, Pt)

@@ -171,11 +171,12 @@ def _design(D, sel, K, eps_knots, kf):
     return st, ang, th
 
 
-def fit_steps(D, sel, K, eps_knots, kf):
-    """per-step weighted regression y_s = r_s + U cos th + V sin th -> psi_s, rel_s, amp_s (diluted depth)."""
+def fit_steps(D, sel, K, eps_knots, kf, wcap=4000.0):
+    """per-step weighted regression y_s = r_s + U cos th + V sin th -> psi_s, rel_s, amp_s (diluted depth); row weight =
+    window photons clipped at wcap."""
     st, ang, th = _design(D, sel, K, eps_knots, kf)
     I = D['I'][sel]; yn = I / I.mean(1, keepdims=True)
-    wt = np.clip(D['phot'][sel], 0, 4000)[:, None].repeat(T, 1)
+    wt = np.clip(D['phot'][sel], 0, wcap)[:, None].repeat(T, 1)
     psi = np.zeros(6); rel = np.zeros(6); amp = np.zeros(6)
     for s in range(6):
         m_ = st == s
@@ -320,7 +321,7 @@ def _robust_wls(X, y, w, n_irls=4, huber=2.5, pen=None):
     return c
 
 
-def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOOTH, box=None, verbose=print):
+def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOOTH, box=None, verbose=print, phot_scale=1.0):
     """(2026-11-19) per-orientation intensity map of the pattern: the angle contrast h = (A_0 - A_1) / mean A of the clean
     emitter-windows (A_a = the exact 3-step solve of angle a with the global psi / rel; position-free) as a 2D cubic B-spline
     (simcode/solve/pattern.relmap_design: uniform knots, spacing ~knot_px, relmap_grid) over the box (x0, x1, y0, y1) (movie px;
@@ -342,16 +343,18 @@ def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOO
     checkerboard gain 0.402 -> 0.428 / 0.416 -> 0.437. Maps fitted on the windows below / above the median network z agree
     (correlation 0.997 / 0.993): 2D, no height dependence (the two orientations' TIRF decay lengths differ by < 1 nm).
     One map per orientation (per-step maps have no further held-out gain).
+    phot_scale: photon convention of the rows relative to the one RELMAP_PHB was set for (see estimate_pattern); the bins scale with it.
     Returns (relmap dict for the pattern file, info)."""
+    PHB = tuple(b_ * phot_scale for b_ in RELMAP_PHB)
     w0 = D['w'][sel]; f = w0[:, None] + np.arange(T)[None]; st = f % 6
     A0, _, _ = angle_Z(D['I'][sel], st, psi, rel, 0); A1, _, _ = angle_Z(D['I'][sel], st, psi, rel, 1)
     Am = 0.5 * (A0 + A1); x, y, ph = D['x'][sel], D['y'][sel], D['phot'][sel]
     ok = (Am > 0) & np.isfinite(A0) & np.isfinite(A1)
     h = np.where(ok, (A0 - A1) / np.where(Am > 0, Am, 1.0), 0.0)
     ok &= np.abs(h) < 2
-    pb = np.clip(np.searchsorted(RELMAP_PHB, ph) - 1, 0, len(RELMAP_PHB) - 2)
+    pb = np.clip(np.searchsorted(PHB, ph) - 1, 0, len(PHB) - 2)
     hc = h.copy(); var_b = []; ph_b = []
-    for b in range(len(RELMAP_PHB) - 1):
+    for b in range(len(PHB) - 1):
         m = ok & (pb == b)
         if m.sum() >= 50:
             hc[m] -= np.median(h[m]); var_b.append((1.4826 * np.median(np.abs(hc[m]))) ** 2); ph_b.append(np.median(ph[m]))
@@ -394,24 +397,30 @@ def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOO
     return relmap, info
 
 
-def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False):
+def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0):
     """full estimation from pass-1 rows R (dict of concatenated arrays), steps 1-5 (incl. the per-orientation intensity map
     P['relmap'], estimate_relmap; always on since 2026-11-19). Returns (pattern dict, info) (+ the indices into R of the clean
-    emitter-windows with clean_rows)."""
+    emitter-windows with clean_rows).
+    phot_scale (2026-11-25): photon convention of R['phot'] relative to the model photons (PSF-model total) of the detector / emitter
+    models, for which the photon constants here were set (row weight cap 4000 of fit_steps, depth bins of fit_depth, RELMAP_PHB): they
+    are multiplied by it. 1 = model photons (detector / emitter models); a V1NetI model gives detected photons (photoelectrons in the
+    image), ~0.7 x the model photons at the paper heights (processing/v1net_front.V1_PHOT_RATIO). min_phot is applied as given (the
+    caller scales it)."""
     D = select(R, nn_min=nn_min, min_phot=min_phot)
     verbose(f'pattern estimation: {len(D["w"])} localizations, on-through {D["on"].sum()}, clean (nn >= {nn_min}, '
             f'>= {min_phot:.0f} ph) {D["clean"].sum()}')
     K, kinfo = estimate_k(D, shape, verbose=verbose)
     sel = D['clean']
     nk = int((D['w'].max() + T) // kf) + 2
+    pb = tuple(b_ * phot_scale for b_ in (0, 1000, 2000, 4000)) + (1e9,)
     eps = np.zeros((2, nk)); m = np.array([0.9, 0.9])
     hist = []
     for it in range(n_iter):
-        psi, rel, amp = fit_steps(D, sel, K, eps, kf)
+        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale)
         eps_new, einfo = fit_eps(D, sel, K, psi, rel, m, kf=kf, n_knots=nk, verbose=verbose)
         eps = eps_new - eps_new.mean(1, keepdims=True)                     # total drift (Z is solved without eps)
-        psi, rel, amp = fit_steps(D, sel, K, eps, kf)
-        m, dinfo = fit_depth(D, sel, K, psi, rel, eps, kf, verbose=verbose)
+        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale)
+        m, dinfo = fit_depth(D, sel, K, psi, rel, eps, kf, verbose=verbose, pbins=pb)
         spacing = [float((psi[3 * a + j + 1] - psi[3 * a + j]) % (2 * math.pi)) for a in (0, 1) for j in (0, 1)]
         verbose(f' iter {it}: psi {np.round(psi, 3).tolist()} spacing {np.round(spacing, 3).tolist()} rel {np.round(rel, 3).tolist()} '
                 f'amp(diluted) {np.round(amp, 3).tolist()} depth {np.round(m, 3).tolist()}')
@@ -420,7 +429,7 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     nn_diag = {}
     for nnm in (2.0, 3.0, 4.0, 5.0):
         s_ = D['on'] & (D['nn'] >= nnm) & (D['phot'] >= min_phot)
-        mm, _ = fit_depth(D, s_, K, psi, rel, eps, kf, verbose=lambda *a: None)
+        mm, _ = fit_depth(D, s_, K, psi, rel, eps, kf, verbose=lambda *a: None, pbins=pb)
         nn_diag[str(nnm)] = mm.tolist()
     verbose(f'  depth vs nn_min: {nn_diag}')
     P = dict(k=torch.tensor(K, dtype=torch.float32), phi=torch.tensor(psi, dtype=torch.float32),
@@ -428,8 +437,8 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
              dphi=torch.tensor(eps, dtype=torch.float32), knot_frames=kf,
              note='estimated from pass-1 pattern-free localizations (simcode/processing/pattern_estimation.py)')
     info = dict(k=kinfo, hist=hist, depth=dinfo, depth_vs_nn=nn_diag, eps_se=einfo['se'].tolist(), eps_n=einfo['n'].tolist(),
-                n_clean=int(sel.sum()), n_on=int(D['on'].sum()), n=int(len(D['w'])))
-    P['relmap'], info['relmap'] = estimate_relmap(D, sel, psi, rel, verbose=verbose)
+                n_clean=int(sel.sum()), n_on=int(D['on'].sum()), n=int(len(D['w'])), min_phot=float(min_phot), phot_scale=float(phot_scale))
+    P['relmap'], info['relmap'] = estimate_relmap(D, sel, psi, rel, verbose=verbose, phot_scale=phot_scale)
     if clean_rows: return P, info, np.nonzero(R['out'].astype(bool))[0][sel]
     return P, info
 
