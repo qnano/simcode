@@ -45,7 +45,7 @@ def randomise_weights(C, bg=False):
     with torch.no_grad():
         C.wout.weight.normal_(0, 0.3); C.wout.bias.normal_(0, 0.3)
         if not bg:
-            C.wout.weight[C.T:] = 0; C.wout.bias[C.T:] = 0
+            C.wout.weight[C.nw:] = 0; C.wout.bias[C.nw:] = 0
 
 
 PAIR = ([15.2, 16.4], [16.0, 16.6], [0.3, 0.2])
@@ -77,12 +77,13 @@ def test_zero_init_reproduces_fixed_joint_fit(jf):
 def test_unbiased_noiseless_pair_learned_weights(jf):
     """any learned weights: the joint solve is exact on a noiseless overlapping pair (1.3 px), the matched filter is not."""
     fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
-    C = net(nn_rho=0.)
-    randomise_weights(C)
-    o = C(fr, head, feat, bgA, det, jf, rn2=1.0)
-    assert o['logw'].abs().max() > 0.1                     # the weights are not Poisson
-    assert ((o['I_solve'] - IPAIR).abs() < 0.05).all(), o['I_solve'] - IPAIR
-    assert (o['vif'] > 1.2).all()
+    for wf in ('shared', 'per_frame'):
+        C = net(nn_rho=0., w_frames=wf)
+        randomise_weights(C)
+        o = C(fr, head, feat, bgA, det, jf, rn2=1.0)
+        assert o['logw'].abs().max() > 0.1                     # the weights are not Poisson
+        assert ((o['I_solve'] - IPAIR).abs() < 0.05).all(), o['I_solve'] - IPAIR
+        assert (o['vif'] > 1.2).all()
 
 
 def test_gradients_flow(jf):
@@ -90,7 +91,7 @@ def test_gradients_flow(jf):
     fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
     torch.manual_seed(1)
     noisy = torch.poisson(fr)
-    C = net(dI_mode='full', refine=True).train()
+    C = net(dI_mode='full', refine=True, w_frames='per_frame', bg_frames='per_frame').train()
     randomise_weights(C, bg=True)
     with torch.no_grad():
         C.head.out.weight.normal_(0, 0.01); C.rhead.out.weight.normal_(0, 0.01)
@@ -104,7 +105,7 @@ def test_gradients_flow(jf):
     C.zero_grad()
     o = C(noisy, head, feat, bgA, det, jf, rn2=1.0)
     (o['I_solve'] - IPAIR).pow(2).mean().backward()
-    assert C.wout.weight.grad[:C.T].abs().sum() > 0
+    assert C.wout.weight.grad[:C.nw].abs().sum() > 0
 
 
 def test_own_readout(jf):
@@ -143,3 +144,16 @@ def test_A_frozen_bit_identical(jf):
         assert torch.equal(v, sd0[k]), k
     out1, _, _ = PI.a_maps(A, noisy)
     assert torch.equal(out1, out0)
+
+
+def test_fraction_slope_penalty():
+    """the batch fraction slope is 1 for the truth (and any per-emitter scale), < 1 for shrinkage towards the window mean."""
+    torch.manual_seed(4)
+    Ig = torch.rand(200, 6)*400
+    assert abs(float(JL.fraction_slope_t(Ig*torch.rand(200, 1)*2, Ig)) - 1) < 1e-4
+    shr = 0.7*Ig + 0.3*Ig.mean(1, keepdim=True)
+    assert abs(float(JL.fraction_slope_t(shr, Ig)) - 0.7) < 1e-3
+    I = shr.clone().requires_grad_(True)
+    loss, parts = JL.jsolve_loss(dict(I=I, L=torch.diag_embed(torch.full((200, 6), 20.))), Ig, w_slope=10.)
+    loss.backward()
+    assert I.grad.abs().sum() > 0 and abs(parts['slope'] - 0.7) < 1e-3

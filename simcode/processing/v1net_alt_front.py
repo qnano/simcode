@@ -16,6 +16,12 @@ the per-frame intensities I_t, their covariance L and the per-frame bg of the pa
                total and jfit's fractions assumed): Sigma = Var(N_B) f f^T + N_B^2 Cov(f), Var(N_B) = 1^T Sigma_B 1, Cov(f) = J diag(var_jfit)
                J^T with J_ts = (delta_ts - f_t) / S (delta method, S = sum_t I_jfit,t). Detections with S < s_min photons: B's I and L.
 
+  'jsolve'     model C (simcode.v1net.joint_learned.JointLearnedNet, the joint solve with learned weights): the detections with
+               p >= the model's p_joint jointly (I_t, full 6 x 6 covariance L, per-frame bg_t at the detection); detections below p_joint:
+               their own read-out with the learned weights and all joint-set emitters fixed at the solve (JointLearnedNet.own_readout),
+               L = diag(sandwich sd). Config key "jsolve": the jsolve.pt (jsolve.json next to it); optional "solve": 'soft' (default,
+               as trained) | 'nnls'. 'mean' templates only (the pass-1 front has no per-frame pattern angle).
+
 Config (run_uncalibrated --v1net_int <json>, model.json key v1net_int): {"mode", "base" (A's v1net.pt, = the V1NetI's frozen base: checked),
 "pint" (B's pint.pt, pint.json next to it), "psf" (the calibration of the PSF templates), "jfit": {p_min, bg_poly, n_irls, S, pos_scale, s_min}}.
 """
@@ -34,8 +40,8 @@ class V1AltFront(V1Front):
         from simcode.v1net.train_pint import load_base
         C = json.load(open(int_cfg)) if isinstance(int_cfg, str) else dict(int_cfg)
         self.cfg = C; self.mode = C['mode']; self.PI = PI
-        if self.mode not in ('pint', 'jfit', 'jfit_pint'):
-            raise ValueError(f"v1net_int mode {self.mode!r}: 'pint', 'jfit' or 'jfit_pint'")
+        if self.mode not in ('pint', 'jfit', 'jfit_pint', 'jsolve'):
+            raise ValueError(f"v1net_int mode {self.mode!r}: 'pint', 'jfit', 'jfit_pint' or 'jsolve'")
         self.A, _ = load_base(C['base'], dev)
         # the V1NetI's base must be A (frozen base: same detections, positions, bg map)
         sa, sn = self.A.state_dict(), self.net.state_dict()
@@ -53,6 +59,18 @@ class V1AltFront(V1Front):
             self.J = {**JFIT_DEFAULT, **C.get('jfit', {})}
             self.JF = JI.JointIntensityFit(C['psf'], S=int(self.J['S']), bg_poly=int(self.J['bg_poly']), n_irls=int(self.J['n_irls']), device=dev)
             self.JI = JI
+        if self.mode == 'jsolve':
+            from simcode.v1net import joint_learned as JL
+            M = json.load(open(os.path.join(os.path.dirname(C['jsolve']), 'jsolve.json')))
+            if M.get('psf_template', 'mean') != 'mean':
+                raise ValueError("v1net_int 'jsolve': only 'mean' PSF templates in pass 1")
+            if os.path.abspath(M['base']) != os.path.abspath(C['base']):
+                raise ValueError(f"v1net_int 'jsolve': the model's base {M['base']} is not {C['base']}")
+            self.C = JL.JointLearnedNet(**M['model']).to(dev)
+            self.C.load_state_dict(torch.load(C['jsolve'], map_location=dev)); self.C.eval()
+            self.JFc = self.C.make_fitter(M['calib'], S=self.C.S, bg_poly=self.C.K, n_irls0=self.C.n_irls0, device=dev)
+            self.p_joint = float(C.get('p_joint', M['p_joint'])); self.jsolve_mode = C.get('solve', 'soft')
+            self.JL = JL
         self.stats = dict(n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
 
     # ------------------------------------------------------------------------------------------------ read-outs
@@ -91,6 +109,25 @@ class V1AltFront(V1Front):
             bg_t = bg_t + (coef[d['b']]*Pk[:, cy*W + cx].T[:, None, :]).sum(-1)
         return I, var, bg_t
 
+    def _jsolve(self, frames, head, feat, bgA, d, d_raw, rn2):
+        n = len(d['b']); dev = frames.device
+        hi = d['p'] >= self.p_joint
+        ih = torch.nonzero(hi)[:, 0]; il = torch.nonzero(~hi)[:, 0]
+        I = torch.zeros(n, T, device=dev); L = torch.zeros(n, T, T, device=dev); bg_t = torch.zeros(n, T, device=dev)
+        rn2b = rn2[None].expand(frames.shape[0], *rn2.shape)
+        # A's raw rows (no sigma rescale) are the model's inputs, as in training
+        det = {k: d_raw[k][ih] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
+        o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, solve=self.jsolve_mode, extra=True)
+        I[ih] = o['I'].float(); L[ih] = o['L'].float(); bg_t[ih] = o['bg_t'].float()
+        if len(il):
+            Io, vo = self.C.own_readout(o, frames, d['b'][il], d['x'][il], d['y'][il], d['z'][il], self.JFc)
+            I[il] = Io; L[il] = torch.diag_embed(vo.clamp(min=1e-6).sqrt())
+            Bn, _, H, W = frames.shape
+            cx = torch.round(d['x'][il].float()).long().clamp(0, W - 1); cy = torch.round(d['y'][il].float()).long().clamp(0, H - 1)
+            bg_t[il] = o['bgmap'].reshape(Bn, T, -1)[d['b'][il], :, cy*W + cx].float()     # the learned map (no affine terms)
+        self.stats['n_lowp'] += int(len(il))
+        return I, L, bg_t
+
     @torch.no_grad()
     def intensities(self, frames, d, d_raw, ctx):
         PI = self.PI
@@ -105,6 +142,8 @@ class V1AltFront(V1Front):
         d = dict(d)
         if self.mode == 'pint':
             I, L, bg_t = self._pint(frames, head, feat, d)
+        elif self.mode == 'jsolve':
+            I, L, bg_t = self._jsolve(frames, head, feat, bgA, d, d_raw, ctx['rn2'])
         else:
             Ij, var, bg_t = self._jfit(frames, bgA, d, d_raw, ctx['rn2'])
             if self.mode == 'jfit':

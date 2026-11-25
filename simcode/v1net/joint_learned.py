@@ -8,12 +8,20 @@ the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTL
 
   * g_{j,t}: the PSF template at A's position (patch_int.PSFTemplate, detected-photon units, S x S stamp pasted at round(x), round(y),
     clipped to the FOV; 'mean' or 'per_angle' templates), optionally at a learned refined position (refine=True, see below).
-  * bg_t = b0_t + q_t sqrt(b0_t + 1): b0_t = A's window bg map x f_t (the per-frame share of the FOV median levels, as B and jfit),
-    q_t a learned per-pixel, per-frame correction map; P_k the affine per-frame correction of jfit (bg_poly = 3: 1, x, y), fitted.
+  * bg_t: b0_t = A's window bg map x f_t (the per-frame share of the FOV median levels, as B and jfit) + a learned per-pixel
+    correction (bg_frames, below); P_k the affine per-frame correction of jfit (bg_poly = 3: 1, x, y), fitted.
   * Pass 0 (no gradient): the fixed-weight joint fit (JointIntensityFit, n_irls0 IRLS iterations, Poisson weights, NNLS) -> mu0, I0.
   * Weight / background net (full window, conv): inputs = the frames, A's head and projected feature maps, the pass-0 emitter model
-    image, the pass-0 weighted residual, b0 -> per-pixel, per-frame log-weight maps m_t(q) and the bg correction q_t (zero-initialised).
-    Learned weights W_t(q) = exp(m_t(q)) / (mu0_t(q) + rn^2)  (= jfit's last-iteration Poisson weights at m = 0).
+    image, the pass-0 weighted residual, b0 -> per-pixel log-weight map(s) m(q) and the bg correction (zero-initialised).
+    Learned weights W_t(q) = exp(m(q)) / (mu0_t(q) + rn^2)  (= jfit's last-iteration Poisson weights at m = 0).
+    w_frames 'shared' (default): ONE learned log-weight map per window (all frames; the per-frame part is the Poisson factor), so
+    the learned part cannot act frame by frame on the noise of the frame (a data-dependent per-frame weight / bg map can shrink
+    the per-frame intensities towards the window mean = modulation compression; seen in the first run: fraction slope 0.96 ->
+    0.76 within 500 steps with per-frame maps). 'per_frame': one map per frame. bg_frames 'shared' (default): one correction of
+    A's window bg map, split by f_t: bg_t = (bg_A + q sqrt(bg_A + 1)) f_t; 'per_frame': bg_t = b0_t + q_t sqrt(b0_t + 1).
+    bg_coarse (default 8): q is averaged on cells of bg_coarse px and interpolated bilinearly. A full-resolution q can put an
+    emitter-shaped NEGATIVE bump under an emitter (= + c in every frame) which, with a scale < 1, is linear shrinkage of the
+    per-frame intensities towards their mean (modulation compression; second launch: fraction slope 0.75 at step 1000, scale ~0.9).
   * Learned solve (differentiable): weighted LS  A u = r, A = Gf^T W Gf, r = Gf^T W (y - bg) per window-frame (Cholesky; the gradient
     flows through torch.linalg.cholesky / cholesky_solve into W and q). Soft nonnegativity: nn_iter re-solves with a quadratic penalty
     nn_rho x A_jj on the intensities that are negative in the previous solve (the active set is not differentiated). solve='nnls'
@@ -37,7 +45,8 @@ the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTL
 
 Loss (jsolve_loss): full-covariance Gaussian NLL of the true per-frame detected N_i (patch_int.nll_full) / 6 on the detections matched to
 labels, + w_bg x mean (bg_t - bg_true,t)^2 / (bg_true,t + 1) over all pixels (the learned map, without the fitted affine terms),
-+ w_frac x the squared error of the per-frame fractions (optional). Unmatched / split detections take part in the solve as emitters
++ w_frac x the squared error of the per-frame fractions (optional), + w_slope x (OLS slope of the estimated on the true
+per-frame fractions in the batch - 1)^2 (optional; a shrinking estimator has slope < 1, an unbiased one 1). Unmatched / split detections take part in the solve as emitters
 (they take flux and enter the neighbour model) but have no target.
 """
 import math
@@ -103,8 +112,12 @@ class JointLearnedNet(nn.Module):
 
     def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
-                 bf16=True, input_scale=0.01, input_offset=3.):
+                 bf16=True, input_scale=0.01, input_offset=3., w_frames='shared', bg_frames='shared', bg_coarse=8):
         super().__init__()
+        for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
+            if v_ not in ('shared', 'per_frame'):
+                raise ValueError(f"{k_} {v_!r}: 'shared' or 'per_frame'")
+        self.w_frames, self.bg_frames, self.bg_coarse = w_frames, bg_frames, int(bg_coarse)
         if dI_mode not in ('scale', 'full'):
             raise ValueError(f"dI_mode {dI_mode!r}: 'scale' or 'full'")
         self.T, self.S, self.P, self.K, self.n_irls0 = T, int(S), int(S), int(bg_poly), int(n_irls0)
@@ -120,7 +133,9 @@ class JointLearnedNet(nn.Module):
         # weight / background net (full window)
         self.wcin = nn.Conv2d(nA + 3*T, wch, 3, padding=1)            # + pass-0 model image, weighted residual, b0
         self.wblk = nn.Sequential(*[ResBlock(wch, (1, 2, 4, 1, 2, 1)[i % 6]) for i in range(wblk)])
-        self.wout = nn.Conv2d(wch, 2*T, 1)
+        self.nw = T if w_frames == 'per_frame' else 1
+        self.nq = T if bg_frames == 'per_frame' else 1
+        self.wout = nn.Conv2d(wch, self.nw + self.nq, 1)
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
         # per-emitter head: patches of the A maps + model of the others + weighted residual + g, dx, dy, valid
         cin_e = nA + 2*T + 4
@@ -214,10 +229,18 @@ class JointLearnedNet(nn.Module):
         xw = torch.cat([aI, norm_photons(rs(model0)), rs(wres0), norm_photons(rs(b0))], 1)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
             hw = self.wblk(F.gelu(self.wcin(xw)))
-        wo = self.wout(hw.float()).reshape(Bn, 2*Tf, HW)
-        m = wo[:, :Tf].clamp(-4, 4)
+        wo = self.wout(hw.float())
+        if self.bg_coarse > 1:     # bg correction on a coarse grid (cells of bg_coarse px, bilinear): no emitter-scale structure
+            qc = F.adaptive_avg_pool2d(wo[:, self.nw:], (max(1, round(H/self.bg_coarse)), max(1, round(W/self.bg_coarse))))
+            wo = torch.cat([wo[:, :self.nw], F.interpolate(qc, size=(H, W), mode='bilinear', align_corners=False)], 1)
+        wo = wo.reshape(Bn, self.nw + self.nq, HW)
+        m = wo[:, :self.nw].clamp(-4, 4).expand(Bn, Tf, HW)
         Wt = torch.exp(m)/(mu0.clamp(min=eps) + rn2v)
-        bl = b0 + wo[:, Tf:]*(b0.clamp(min=0) + 1).sqrt()
+        if self.bg_frames == 'per_frame':
+            bl = b0 + wo[:, self.nw:]*(b0.clamp(min=0) + 1).sqrt()
+        else:           # one correction map of the window background, split over the frames by f_t as A's map
+            bA = bgA.to(dt).reshape(Bn, 1, HW)
+            bl = (bA + wo[:, self.nw:]*(bA.clamp(min=0) + 1).sqrt())*f[:, :, None]
         # ---- optional position refinement (first-order template update, bounded step)
         xyz = torch.stack([x, y, z], 1)
         if self.refine and n:
@@ -333,7 +356,16 @@ class JointLearnedNet(nn.Module):
 
 
 # ------------------------------------------------------------------------------------------------ loss
-def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0.):
+def fraction_slope_t(I, Ig, min_frac=0.1):
+    """differentiable OLS slope of the estimated per-frame fractions on the true ones (emitters with est. window sum > min_frac x true)."""
+    Se, St = I.sum(1, keepdim=True), Ig.sum(1, keepdim=True)
+    k = (Se[:, 0] > min_frac*St[:, 0]) & (St[:, 0] > 0)
+    fe, ft = (I[k]/Se[k]).ravel(), (Ig[k]/St[k]).ravel()
+    ftc = ft - ft.mean()
+    return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
+
+
+def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0.):
     """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error) -> loss, parts."""
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     loss = nll.mean()/6
@@ -347,6 +379,9 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0.):
         if bool(k.any()):
             l_f = ((o['I'][k]/Se[k] - Ig[k]/St[k])**2).sum(1).mean()
             loss = loss + w_frac*l_f; parts['frac'] = float(l_f.detach())
+    if w_slope > 0 and len(Ig) > 10:      # conditional unbiasedness of the fractions: OLS slope (est on true) = 1
+        sl = fraction_slope_t(o['I'], Ig)
+        loss = loss + w_slope*(sl - 1)**2; parts['slope'] = float(sl.detach())
     return loss, parts
 
 
