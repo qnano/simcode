@@ -1,0 +1,171 @@
+"""Trainer of PatchIntNet ('pint', network B, simcode.v1net.patch_int) on the frozen V1Net base A, live 6-frame SIM scenes (simcode.v1net.sim6).
+
+python -m simcode.v1net.train_pint --config RUN/run.json [--steps N --out DIR]
+
+Per step: a batch of live scenes (the base recipe: live args.json, size, label_min, photon_label), A (eval mode, no gradients) -> its
+detections (pipeline default rule 'merge', merged p >= p_min_train) -> Hungarian match to the labels (tb.match's rule); B is trained on
+the MATCHED detections only (unmatched detections, i.e. false positives, are skipped: no per-frame target), targets N_i (label photons,
+'detected' units) and the per-frame bg at the emitter pixel. Validation: val_batches fixed held-out batches (seed + 7), matched at p >= 0.5
+(as tb.TB / the bias check); the int_crlb/ panel of stage 2 (RMSE / CRLB, bias / CRLB, z-scores per N_i bin) + fraction slope, NLL.
+
+Config keys: live, seed, batch, size, halo, label_min, photon_label, calib (PSF for the template and the CRLB), base (A's v1net.pt; its
+v1net.json next to it gives the model kwargs), model {PatchIntNet kwargs}, steps, lr, weight_decay, warmup, decay_every, decay_gamma,
+grad_clip, w_bg, p_min_train, val_batches, log_every, save_every, out, resume,
+psf_template ('mean' default: one template, the mean over the pattern angles | 'per_angle': one per frame, the PSF of the frame's
+pattern angle = scene['steps'] // 3; patch_int.PSFTemplate).
+Outputs: out/pint.pt (state dict), out/pint.json (model kwargs, base, calib), last.ckpt, train.log, tb/.
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .model import V1Net
+from .sim6 import Sim6
+from .train import lr_at, run_tag
+from .tb import TB
+from . import patch_int as PI
+
+
+def load_base(path, dev='cuda'):
+    M = json.loads((Path(path).parent/'v1net.json').read_text())
+    A = V1Net(**M['model']).to(dev)
+    A.load_state_dict(torch.load(path, map_location=dev)); A.eval()
+    for p in A.parameters():
+        p.requires_grad_(False)
+    return A, M
+
+
+def prepare(S, A, sc, p_min):
+    """scene -> (frames, A's head / feature maps, matched rows of A's detections, matched labels Ni [n, 6], bgi [n, 6], z, ...)."""
+    lab = S.labels(sc)
+    frames = sc['frames'][:, S.mid*6:(S.mid + 1)*6].float()
+    out, head, feat = PI.a_maps(A, frames)
+    r = PI.a_rows(out, p_min)
+    ie, ig = PI.match_rows(r, lab)
+    ie = torch.as_tensor(ie, device=frames.device, dtype=torch.long); ig = torch.as_tensor(ig, device=frames.device, dtype=torch.long)
+    sel = {k: r[k][ie] for k in ('b', 'x', 'y', 'z', 'bg', 'N', 'p')}
+    sel['angle'] = (sc['steps'][:, S.mid*6:(S.mid + 1)*6].long()//3)[sel['b']]       # pattern angle of every frame ('per_angle' templates)
+    tgt = dict(Ni=lab['Ni'][ig].float(), bgi=lab['bgi'][ig].float(), ig=ig.cpu().numpy(), n_det=len(r['p']), n_gt=len(lab['x']))
+    return frames, head, feat, sel, tgt, lab
+
+
+def fraction_slope(e, t):
+    """OLS slope of the estimated per-frame fractions N_i / sum_i N_i on the true ones (v1net_m*/scripts/compare_bias.py); emitters whose
+    estimated window sum is <= 0.1 x the true one are left out (B's read-out can be ~0 / negative there: the fractions are undefined)."""
+    k = e.sum(1) > 0.1*t.sum(1); e, t = e[k], t[k]
+    fe = e/np.maximum(e.sum(1, keepdims=True), 1e-9); ft = t/np.maximum(t.sum(1, keepdims=True), 1e-9)
+    return float(np.polyfit(ft.ravel(), fe.ravel(), 1)[0]) if len(e) > 10 else float('nan')
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--config', type=Path, required=True)
+    ap.add_argument('--steps', type=int); ap.add_argument('--out', type=Path)
+    a = ap.parse_args(argv)
+    cfg = dict(seed=20261125, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
+               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, p_min_train=0.3, val_batches=16,
+               log_every=500, save_every=5000, resume=True, tb_crlb_every=500,
+               psf_template='mean')
+    cfg.update(json.loads(a.config.read_text()))
+    if a.steps: cfg['steps'] = a.steps
+    if a.out: cfg['out'] = str(a.out)
+    from simcode.util.proctitle import set_title
+    set_title('v1-pint', run_tag(cfg['out']))
+    out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
+    dev = 'cuda'
+    A, MA = load_base(cfg['base'], dev)
+    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
+    B = PI.PatchIntNet(**mk).to(dev)
+    tmpl = PI.PSFTemplate(cfg['calib'], B.P, mode=cfg['psf_template'])
+    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    # validation: fixed batches, A's maps / matched detections at p >= 0.5 precomputed (A frozen)
+    V = [prepare(Sv, A, sc, 0.5) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+    tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v[5] for v in V])
+    opt = torch.optim.AdamW([p for p in B.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
+    start, ck = 0, out/'last.ckpt'
+    if cfg['resume'] and ck.exists():
+        s = torch.load(ck, map_location=dev)
+        B.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
+        print('resumed at step', start, flush=True)
+    if not bool(B.stats_set):
+        B.set_input_stats(V[0][1], V[0][2])
+    (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
+    meta = dict(model=mk, base=cfg['base'], calib=cfg['calib'], psf_template=cfg['psf_template'], patch=B.P, render=PI.RENDER, photon_label=cfg['photon_label'],
+                units='I_t photoelectrons per frame (detected photons), bg_t per frame per pixel')
+    log = open(out/'train.log', 'a')
+
+    def emit(d):
+        s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
+
+    def validate(step):
+        B.eval()
+        D, Z, Tt, CR, E, NL, nm, ne, ng = [], [], [], [], [], [], 0, 0, 0
+        with torch.no_grad():
+            for bi, (frames, head, feat, sel, tgt, lab) in enumerate(V):
+                d = B.gather(B.maps(frames, head, feat), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl, angle=sel['angle'])
+                o = B(d)
+                nll, _ = PI.nll_full(tgt['Ni'], o['I'], o['L'])
+                e, t = o['I'].cpu().numpy(), tgt['Ni'].cpu().numpy()
+                D.append(e - t); Z.append((e - t)/o['sig'].cpu().numpy()); Tt.append(t); E.append(e); NL.append(nll.cpu().numpy())
+                if tb.cr_ni is not None:
+                    CR.append(tb.cr_ni[bi][tgt['ig']])
+                nm += len(t); ne += tgt['n_det']; ng += tgt['n_gt']
+        B.train()
+        c = np.concatenate
+        res = {}
+        if CR:
+            res = tb.int_crlb(step, c(D), c(Z), c(Tt), c(CR))
+        fs = fraction_slope(c(E), c(Tt))
+        tb.w.add_scalar('validation/nll', float(np.mean(c(NL))), step); tb.w.add_scalar('validation/fraction_slope', fs, step)
+        tb.w.add_scalar('validation/rmse_Ni_photons', float(np.sqrt(np.mean(c(D)**2))), step)
+        tb.w.add_scalar('validation/zscore_Ni', float(np.std(c(Z))), step); tb.w.flush()
+        return dict(val_nll=float(np.mean(c(NL))), fraction_slope=fs, matched=nm, recall=nm/max(ng, 1), int_crlb=res)
+
+    B.train()
+    nparam = sum(p.numel() for p in B.parameters())
+    emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
+    t0, run, nem = time.time(), [], []
+    torch.manual_seed(cfg['seed'] + 1000*start)
+    for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
+        for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
+        frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'])
+        if len(tgt['Ni']) < 2:
+            continue
+        o = B(B.gather(B.maps(frames, head, feat), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl, angle=sel['angle']))
+        loss, parts = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], cfg['w_bg'])
+        if not torch.isfinite(loss):
+            raise ValueError(f'non-finite loss at step {step}')
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(B.parameters(), cfg['grad_clip'])
+        opt.step()
+        run.append(float(loss.detach())); nem.append(len(tgt['Ni']))
+        if (step + 1) % 100 == 0:
+            tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
+        if (step + 1) % cfg['log_every'] == 0:
+            emit(dict(step=step + 1, train_loss=float(np.mean(run)), lr=opt.param_groups[0]['lr'], emitters_per_step=float(np.mean(nem)),
+                      grad_norm=float(gn), s_per_step=(time.time() - t0)/len(run), **validate(step + 1)))
+            run, nem, t0 = [], [], time.time()
+        if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
+            torch.save(dict(net=B.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
+            ck.with_suffix('.tmp').replace(ck)
+    torch.save(B.state_dict(), out/'pint.pt')
+    (out/'pint.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+
+
+def load_pint(weights, dev='cuda'):
+    """pint.pt (+ pint.json next to it) -> (A in eval mode, B in eval mode, PSFTemplate, meta)."""
+    M = json.loads((Path(weights).parent/'pint.json').read_text())
+    A, _ = load_base(M['base'], dev)
+    B = PI.PatchIntNet(**M['model']).to(dev)
+    B.load_state_dict(torch.load(weights, map_location=dev)); B.eval()
+    return A, B, PI.PSFTemplate(M['calib'], B.P, mode=M.get('psf_template', 'mean')), M
+
+
+if __name__ == '__main__':
+    main()
