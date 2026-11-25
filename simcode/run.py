@@ -92,6 +92,9 @@ def build_parser():
     ap.add_argument('--emitter_precision', default='bf16', choices=('bf16', 'fp16', 'tf32', 'fp32'),
                     help='precision of the emitter-network trunk: bf16 autocast as trained (default); fp16 autocast, tf32 or '
                     'fp32 are opt-in (fp32 / tf32: slower)')
+    ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to the model photons the '
+                    'pattern estimation constants were set in (run_uncalibrated --phot_scale): 0 = auto (1, or '
+                    'processing/v1net_front.V1_PHOT_RATIO for a V1NetI model); e.g. the measured detected / model photon ratio of a data set')
     ap.add_argument('--redo', type=int, default=0)
     return ap
 
@@ -132,7 +135,7 @@ def settings_of(a, cal):
                 detector=r(a.detector), emitter=r(a.emitter), cal=r(cal), detector_pass2=r(a.detector_pass2), emitter_pass2=r(a.emitter_pass2),
                 cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta), v1net_pass2=r(getattr(a, 'v1net_pass2', '')), v1net_pass2_meta=r(getattr(a, 'v1net_pass2_meta', '')),
                 v1net_sigma_scale=r(getattr(a, 'v1net_sigma_scale', '')), v1net_int=r(getattr(a, 'v1net_int', '')),
-                crop=a.crop, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
+                crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 compile_emitter=a.compile_emitter, emitter_precision=a.emitter_precision,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
 
@@ -235,6 +238,7 @@ def _stages(a, N, cal, Units, atomic_json):
             + ['--cal_pass2', a.cal_pass2 or cal] + (['--v1net_sigma_scale', a.v1net_sigma_scale] if getattr(a, 'v1net_sigma_scale', '') else []) \
             + (['--v1net_int', a.v1net_int] if getattr(a, 'v1net_int', '') else [])
     if a.crop: common += ['--crop', a.crop]
+    if a.phot_scale: common += ['--phot_scale', repr(float(a.phot_scale))]
     if a.chunk_list: common += ['--chunk_list', a.chunk_list]
     if a.nframes: common += ['--nframes', str(a.nframes)]
     # 1-2: pass 1 + pattern (the pattern stage only uses the calibration's prior_off, identical in all pass-1 calibrations)
@@ -264,7 +268,7 @@ def _stages(a, N, cal, Units, atomic_json):
     from simcode.processing.common import CAND_PMIN
     summ = dict(movie=a.movie, calib=a.calib, model=N['name'], cal_pass1=cal, cal_pass2=a.cal_pass2, cand_pmin=CAND_PMIN,
                 photons=('detected photons (photoelectrons in the image; V1NetI, photon_label detected): the pattern estimation scales min_phot '
-                         'and its photon constants by processing/v1net_front.V1_PHOT_RATIO' if a.v1net else 'model photons (PSF-model total)'),
+                         'and its photon constants by ' + (f'--phot_scale {a.phot_scale}' if a.phot_scale else 'processing/v1net_front.V1_PHOT_RATIO') if a.v1net else 'model photons (PSF-model total)'),
                 run_config='run_config.json (the complete, resolved settings of this run)')
     wrote = False
     for _ in Units(a.out, 'table', pattern=SP.DEFAULT_TABLE + '.hdf5', claim=a.claim, redo=not a.claim, title=False).todo(['']):
