@@ -195,6 +195,7 @@ def pattern_solve_all_fast(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, 
                dof=torch.full((n,), float(Tn + 2 - nfree), device=dev))
     il_, _, _ = C.illum_at(ptr[pidx], P_[:, 0], P_[:, 1]); a_f, _, _ = C.onfrac(P_[:, 4], P_[:, 5], Tn)
     out['mu'] = (P_[:, 2:3] * a_f * il_).view(n, H, Tn)
+    out['p'] = P_.view(n, H, 6)                                             # (2026-11-26) full parameters of each start's solution (x, y, B, B, t_on, t_off; diff_solve)
     if cmult > 0:
         c2 = torch.nan_to_num(chi2, nan=1e30)[pidx]
         out['chi2'] = torch.where(okr, c2, torch.full_like(c2, float('inf'))).view(n, H)
