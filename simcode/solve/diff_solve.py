@@ -95,7 +95,7 @@ def fisher_cov(JI, sp, free_cols, exact=False, return_dropped=False):
     Hk0 = Hm * mm
     eye = torch.eye(NQ, device=Hm.device, dtype=Hm.dtype).expand_as(Hm)
     eps6 = 6 * torch.finfo(torch.float32).eps
-    w_ = torch.linalg.eigvalsh(Hk0.detach())
+    w_ = torch.linalg.eigvalsh(Hk0.detach().cpu()).to(Hk0.device)          # small matrices: CPU (batched GPU syevj workspace is huge)
     thr = eps6 * w_.amax(1, keepdim=True).clamp(min=1.0)
     ndrop = (w_ <= thr).sum(1) - (NQ - keep.sum(1))
     safe = (ndrop == 0) | exact
@@ -108,10 +108,12 @@ def fisher_cov(JI, sp, free_cols, exact=False, return_dropped=False):
         # gradients), removed again after the decomposition
         wmax = w_[ub].amax(1).clamp(min=1.0)
         fill = (1 - km[ub]) * wmax[:, None] * 1e6 * torch.arange(2, NQ + 2, device=Hm.device, dtype=Hm.dtype)[None]
-        w2, V = torch.linalg.eigh(Hk0[ub] + torch.diag_embed(fill))
+        w2, V = torch.linalg.eigh((Hk0[ub] + torch.diag_embed(fill)).cpu())
+        w2, V = w2.to(Hm.device), V.to(Hm.device)
         t2 = eps6 * wmax[:, None]
         wd = w2.detach()
-        iw = torch.where((wd > t2) & (wd < 1e5 * wmax[:, None]), 1.0 / w2.clamp(min=1e-30), torch.zeros_like(w2))
+        kw = (wd > t2) & (wd < 1e5 * wmax[:, None])
+        iw = torch.where(kw, 1.0 / torch.where(kw, w2, torch.ones_like(w2)), torch.zeros_like(w2))     # no inf in the unused branch's gradient
         cov = cov.index_put((ub,), (V * iw[:, None, :]) @ V.transpose(1, 2))
     return (cov, ndrop) if return_dropped else cov
 
