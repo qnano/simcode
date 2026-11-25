@@ -1,0 +1,356 @@
+"""Joint multi-emitter per-frame intensity solve with LEARNED weights ('jsolve', model C).
+
+Network A (the frozen 6-frame V1Net base: detections by the offset-aware merge rule, x / y / z + sigmas, window N, window bg map) gives
+the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTLY, as the fixed-weight joint fit
+(simcode.v1net.joint_intensity, 'jfit'), but with learned weights, a learned background and a learned calibrated covariance:
+
+  model per window b and frame t:  y_t(q) ~ sum_j I_{j,t} g_{j,t}(q) + bg_t(q) + sum_k c_{t,k} P_k(q)
+
+  * g_{j,t}: the PSF template at A's position (patch_int.PSFTemplate, detected-photon units, S x S stamp pasted at round(x), round(y),
+    clipped to the FOV; 'mean' or 'per_angle' templates), optionally at a learned refined position (refine=True, see below).
+  * bg_t = b0_t + q_t sqrt(b0_t + 1): b0_t = A's window bg map x f_t (the per-frame share of the FOV median levels, as B and jfit),
+    q_t a learned per-pixel, per-frame correction map; P_k the affine per-frame correction of jfit (bg_poly = 3: 1, x, y), fitted.
+  * Pass 0 (no gradient): the fixed-weight joint fit (JointIntensityFit, n_irls0 IRLS iterations, Poisson weights, NNLS) -> mu0, I0.
+  * Weight / background net (full window, conv): inputs = the frames, A's head and projected feature maps, the pass-0 emitter model
+    image, the pass-0 weighted residual, b0 -> per-pixel, per-frame log-weight maps m_t(q) and the bg correction q_t (zero-initialised).
+    Learned weights W_t(q) = exp(m_t(q)) / (mu0_t(q) + rn^2)  (= jfit's last-iteration Poisson weights at m = 0).
+  * Learned solve (differentiable): weighted LS  A u = r, A = Gf^T W Gf, r = Gf^T W (y - bg) per window-frame (Cholesky; the gradient
+    flows through torch.linalg.cholesky / cholesky_solve into W and q). Soft nonnegativity: nn_iter re-solves with a quadratic penalty
+    nn_rho x A_jj on the intensities that are negative in the previous solve (the active set is not differentiated). solve='nnls'
+    (inference option): the exact active-set NNLS of jfit with the learned weights (no gradient).
+    Any weights give an unbiased solve when the model (positions, bg) is right; the learned W can only trade variance and
+    template-mismatch bias.
+  * Solve statistics per emitter and frame: the sandwich covariance of the weighted LS under Poisson + read noise,
+    A^-1 (Gf^T W^2 V Gf) A^-1 (V = mu + rn^2; = the Fisher inverse when W = 1 / V), its marginal var_solve, the variance inflation
+    vif = (A^-1)_jj A_jj, the neighbour overlap sum_{k != j} |A_jk| / A_jj, the weighted residual energy of the core 5 x 5 pixels.
+  * Per-emitter head (B-style patch trunk, P x P patches of: frames, A's head / projected features, the model image of the OTHER
+    emitters, the weighted residual after the solve, the own template g, offset maps, valid mask; + scalars: the solve statistics,
+    A's sigmas, p, N, z, offsets) -> the intensity correction and the covariance:
+      dI_mode 'scale' (default): I_t = exp(s_j) I_solve,t, one learned per-emitter factor (the per-frame FRACTIONS of the solve are kept
+        exactly: no modulation compression by the correction; corrects the template-mismatch bias, cf. jfit's kappa);
+      dI_mode 'full': + c dI_t, a free per-frame additive correction (as B; can compress the modulation).
+      Covariance Sigma = diag(var_solve,t exp(2 a_t)) + r_j^2 I I^T + v v^T (I detached in the rank-1 term: the covariance must not
+        pull the mean): the learned per-frame inflation, a learned relative common-mode (scale) error r_j (position / template
+        mismatch is common to all frames of an emitter) and a free rank-1 term v = c u; L = cholesky(Sigma) (the pass-1 rows' L).
+  * refine=True (default off): a bounded position step (dx, dy, dz) = refine_max tanh(.) from a second patch trunk on the pass-0
+    maps, applied to the templates to first order (g + sum_k delta_k dg/dtheta_k, central differences), trained through the solve.
+
+Loss (jsolve_loss): full-covariance Gaussian NLL of the true per-frame detected N_i (patch_int.nll_full) / 6 on the detections matched to
+labels, + w_bg x mean (bg_t - bg_true,t)^2 / (bg_true,t + 1) over all pixels (the learned map, without the fitted affine terms),
++ w_frac x the squared error of the per-frame fractions (optional). Unmatched / split detections take part in the solve as emitters
+(they take flux and enter the neighbour model) but have no target.
+"""
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
+from . import patch_int as PI
+from . import joint_intensity as JI
+
+T = 6
+
+
+# ------------------------------------------------------------------------------------------------ linear algebra
+def spd_solve(A, r, ridge=1e-6):
+    """A u = r for SPD A [..., n, n] (relative ridge on the diagonal) -> u, the Cholesky factor (of the ridged A)."""
+    d = A.diagonal(dim1=-2, dim2=-1).clamp(min=1e-30)
+    A2 = A + ridge*torch.diag_embed(d)
+    L, info = torch.linalg.cholesky_ex(A2)
+    if bool((info > 0).any()):
+        bad = (info > 0).to(A.dtype)
+        A2 = A2 + (bad*d.mean(-1)*1e-3)[..., None, None]*torch.eye(A.shape[-1], device=A.device, dtype=A.dtype)
+        L, info = torch.linalg.cholesky_ex(A2)
+    return torch.cholesky_solve(r[..., None], L)[..., 0], L
+
+
+def chol_cov(D, r, I, v, jitter=1e-4):
+    """L = cholesky(diag(D) + r^2 I I^T + v v^T) [n, T, T] (D [n, T] > 0, r [n], I, v [n, T])."""
+    S = torch.diag_embed(D) + (r[:, None, None]**2)*I[:, :, None]*I[:, None, :] + v[:, :, None]*v[:, None, :]
+    S = S + torch.diag_embed(jitter*D.mean(1, keepdim=True).expand_as(D))
+    L, info = torch.linalg.cholesky_ex(S)
+    if bool((info > 0).any()):
+        S = S + torch.diag_embed(1e-2*D.mean(1, keepdim=True).expand_as(D))*(info > 0).float()[:, None, None]
+        L, info = torch.linalg.cholesky_ex(S)
+    return L
+
+
+# ------------------------------------------------------------------------------------------------ modules
+class PatchTrunk(nn.Module):
+    """B's patch trunk: conv on P x P patches + ResBlocks -> 4 x 4 pooled features + scalars -> MLP -> nout (zero-initialised)."""
+
+    def __init__(self, cin, nsc, nout, ch=64, nblk=4, hidden=192):
+        super().__init__()
+        self.cin = nn.Conv2d(cin, ch, 3, padding=1)
+        self.blk = nn.Sequential(*[ResBlock(ch, 1 + (i % 2)) for i in range(nblk)])
+        self.down = nn.Sequential(nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(), nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(),
+                                  nn.AdaptiveAvgPool2d(4))
+        self.mlp = nn.Sequential(nn.Linear(ch*16 + nsc, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU())
+        self.out = nn.Linear(hidden, nout)
+        nn.init.zeros_(self.out.weight); nn.init.zeros_(self.out.bias)
+
+    def forward(self, x, sc, bf16=True):
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16 and x.is_cuda):
+            h = self.blk(F.gelu(self.cin(x)))
+            h = self.mlp(torch.cat([self.down(h).flatten(1), sc], 1))
+        return self.out(h.float())
+
+
+class JointLearnedNet(nn.Module):
+    """Model C (module doc). forward(frames, head, feat, bgA, det, jf, rn2, angle=None) with jf = make_fitter(...)."""
+    NHEAD = 11
+
+    def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
+                 nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
+                 bf16=True, input_scale=0.01, input_offset=3.):
+        super().__init__()
+        if dI_mode not in ('scale', 'full'):
+            raise ValueError(f"dI_mode {dI_mode!r}: 'scale' or 'full'")
+        self.T, self.S, self.P, self.K, self.n_irls0 = T, int(S), int(S), int(bg_poly), int(n_irls0)
+        self.nn_rho, self.nn_iter, self.ridge, self.eps, self.dI_mode = float(nn_rho), int(nn_iter), float(ridge), float(eps), dI_mode
+        self.refine, self.bf16 = bool(refine), bf16
+        self.register_buffer('refine_max', torch.tensor(refine_max, dtype=torch.float32))
+        self.input_scale, self.input_offset = input_scale, input_offset
+        self.register_buffer('head_mu', torch.zeros(self.NHEAD)); self.register_buffer('head_sd', torch.ones(self.NHEAD))
+        self.register_buffer('feat_mu', torch.zeros(n_feat)); self.register_buffer('feat_sd', torch.ones(n_feat))
+        self.register_buffer('stats_set', torch.zeros(()))
+        self.proj = nn.Conv2d(n_feat, n_proj, 1)
+        nA = T + self.NHEAD + n_proj                                  # frames (normalised), A's head, projected features
+        # weight / background net (full window)
+        self.wcin = nn.Conv2d(nA + 3*T, wch, 3, padding=1)            # + pass-0 model image, weighted residual, b0
+        self.wblk = nn.Sequential(*[ResBlock(wch, (1, 2, 4, 1, 2, 1)[i % 6]) for i in range(wblk)])
+        self.wout = nn.Conv2d(wch, 2*T, 1)
+        nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
+        # per-emitter head: patches of the A maps + model of the others + weighted residual + g, dx, dy, valid
+        cin_e = nA + 2*T + 4
+        self.nsc = 6*T + 2 + 1 + 3 + 1 + 1 + 1
+        self.head = PatchTrunk(cin_e, self.nsc, 1 + T + T + 1 + T, ch, nblk, hidden)
+        if self.refine:
+            self.rhead = PatchTrunk(cin_e, 2*T + 2 + 1 + 3 + 1 + 1, 3, ch, max(2, nblk//2), hidden//2)
+
+    # -------------------------------------------------------------- inputs
+    @torch.no_grad()
+    def set_input_stats(self, head, feat):
+        self.head_mu.copy_(head.mean((0, 2, 3))); self.head_sd.copy_(head.std((0, 2, 3)).clamp(min=1e-4))
+        self.feat_mu.copy_(feat.mean((0, 2, 3))); self.feat_sd.copy_(feat.std((0, 2, 3)).clamp(min=1e-4))
+        self.stats_set.fill_(1.)
+
+    def a_inputs(self, frames, head, feat):
+        nh = (head - self.head_mu[None, :, None, None])/self.head_sd[None, :, None, None]
+        nf = self.proj((feat - self.feat_mu[None, :, None, None])/self.feat_sd[None, :, None, None])
+        return torch.cat([(frames.float() - self.input_offset)*self.input_scale, nh, nf], 1)
+
+    @staticmethod
+    def make_fitter(calib, S=21, bg_poly=3, n_irls0=3, psf_template='mean', device='cuda'):
+        """the pass-0 fixed-weight joint fit (its PSFTemplate is C's template)."""
+        return JI.JointIntensityFit(calib, S=S, bg_poly=bg_poly, n_irls=n_irls0, device=device, psf_template=psf_template)
+
+    # -------------------------------------------------------------- pieces
+    def _patch_inputs(self, aI, model, wres, g, b, cx, cy, I_own):
+        """patch channels [n, C, P, P]: A inputs, norm model of the OTHER emitters (model - own I g), weighted residual, g / max g, dx, dy,
+        valid. aI [B, nA, H, W], model / wres [B, T, H, W], g [n, Tg, P, P], I_own [n, T]."""
+        H, W = model.shape[-2:]
+        P = self.P
+        q = extract_patches(torch.cat([aI, model, wres], 1), b, cy, cx, P)
+        nA = aI.shape[1]
+        o = torch.arange(P, device=g.device) - P//2
+        vy = ((cy[:, None] + o[None]) >= 0) & ((cy[:, None] + o[None]) < H)
+        vx = ((cx[:, None] + o[None]) >= 0) & ((cx[:, None] + o[None]) < W)
+        valid = (vy[:, :, None] & vx[:, None, :]).float()
+        ge = g.expand(len(b), self.T, P, P)*valid[:, None]
+        others = q[:, nA:nA + self.T] - I_own[:, :, None, None]*ge
+        gm = ge.mean(1)
+        gn = gm/gm.amax((1, 2), keepdim=True).clamp(min=1e-12)
+        of = torch.arange(P, device=g.device, dtype=torch.float32) - P//2
+        return torch.cat([q[:, :nA], norm_photons(others), q[:, nA + self.T:], gn[:, None],
+                          (of[None, None, :].expand(len(b), P, P))[:, None]/(P//2), (of[None, :, None].expand(len(b), P, P))[:, None]/(P//2),
+                          valid[:, None]], 1), valid
+
+    def _template_grads(self, tmpl, x, y, z, angle, h=(0.05, 0.05, 0.02)):
+        """central-difference derivatives of the stamps w.r.t. x, y (px), z (um) at fixed centre pixels -> [3, n, Tg, S, S]."""
+        cx, cy = torch.round(x.float()), torch.round(y.float())
+        out = []
+        for k in range(3):
+            gs = []
+            for sgn in (1., -1.):
+                xx, yy, zz = x.float().clone(), y.float().clone(), z.float().clone()
+                (xx, yy, zz)[k].add_(sgn*h[k])
+                g = tmpl(torch.stack([xx - cx, yy - cy], 1), zz, angle)
+                gs.append(g[:, None] if g.dim() == 3 else g)
+            out.append((gs[0] - gs[1])/(2*h[k]))
+        return torch.stack(out)
+
+    # -------------------------------------------------------------- forward
+    def forward(self, frames, head, feat, bgA, det, jf, rn2=0., angle=None, solve='soft', extra=False):
+        """frames [B, T, H, W] (photons), head / feat: A's maps (patch_int.a_maps), bgA [B, H, W] A's window bg map, det: dict b, x, y, z,
+        p, N, sx, sy, sz [n] (A's detections of the joint set), jf: make_fitter(), rn2 read-noise variance map [B, H, W] or scalar,
+        angle [n, T] (per_angle templates). -> dict I [n, T], L [n, T, T], sig [n, T], I_solve, var_solve, vif, scale, bg_t [n, T]
+        (per-frame bg per pixel at the detection), bgmap [B, T, H, W] (learned map b0 + q, without the affine terms), xyz (refined
+        positions) (+ extra: W, mu, Gf ... for fixed-neighbour read-outs of other detections)."""
+        Tn, K, eps = self.T, self.K, self.eps
+        Bn, Tf, H, W = frames.shape
+        HW = H*W
+        dev, dt = frames.device, torch.float32
+        b = det['b'].long(); x, y, z = det['x'].float(), det['y'].float(), det['z'].float()
+        n = len(b)
+        yv = frames.to(dt).reshape(Bn, Tf, HW)
+        rn2m = (rn2 if torch.is_tensor(rn2) else torch.tensor(float(rn2), device=dev)).to(dt)
+        rn2v = rn2m.reshape(Bn, 1, HW) if rn2m.dim() >= 2 else rn2m
+        f = PI.frame_fractions(frames)
+        b0 = (bgA.to(dt)[:, None]*f[:, :, None, None]).reshape(Bn, Tf, HW)
+        Pk = JI.poly_basis(H, W, K, dev, dt)
+        # ---- pass 0: fixed-weight joint fit (no gradient)
+        with torch.no_grad():
+            o0 = jf.fit(frames, bgA, b, x, y, z, rn2=rn2m, N_init=det['N'], angle=angle, cov=False, cond=False)
+            mu0 = o0['mu'].reshape(Bn, Tf, HW)
+            poly0 = torch.einsum('btk,kq->btq', o0['bg_coef'], Pk) if K else torch.zeros_like(mu0)
+            model0 = mu0 - b0 - poly0
+            wres0 = ((yv - mu0)/(mu0.clamp(min=eps) + rn2v).sqrt()).clamp(-8, 8)/2
+            g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle)                       # [n, Tg, S, S]
+            I0 = o0['I']
+        aI = self.a_inputs(frames, head, feat)
+        rs = lambda v: v.reshape(Bn, Tf, H, W)
+        xw = torch.cat([aI, norm_photons(rs(model0)), rs(wres0), norm_photons(rs(b0))], 1)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
+            hw = self.wblk(F.gelu(self.wcin(xw)))
+        wo = self.wout(hw.float()).reshape(Bn, 2*Tf, HW)
+        m = wo[:, :Tf].clamp(-4, 4)
+        Wt = torch.exp(m)/(mu0.clamp(min=eps) + rn2v)
+        bl = b0 + wo[:, Tf:]*(b0.clamp(min=0) + 1).sqrt()
+        # ---- optional position refinement (first-order template update, bounded step)
+        xyz = torch.stack([x, y, z], 1)
+        if self.refine and n:
+            pin, _ = self._patch_inputs(aI, rs(model0), rs(wres0), g, b, cx, cy, I0)
+            sc = torch.cat([norm_photons(I0), norm_photons(o0['mu'].new_zeros(n, Tf) + bl.detach()[b, :, cy*W + cx]),
+                            torch.stack([x - cx.float(), y - cy.float()], 1), z[:, None],
+                            torch.stack([det['sx'], det['sy'], det['sz']], 1).float().clamp(min=1e-4).log(), det['p'].float()[:, None],
+                            norm_photons(det['N'].float())[:, None]], 1)
+            dlt = torch.tanh(self.rhead(pin, sc, self.bf16))*self.refine_max
+            with torch.no_grad():
+                dg = self._template_grads(jf.tmpl, x, y, z, angle)               # [3, n, Tg, S, S]
+            g = g + (dlt.T[:, :, None, None, None]*dg).sum(0)
+            xyz = xyz + dlt
+        # ---- learned solve
+        G, slot, mask = JI.design(g, b, cx, cy, Bn, H, W)                        # [B, Tg, N, HW]
+        N = G.shape[2]
+        Gf = torch.cat([G.expand(Bn, Tf, N, HW), Pk[None, None].expand(Bn, Tf, K, HW)], 2)
+        pad = torch.cat([1 - mask, torch.zeros(Bn, K, device=dev)], 1)[:, None].expand(Bn, Tf, N + K)
+        Gw = Gf*Wt[:, :, None]
+        A = torch.einsum('btiq,btjq->btij', Gw, Gf)
+        r = torch.einsum('btiq,btq->bti', Gw, yv - bl)
+        keep = 1 - pad
+        A = A*keep[..., :, None]*keep[..., None, :] + torch.diag_embed(pad)
+        r = r*keep
+        dA = A.diagonal(dim1=-2, dim2=-1)
+        emit = torch.cat([mask, torch.zeros(Bn, K, device=dev)], 1)[:, None].expand(Bn, Tf, N + K) > 0
+        if solve == 'nnls':
+            with torch.no_grad():
+                cons = torch.cat([torch.ones(N, dtype=torch.bool, device=dev), torch.zeros(K, dtype=torch.bool, device=dev)])
+                u, _ = JI.nnls(A.reshape(Bn*Tf, N + K, N + K), r.reshape(Bn*Tf, -1), cons, ridge=self.ridge)
+                u = u.reshape(Bn, Tf, N + K)
+                Afin = A
+                _, Lf = spd_solve(Afin, r, self.ridge)
+        else:
+            u, Lf = spd_solve(A, r, self.ridge)
+            Afin = A
+            for _ in range(self.nn_iter if self.nn_rho > 0 else 0):
+                neg = ((u.detach() < 0) & emit).to(dt)
+                if not bool(neg.any()):
+                    break
+                Afin = A + torch.diag_embed(self.nn_rho*dA.detach()*neg)
+                u, Lf = spd_solve(Afin, r, self.ridge)
+        I1 = u[b, :, slot]
+        # ---- solve statistics (no gradient)
+        with torch.no_grad():
+            ud = u.detach()
+            mu1 = bl.detach() + torch.einsum('btj,btjq->btq', ud, Gf.detach())
+            V = mu1.clamp(min=eps) + rn2v
+            Ainv = torch.cholesky_inverse(Lf.detach())
+            Wd = Wt.detach()
+            Mm = torch.einsum('btiq,btjq->btij', Gf.detach()*(Wd*Wd*V)[:, :, None], Gf.detach())
+            C = Ainv @ Mm @ Ainv
+            var = C.diagonal(dim1=-2, dim2=-1)[b, :, slot].clamp(min=1e-6)
+            dAd = dA.detach()
+            vif = (Ainv.diagonal(dim1=-2, dim2=-1)*dAd)[b, :, slot]
+            Aoff = A.detach()[..., :N, :N].abs().sum(-1) - dAd[..., :N]
+            ovl = (Aoff/dAd[..., :N].clamp(min=1e-30))[b, :, slot]
+            polyc = torch.einsum('btk,kq->btq', ud[..., N:], Pk) if K else torch.zeros_like(mu1)
+            model1 = mu1 - bl.detach() - polyc
+            wres1 = ((yv - mu1)/V.sqrt()).clamp(-8, 8)
+            pix = (cy.clamp(0, H - 1)*W + cx.clamp(0, W - 1))
+            bg_t = (bl.detach() + polyc)[b, :, pix]
+        # ---- per-emitter head
+        if n:
+            pin, valid = self._patch_inputs(aI, rs(model1), rs(wres1)/2, g.detach(), b, cx, cy, I1.detach())
+            wr = extract_patches(rs(wres1), b, cy, cx, self.P)[:, :, self.P//2 - 2:self.P//2 + 3, self.P//2 - 2:self.P//2 + 3]
+            chi2 = (wr**2).mean((2, 3))
+            Id = I1.detach()
+            sc = torch.cat([norm_photons(Id), norm_photons(var.sqrt()), vif.clamp(min=1).log(), chi2.log1p(), ovl.log1p(), norm_photons(bg_t),
+                            torch.stack([x - cx.float(), y - cy.float()], 1), z[:, None],
+                            torch.stack([det['sx'], det['sy'], det['sz']], 1).float().clamp(min=1e-4).log(), det['p'].float()[:, None],
+                            norm_photons(det['N'].float())[:, None], norm_photons(Id.sum(1))[:, None]], 1)
+            q = self.head(pin, sc, self.bf16)
+        else:
+            q = torch.zeros(0, 1 + 3*Tn + 1, device=dev)
+        s = torch.tanh(q[:, 0])
+        scale = torch.exp(s)
+        I = scale[:, None]*I1
+        csc = var.mean(1).sqrt().clamp(min=1.)
+        if self.dI_mode == 'full':
+            I = I + csc[:, None]*q[:, 1:1 + Tn]
+        a = q[:, 1 + Tn:1 + 2*Tn].clamp(-3, 3)
+        D = var*torch.exp(2*a)*scale.detach()[:, None]**2 + 1e-2
+        rr = 0.03*torch.exp(q[:, 1 + 2*Tn].clamp(-4, 2.5))
+        v = csc[:, None]*q[:, 2 + 2*Tn:2 + 3*Tn]
+        L = chol_cov(D, rr, I.detach(), v)
+        sig = (L*L).sum(-1).sqrt()
+        out = dict(I=I, L=L, sig=sig, I_solve=I1, var_solve=var, vif=vif, overlap=ovl, scale=scale, rel_common=rr, bg_t=bg_t,
+                   bgmap=rs(bl), xyz=xyz, I0=I0, logw=rs(m))
+        if extra:
+            out.update(Wt=Wt.detach(), mu=mu1, V=V, N=N, slot=slot)
+        return out
+
+    # -------------------------------------------------------------- read-out of detections outside the joint set
+    @torch.no_grad()
+    def own_readout(self, o, frames, b, x, y, z, jf, angle=None):
+        """own per-frame intensity of extra detections (e.g. p below the joint set's threshold) with ALL joint-set emitters fixed at the
+        solve (o = forward(..., extra=True)): I = <W g, y - mu> / <W g, g>, var = <W^2 V g^2> / <W g, g>^2 (sandwich) -> I, var [n, T]."""
+        Bn, Tf, H, W = frames.shape
+        if len(b) == 0:
+            z0 = frames.new_zeros(0, Tf)
+            return z0, z0
+        g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle)
+        G, slot, mask = JI.design(g, b.long(), cx, cy, Bn, H, W)
+        G = G.expand(Bn, Tf, G.shape[2], H*W)
+        res = frames.float().reshape(Bn, Tf, -1) - o['mu']
+        Wt, V = o['Wt'], o['V']
+        num = torch.einsum('btjq,btq->btj', G, Wt*res)
+        den = torch.einsum('btjq,btq->btj', G*G, Wt).clamp(min=1e-30)
+        vv = torch.einsum('btjq,btq->btj', G*G, Wt*Wt*V)
+        bl = b.long()
+        return (num/den)[bl, :, slot], (vv/den**2)[bl, :, slot]
+
+
+# ------------------------------------------------------------------------------------------------ loss
+def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0.):
+    """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error) -> loss, parts."""
+    nll, _ = PI.nll_full(Ig, o['I'], o['L'])
+    loss = nll.mean()/6
+    parts = dict(nll=float(nll.mean().detach()))
+    if bg_true is not None and w_bg > 0:
+        l_bg = (((o['bgmap'] - bg_true)**2)/(bg_true + 1.)).mean()
+        loss = loss + w_bg*l_bg; parts['bg'] = float(l_bg.detach())
+    if w_frac > 0:
+        Se = o['I'].sum(1, keepdim=True); St = Ig.sum(1, keepdim=True)
+        k = (Se[:, 0] > 0.1*St[:, 0]) & (St[:, 0] > 0)
+        if bool(k.any()):
+            l_f = ((o['I'][k]/Se[k] - Ig[k]/St[k])**2).sum(1).mean()
+            loss = loss + w_frac*l_f; parts['frac'] = float(l_f.detach())
+    return loss, parts
+
+
+def det_dict(r, sel=None):
+    """A's rows (patch_int.a_rows) -> the det dict of the joint set (optionally the subset sel)."""
+    keys = ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz', 'bg')
+    return {k: (r[k] if sel is None else r[k][sel]) for k in keys}

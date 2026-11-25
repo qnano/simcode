@@ -1,0 +1,145 @@
+"""simcode.v1net.joint_learned (model C): the learned-weight joint intensity solve (CPU; the m1809 v4 calibration spline)."""
+import os
+import pytest
+import torch
+
+from simcode.v1net import joint_intensity as JI
+from simcode.v1net import joint_learned as JL
+from simcode.v1net import patch_int as PI
+
+CALIB = '/mnt/data/dmdsf/simcode2_out/m1809_retrain_0fea4ac_joint/calib_z0700.psf.zip'
+BASE = '/mnt/data/dmdsf/simcode2_out/v1net_m1809/base_v4/v1net.pt'
+pytestmark = pytest.mark.skipif(not os.path.exists(CALIB), reason='m1809 calibration not available')
+H = W = 32
+BG = torch.tensor([2.0, 1.5, 2.5, 1.0, 3.0, 2.0])
+
+
+@pytest.fixture(scope='module')
+def jf():
+    return JL.JointLearnedNet.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cpu')
+
+
+def net(**kw):
+    torch.manual_seed(0)
+    C = JL.JointLearnedNet(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False, **kw)
+    return C.eval()
+
+
+def scene(jf, xs, ys, zs, I, B=1):
+    x, y, z = (torch.tensor(v, dtype=torch.float32) for v in (xs, ys, zs))
+    b = torch.zeros(len(x), dtype=torch.long)
+    g, cx, cy = JI.stamps(jf.tmpl, x, y, z)
+    G, slot, _ = JI.design(g, b, cx, cy, 1, H, W)
+    img = torch.einsum('nt,tnq->tq', torch.as_tensor(I, dtype=torch.float32), G[0].expand(6, -1, -1)[:, slot]).reshape(1, 6, H, W)
+    frames = img + BG[None, :, None, None]
+    bgA = torch.full((1, H, W), float(BG.sum()))
+    det = dict(b=b, x=x, y=y, z=z, p=torch.ones(len(x)), N=torch.as_tensor(I).float().sum(1), sx=torch.full((len(x),), 0.1),
+               sy=torch.full((len(x),), 0.1), sz=torch.full((len(x),), 0.05))
+    torch.manual_seed(3)
+    head, feat = torch.randn(1, 11, H, W), torch.randn(1, 256, H, W)
+    return frames, bgA, det, head, feat
+
+
+def randomise_weights(C, bg=False):
+    """non-trivial learned weight maps (and optionally a bg correction): random output layer of the weight net."""
+    with torch.no_grad():
+        C.wout.weight.normal_(0, 0.3); C.wout.bias.normal_(0, 0.3)
+        if not bg:
+            C.wout.weight[C.T:] = 0; C.wout.bias[C.T:] = 0
+
+
+PAIR = ([15.2, 16.4], [16.0, 16.6], [0.3, 0.2])
+IPAIR = torch.tensor([[500., 200., 300., 100., 400., 250.], [300., 300., 100., 500., 200., 150.]])
+
+
+def test_zero_init_reproduces_fixed_joint_fit(jf):
+    """W = Poisson (zero-initialised log-weights), no corrections: solve 'nnls' = JointIntensityFit (n_irls 4, same stamps) on a noisy
+    scene with a false positive; the zero-init output is the solve itself (scale 1)."""
+    I = torch.tensor([[300., 0., 50., 200., 0., 100.], [400., 250., 100., 300., 150., 50.], [0., 0., 0., 0., 0., 0.]])
+    fr, bgA, det, head, feat = scene(jf, [12.0, 13.3, 20.5], [12.0, 13.1, 18.2], [0.3, 0.45, 0.4], I)
+    torch.manual_seed(0)
+    noisy = torch.poisson(fr) + torch.randn_like(fr)
+    C = net()
+    o = C(noisy, head, feat, bgA, det, jf, rn2=1.0, solve='nnls')
+    ref = JI.JointIntensityFit(CALIB, S=21, bg_poly=3, n_irls=4, device='cpu').fit(noisy, bgA, det['b'], det['x'], det['y'], det['z'], rn2=1.0,
+                                                                                    N_init=det['N'], cond=False)
+    assert torch.allclose(o['I'], ref['I'], atol=1e-3, rtol=1e-5), (o['I'] - ref['I']).abs().max()
+    assert torch.allclose(o['scale'], torch.ones(3))
+    # the Fisher sigma of jfit = the sandwich at W = 1 / V when no constraint is active (noiseless, positive)
+    o2 = C(fr, head, feat, bgA, det, jf, rn2=1.0, solve='soft')
+    ref2 = JI.JointIntensityFit(CALIB, S=21, bg_poly=3, n_irls=4, device='cpu').fit(fr, bgA, det['b'], det['x'], det['y'], det['z'], rn2=1.0,
+                                                                                     N_init=det['N'])
+    act = ref2['I'] > 1
+    assert torch.allclose(o2['I'][act], ref2['I'][act], atol=0.05)
+    assert torch.allclose(o2['var_solve'][:2].sqrt(), ref2['sig'][:2], rtol=0.02)
+
+
+def test_unbiased_noiseless_pair_learned_weights(jf):
+    """any learned weights: the joint solve is exact on a noiseless overlapping pair (1.3 px), the matched filter is not."""
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    C = net(nn_rho=0.)
+    randomise_weights(C)
+    o = C(fr, head, feat, bgA, det, jf, rn2=1.0)
+    assert o['logw'].abs().max() > 0.1                     # the weights are not Poisson
+    assert ((o['I_solve'] - IPAIR).abs() < 0.05).all(), o['I_solve'] - IPAIR
+    assert (o['vif'] > 1.2).all()
+
+
+def test_gradients_flow(jf):
+    """the NLL gradient reaches the weight / bg net (through the solve), the per-emitter head and the feature projection."""
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    torch.manual_seed(1)
+    noisy = torch.poisson(fr)
+    C = net(dI_mode='full', refine=True).train()
+    randomise_weights(C, bg=True)
+    with torch.no_grad():
+        C.head.out.weight.normal_(0, 0.01); C.rhead.out.weight.normal_(0, 0.01)
+    o = C(noisy, head, feat, bgA, det, jf, rn2=1.0)
+    loss, parts = JL.jsolve_loss(o, IPAIR, BG[None, :, None, None].expand(1, 6, H, W), w_bg=0.1, w_frac=0.1)
+    loss.backward()
+    for name in ('wcin.weight', 'wout.weight', 'head.out.weight', 'head.cin.weight', 'proj.weight', 'rhead.out.weight'):
+        p = dict(C.named_parameters())[name]
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, name
+    # the solve path alone (log-weight maps only: no bg term, scale head frozen at 0) also carries a gradient
+    C.zero_grad()
+    o = C(noisy, head, feat, bgA, det, jf, rn2=1.0)
+    (o['I_solve'] - IPAIR).pow(2).mean().backward()
+    assert C.wout.weight.grad[:C.T].abs().sum() > 0
+
+
+def test_own_readout(jf):
+    """fixed-neighbour read-out of a detection outside the joint set: exact given the others (noiseless)."""
+    I3 = torch.cat([IPAIR, torch.tensor([[200., 100., 50., 300., 0., 80.]])])
+    fr, bgA, det, head, feat = scene(jf, [15.2, 16.4, 22.0], [16.0, 16.6, 9.0], [0.3, 0.2, 0.35], I3)
+    sub = {k: v[:2] for k, v in det.items()}
+    C = net(nn_rho=0.)
+    o = C(fr, head, feat, bgA, sub, jf, rn2=1.0, extra=True)
+    # the third emitter is not modelled: the bg terms absorb a little of it, so only approximately exact
+    Io, vo = C.own_readout(o, fr, det['b'][2:], det['x'][2:], det['y'][2:], det['z'][2:], jf)
+    assert ((Io - I3[2:]).abs() < 0.1*I3[2:].max()).all(), Io
+    assert (vo > 0).all()
+
+
+@pytest.mark.skipif(not os.path.exists(BASE), reason='base_v4 not available')
+def test_A_frozen_bit_identical(jf):
+    """a training step of C leaves A's parameters and outputs bit-identical (A eval, no gradients, not in the optimizer)."""
+    from simcode.v1net.train_pint import load_base
+    A, _ = load_base(BASE, 'cpu')
+    sd0 = {k: v.clone() for k, v in A.state_dict().items()}
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    torch.manual_seed(2)
+    noisy = torch.poisson(fr)
+    out0, head0, feat0 = PI.a_maps(A, noisy)
+    C = net().train()
+    C.set_input_stats(head0, feat0)
+    opt = torch.optim.AdamW([p for p in C.parameters() if p.requires_grad], lr=1e-3)
+    for _ in range(2):
+        out, head_, feat_ = PI.a_maps(A, noisy)
+        o = C(noisy, head_, feat_, out[:, 0, 4], det, jf, rn2=1.0)
+        loss, _ = JL.jsolve_loss(o, IPAIR, BG[None, :, None, None].expand(1, 6, H, W))
+        opt.zero_grad(); loss.backward(); opt.step()
+    assert all(not p.requires_grad for p in A.parameters()) and not A.training
+    for k, v in A.state_dict().items():
+        assert torch.equal(v, sd0[k]), k
+    out1, _, _ = PI.a_maps(A, noisy)
+    assert torch.equal(out1, out0)
