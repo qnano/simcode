@@ -59,10 +59,12 @@ def prepare(S, A, sc, p_joint, pert_model, pert_scale, gen=None):
     frames = sc['frames'][:, sl].float()
     out, head, feat = PI.a_maps(A, frames)
     r = PI.a_rows(out, p_joint)
+    h, w = frames.shape[-2:]
+    # A's positions can lie just beyond the image edge (round -> -1 / W): C's patch extraction needs the centre pixel inside
+    r = dict(r); r['x'] = r['x'].clamp(-0.49, w - 0.51); r['y'] = r['y'].clamp(-0.49, h - 0.51)
     det = JL.det_dict(r)
     ie, ig = PI.match_rows(r, lab)
     dev = frames.device
-    h, w = frames.shape[-2:]
     patt = sc['patt'][:, sl].float()
     pest = IL.perturb(patt, h, w, pert_scale, pert_model)
     ie = torch.as_tensor(ie, device=dev, dtype=torch.long); ig = torch.as_tensor(ig, device=dev, dtype=torch.long)
