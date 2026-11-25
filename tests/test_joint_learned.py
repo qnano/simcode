@@ -157,3 +157,16 @@ def test_fraction_slope_penalty():
     loss, parts = JL.jsolve_loss(dict(I=I, L=torch.diag_embed(torch.full((200, 6), 20.))), Ig, w_slope=10.)
     loss.backward()
     assert I.grad.abs().sum() > 0 and abs(parts['slope'] - 0.7) < 1e-3
+
+
+def test_fraction_slope_bins():
+    """binned slope term: a shrinkage of the bright emitters only is penalised even when the global slope is ~1."""
+    torch.manual_seed(5)
+    Ig = torch.rand(400, 6)*torch.cat([torch.full((200, 1), 50.), torch.full((200, 1), 400.)])
+    I = Ig.clone()
+    I[200:] = 0.8*Ig[200:] + 0.2*Ig[200:].mean(1, keepdim=True)
+    I[:200] = Ig[:200].mean(1, keepdim=True) + 1.2*(Ig[:200] - Ig[:200].mean(1, keepdim=True))
+    L = torch.diag_embed(torch.full((400, 6), 20.))
+    _, p0 = JL.jsolve_loss(dict(I=I, L=L), Ig, w_slope=10.)
+    _, p1 = JL.jsolve_loss(dict(I=I, L=L), Ig, w_slope=10., slope_bins=[0, 600])
+    assert abs(p0['slope'] - 1) < 0.1 and abs(p1['slope_600'] - 0.8) < 1e-3 and abs(p1['slope_0'] - 1.2) < 0.02

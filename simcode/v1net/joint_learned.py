@@ -45,7 +45,8 @@ the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTL
 Loss (jsolve_loss): full-covariance Gaussian NLL of the true per-frame detected N_i (patch_int.nll_full) / 6 on the detections matched to
 labels, + w_bg x mean (bg_t - bg_true,t)^2 / (bg_true,t + 1) over all pixels (the learned map, without the fitted affine terms),
 + w_frac x the squared error of the per-frame fractions (optional), + w_slope x (OLS slope of the estimated on the true
-per-frame fractions in the batch - 1)^2 (optional; a shrinking estimator has slope < 1, an unbiased one 1). Unmatched / split detections take part in the solve as emitters
+per-frame fractions in the batch - 1)^2 (optional; a shrinking estimator has slope < 1, an unbiased one 1); slope_bins: the same
+per bin of the true window photons (mean over the bins with >= slope_min emitters). Unmatched / split detections take part in the solve as emitters
 (they take flux and enter the neighbour model) but have no target.
 """
 import math
@@ -364,7 +365,7 @@ def fraction_slope_t(I, Ig, min_frac=0.1):
     return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
 
 
-def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0.):
+def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, slope_min=20):
     """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error) -> loss, parts."""
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     loss = nll.mean()/6
@@ -379,8 +380,18 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0.):
             l_f = ((o['I'][k]/Se[k] - Ig[k]/St[k])**2).sum(1).mean()
             loss = loss + w_frac*l_f; parts['frac'] = float(l_f.detach())
     if w_slope > 0 and len(Ig) > 10:      # conditional unbiasedness of the fractions: OLS slope (est on true) = 1
-        sl = fraction_slope_t(o['I'], Ig)
-        loss = loss + w_slope*(sl - 1)**2; parts['slope'] = float(sl.detach())
+        if not slope_bins:
+            sl = fraction_slope_t(o['I'], Ig)
+            loss = loss + w_slope*(sl - 1)**2; parts['slope'] = float(sl.detach())
+        else:      # per bin of the TRUE window photons (edges slope_bins): every brightness class unbiased, mean over the filled bins
+            Nt = Ig.sum(1); e = list(slope_bins) + [float('inf')]; ls, n = 0., 0
+            for lo, hi in zip(e[:-1], e[1:]):
+                k = (Nt >= lo) & (Nt < hi)
+                if int(k.sum()) >= slope_min:
+                    sl = fraction_slope_t(o['I'][k], Ig[k]); ls = ls + (sl - 1)**2; n += 1
+                    parts[f'slope_{lo:g}'] = float(sl.detach())
+            if n:
+                loss = loss + w_slope*ls/n
     return loss, parts
 
 

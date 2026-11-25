@@ -12,7 +12,7 @@ N_i (tb.int_crlb), bias / RMSE vs CRLB by ESTIMATED N_i (jsolve/), z-scores, fra
 zero-initialised model = the Poisson-weighted soft-NN joint solve with the Fisher covariance (+ 3 % common-mode term).
 
 Config keys: live, seed, batch, size, halo, label_min, photon_label, calib, base, model {JointLearnedNet kwargs}, steps, lr, weight_decay,
-warmup, decay_every, decay_gamma, grad_clip, w_bg, w_frac, w_slope, p_joint, val_batches, log_every, save_every, out, resume, psf_template
+warmup, decay_every, decay_gamma, grad_clip, w_bg, w_frac, w_slope, slope_bins, p_joint, val_batches, log_every, save_every, out, resume, psf_template
 ('mean' | 'per_angle').
 Outputs: out/jsolve.pt (state dict), out/jsolve.json (model kwargs, base, calib, psf_template, p_joint), last.ckpt, train.log, tb/.
 """
@@ -68,7 +68,7 @@ def main(argv=None):
     ap.add_argument('--steps', type=int); ap.add_argument('--out', type=Path)
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
-               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., p_joint=0.5,
+               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, p_joint=0.5,
                val_batches=16, log_every=500, save_every=5000, resume=True, psf_template='mean')
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
@@ -160,7 +160,7 @@ def main(argv=None):
         o = run(v)
         ie = v['ie']
         oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'])
-        loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'], cfg['w_frac'], cfg['w_slope'])
+        loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'], cfg['w_frac'], cfg['w_slope'], cfg['slope_bins'])
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
