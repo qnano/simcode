@@ -8,6 +8,8 @@ the per-frame illumination pattern (true pattern + estimation error, generic pat
 zero-initialised from the stage-2 V1NetI 'init', base frozen),
 calib (PSF zip for the CRLB scalars), init (state_dict .pt: for 'int' a stage-1 V1Net .pt (base init) or a V1NetI .pt), freeze_base (stage 'int': base frozen, BN eval),
 lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, val_batches, save_every, log_every, resume,
+base_lr (stages 'int' / 'p2' with an unfrozen base: lr of the base modules (shared U-Net, combiner, main head); the rest uses lr; same schedule;
+default null = lr for all),
 label_min (window-photon cut of the labels, train and validation; default null = the SimLive rule, 60 photons),
 photon_label ('model' default: N / N_i labels = the PSF model's total photons | 'detected': the photons rendered into the image,
 model x the PSF mass on the render support, simcode.v1net.sim6; label_min then cuts the detected window photons, and the TensorBoard
@@ -42,7 +44,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
-               init=None, freeze_base=False, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model')
+               init=None, freeze_base=False, base_lr=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model')
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -75,7 +77,15 @@ def main(argv=None):
         net.freeze_base(True)
     loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight']).to(dev)
     from lion_pytorch import Lion
-    opt = Lion([p for p in net.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
+    if inten and cfg['base_lr'] is not None:
+        bp = {id(p) for n in net.base_modules for p in getattr(net, n).parameters()}
+        groups = [dict(params=[p for p in net.parameters() if p.requires_grad and id(p) not in bp], lr_scale=1.),
+                  dict(params=[p for p in net.parameters() if p.requires_grad and id(p) in bp], lr_scale=cfg['base_lr']/cfg['lr'])]
+        groups = [g for g in groups if g['params']]
+        print('param groups (n params, lr scale):', [(sum(p.numel() for p in g['params']), g['lr_scale']) for g in groups], flush=True)
+    else:
+        groups = [dict(params=[p for p in net.parameters() if p.requires_grad], lr_scale=1.)]
+    opt = Lion(groups, lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start = 0
     ck = out/'last.ckpt'
     if cfg['resume'] and ck.exists():
@@ -109,7 +119,7 @@ def main(argv=None):
               trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
     t0, run = time.time(), []
     for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
-        for g in opt.param_groups: g['lr'] = lr_at(step, cfg)
+        for g in opt.param_groups: g['lr'] = lr_at(step, cfg)*g.get('lr_scale', 1.)
         f, t = S.make(sc, inten)
         loss = loss_fn(call(net, f), t)
         if not torch.isfinite(loss):
