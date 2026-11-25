@@ -250,10 +250,19 @@ def refine(q, th, kinetic, lo, hi, steps=3, Tn=T):
         g = g.detach(); cost = cost.detach()
         fr = _free_mask(q, kinetic, lo, hi, Tn)
         d, ok = _masked_solve(H, g, fr)
+        # projected Newton: free parameters whose full step leaves their bounds are snapped to that bound and fixed, the Newton
+        # step is recomputed for the others (Hessian / gradient at q; the line search below accepts only a cost decrease)
+        qt = q - d
+        viol = fr & ((qt < lo) | (qt > hi))
+        qs = q.clone()
+        if viol.any():
+            qs = torch.where(viol & (qt < lo), lo, torch.where(viol & (qt > hi), hi, q))
+            d2, ok2 = _masked_solve(H, g + (H @ (qs - q)[..., None])[..., 0], fr & ~viol)
+            d = torch.where(viol.any(1, keepdim=True), d2, d); ok = torch.where(viol.any(1), ok2, ok)
         acc = torch.zeros_like(ok)
         step = torch.ones_like(cost)
         for _h in range(12):
-            qn = _project(q - step[:, None] * d, lo, hi)
+            qn = _project(qs - step[:, None] * d, lo, hi)
             with torch.no_grad():
                 cn = cost_terms(qn, thd, Tn)[0]
             good = ok & ~acc & torch.isfinite(cn) & (cn <= cost)
