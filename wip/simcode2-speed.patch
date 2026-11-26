@@ -1,0 +1,42 @@
+diff --git a/analysis/baselines/decode/decode_paper.py b/analysis/baselines/decode/decode_paper.py
+index 10b7ae44..8ab61dd2 100644
+--- a/analysis/baselines/decode/decode_paper.py
++++ b/analysis/baselines/decode/decode_paper.py
+@@ -111,7 +111,7 @@ def infer(a):
+     mf = f'{mdir}/model_final.pt'
+     inst = D.load_trained(a.name, pj.get('variant_name', 'sum6p'), model_file=mf if os.path.exists(mf) else None)
+     rel, camf = DATASETS[a.dataset]
+-    tif = f'/mnt/data/dmdsf/bn_dnapaint/{rel}'
++    tif = a.tif or f'/mnt/data/dmdsf/bn_dnapaint/{rel}'        # --tif: a copy of the movie (e.g. on an SSD, for timing)
+     cam = np.load(f'{REPO}/models/insitu/{camf}')
+     gain, off = float(cam['gain']), cam['offset_adu'].astype(np.float32)
+     from smlmtorch.util.multipart_tiff import tiff_get_movie_size
+@@ -151,6 +151,7 @@ if __name__ == '__main__':
+     ap.add_argument('--zmax_um', type=float, default=ZMAX); ap.add_argument('--z_nm', default='10,150')
+     ap.add_argument('--e_per_adu', type=float, default=None)
+     ap.add_argument('--variant', default='sum6p'); ap.add_argument('--vover', default=None); ap.add_argument('--out'); ap.add_argument('--maxframes', type=int, default=None); ap.add_argument('--starts', default='0,3')
++    ap.add_argument('--tif', default='', help='infer: read the movie from this path (a copy of the dataset movie) instead of the data root')
+     a = ap.parse_args()
+     from simcode.util.proctitle import set_title; set_title('decode')     # recognizable name in nvidia-smi / ps
+     train(a) if a.cmd == 'train' else infer(a)
+diff --git a/analysis/baselines/paper_pipeline.py b/analysis/baselines/paper_pipeline.py
+index c6f95ae5..6089f7fc 100644
+--- a/analysis/baselines/paper_pipeline.py
++++ b/analysis/baselines/paper_pipeline.py
+@@ -387,13 +387,15 @@ def main():
+     ap.add_argument('--psf_z', type=float, default=None, help='fit plane (um) for a spline PSF; default from the PSF')
+     ap.add_argument('--psf_z_run', default=None, help='SIMCODE v2 run dir: fit plane = its median pass-1 emitter height (run_height)')
+     ap.add_argument('--psf_zmax', type=float, default=0.2, help='top of the knot stack of a calib json PSF (um)')
++    ap.add_argument('--tif', default='', help='read the movie from this copy (e.g. on an SSD, for timing); its links go to <out>/movie')
+     a = ap.parse_args()
+     assert not (a.psf_z is not None and a.psf_z_run), '--psf_z and --psf_z_run are exclusive'
+     D = DATASETS[a.dataset]
+     out = os.path.abspath(a.out or os.path.join(REPO, 'out', 'paper2', a.dataset))
+     run = f'{a.fitter}_{a.camera}' + (f'_{a.maxframes}' if a.maxframes else '')
+     os.makedirs(out, exist_ok=True)
+-    tif = link_movie(D['tif'], os.path.join(REPO, 'out', 'paper2', a.dataset, 'movie'))
++    tif = (link_movie(a.tif, os.path.join(out, 'movie')) if a.tif else
++           link_movie(D['tif'], os.path.join(REPO, 'out', 'paper2', a.dataset, 'movie')))
+     T = {}
+     t0 = time.time()
+     cam_src = None

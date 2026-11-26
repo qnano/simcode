@@ -1,0 +1,277 @@
+diff --git a/analysis/paper/fig_pipeline_v2.py b/analysis/paper/fig_pipeline_v2.py
+index a6cc7519..87e6d414 100644
+--- a/analysis/paper/fig_pipeline_v2.py
++++ b/analysis/paper/fig_pipeline_v2.py
+@@ -395,8 +395,8 @@ the outputs are the same as in G.
+ steps of one angle) are fitted to the network intensities (dots), theta = (x, y, N), with the network position as a prior
+ (blue). Several starts one pattern period apart are tried and the posterior mean is kept, so the result does not lock on a
+ wrong fringe.
+-(K) The emitter height z is taken from pass 1. Localizations are kept if p >= 0.63 and the calibrated max(sigma_x, sigma_y) <=
+-12 nm, and rendered (shown: the SIMCODE zoom of Fig. 3I).
++(K) The emitter height z is taken from pass 1. Localizations are kept if p >= 0.63 and the calibrated max(sigma_x, sigma_y) <
++0.15 px (16.25 nm; the precision rule of every method), and rendered (shown: the SIMCODE zoom of Fig. 3i).
+ 
+ DATA OF THE MINI-IMAGES (analysis/paper/fig_pipeline_v2_prep.py -> out/paper_figs_v2/cache_fig1/fig1_data.npz; CPU)
+    A  the preprint's drawing, pasted unchanged as vector graphics (stage/figures/fig_pipeline.pdf, clipped to x 0-308 pt,
+@@ -420,7 +420,7 @@ DATA OF THE MINI-IMAGES (analysis/paper/fig_pipeline_v2_prep.py -> out/paper_fig
+       black: mean relative intensity x (1 + m_1 sin). Drift: eps_i(t) of pattern_est.pt (150-frame knots), both angles.
+    I  cube faces: the estimated stripes (schematic for the illumination-map inputs).
+    J  schematic (three phase-shifted sines, three measured intensities, prior on the position).
+-   K  the SIMCODE zoom render of Fig. 3 (panel I; embedded image of 1809_2_fig3_psfv2.pdf, 757 x 757 px).
++   K  the SIMCODE zoom render of Fig. 3 (panel i; embedded image of 1809_2_fig3_psfv2.pdf, 520 x 520 px, selection at 16.25 nm).
+ 
+ SYMBOLS IN THE PANELS (all defined in the main text; NOTATION.md)
+    p (detection probability, R), mu-hat_N +- sigma-hat_N (network intensities and uncertainties, P p.6), mu-hat_b (backgrounds,
+diff --git a/analysis/paper/fig_pipeline_v2_prep.py b/analysis/paper/fig_pipeline_v2_prep.py
+index 2556e810..f129489c 100644
+--- a/analysis/paper/fig_pipeline_v2_prep.py
++++ b/analysis/paper/fig_pipeline_v2_prep.py
+@@ -136,7 +136,7 @@ def main():
+     sel = rng.choice(len(C['w']), 4000, replace=False)
+     D.update(cl_w=C['w'][sel], cl_x=C['x'][sel], cl_y=C['y'][sel], cl_I=C['I'][sel], cl_phot=C['phot'][sel])
+     D.update(sim_scene())
+-    # Fig 3 SIMCODE zoom render (panel I = the 8th 757 x 757 image)
++    # Fig 3 SIMCODE zoom render (panel i = image 8: 0 overview, 1-4 zoom 1, 5-8 zoom 2; 520 x 520 since the figstyle layout)
+     tmp = f'{OUT}/fig3img'
+     subprocess.run(['pdfimages', '-png', '-f', '1', '-l', '1', FIG3, tmp], check=True)
+     ims = sorted(glob.glob(tmp + '-*.png'))
+diff --git a/analysis/paper/si_dme_drift.py b/analysis/paper/si_dme_drift.py
+index 63168091..55cca31b 100644
+--- a/analysis/paper/si_dme_drift.py
++++ b/analysis/paper/si_dme_drift.py
+@@ -109,7 +109,7 @@ def main():
+     ap.add_argument('--fpb', type=int, default=2000, help='--dme fixed: frames per bin of the spline start')
+     ap.add_argument('--seg', type=int, default=96, help='--dme fixed: segment length (frames) of the learned-prior refinement')
+     ap.add_argument('--scales', default='4,2,1,1,1', help='--dme fixed: kernel scales of the refinement (dme_prior default)')
+-    ap.add_argument('--v2_sigma_max', type=float, default=12.0, help='--dme fixed: SIMCODE v2 rows = paper selection at this nm')
++    ap.add_argument('--v2_sigma_max', type=float, default=16.25, help='--dme fixed: SIMCODE rows = paper selection at this nm (16.25 = 0.15 px, the common rule)')
+     ap.add_argument('--auto_log', type=int, default=1, help="--dme fixed: also log each method's own cross-validated choice")
+     ap.add_argument('--redo', type=int, default=0)
+     ap.add_argument('--cache_base', default=None, help='--dme fixed: drift caches / logged info at <cache_base>_<k>_drift.npy '
+diff --git a/analysis/paper/si_single_frame.py b/analysis/paper/si_single_frame.py
+index b033daf7..3885c907 100644
+--- a/analysis/paper/si_single_frame.py
++++ b/analysis/paper/si_single_frame.py
+@@ -5,7 +5,7 @@ The preprint's version (a 0.5 nM frame, a PNG without a stored script) is regene
+ v2 camera calibration (gain, per-pixel offset map of models/insitu/calib_1809_2_psf_v2.json) and the in-situ PSF v2:
+ - frame: the frame in [--frame, --frame + --search) (default 30001, 60) with the best isolated inset spot (below); the image is (ADU - offset map) x gain, clipped at the 0.5 / 99.8 percentiles,
+   grey scale (as the preprint), the run's crop (x, y in [5, 115) px) only;
+-- inset spot: the SIMCODE v2 localization with the largest 3 x 3 px signal in this frame (paper selection: p >= 0.63, max(sigma) <= 12 nm, in the crop) of a window that
++- inset spot: the SIMCODE v2 localization with the largest 3 x 3 px signal in this frame (paper selection: p >= 0.63, calibrated max(sigma) <= --sigma_max_nm, default 16.25 nm = 0.15 px, in the crop) of a window that
+   contains the frame, with no other pass-2 row (any p) of these windows at 1.5-8 px and an isolated spot in the frame image and >= 8 px from the crop edge
+   (or --spot x,y in px); 9 x 9 px inset;
+ - PSF width: FWHM of the PSF v2 model (angle-averaged in-situ fit, pixel-integrated, i.e. as seen in the image) at the median
+@@ -77,6 +77,7 @@ def main():
+     ap.add_argument('--calib', default=CALIB)
+     ap.add_argument('--spot', default=None, help='x,y (px, full-frame coordinates) of the inset spot')
+     ap.add_argument('--mark', type=int, default=1)
++    ap.add_argument('--sigma_max_nm', type=float, default=16.25, help="the paper's selection: calibrated max(sigma) <= this (nm; 16.25 = 0.15 px, the common rule)")
+     ap.add_argument('--search', type=int, default=60, help='frames searched from --frame for the best isolated spot')
+     ap.add_argument('--out', default=os.path.join(REPO, 'out', 'paper_figs_v2', 'si_review-single-frame'))
+     a = ap.parse_args()
+@@ -87,7 +88,7 @@ def main():
+     maps = np.load(camera_maps_path(cp, c))
+     gain = float(c['camera']['gain_e_per_adu']); px_nm = c['pixelsize_um'] * 1e3
+     x0, y0, s = CROP
+-    A = Dataset.load(a.run); V = A.select(12.0).numpy(); A = A.numpy()
++    A = Dataset.load(a.run); V = A.select(a.sigma_max_nm).numpy(); A = A.numpy()
+     zsel = V['pos'][:, 2] if V['pos'].shape[1] > 2 else None
+     z_med_um = float(c['focus_um'] + np.nanmedian(zsel) * c['pixelsize_um']) if zsel is not None else float(c['emitter_z_median_um'])
+ 
+@@ -181,7 +182,7 @@ Facts:
+ - display: grey scale, linear, clipped at the 0.5 / 99.8 percentiles of the region ({lo:.1f} / {hi:.1f} e-).
+ - inset spot at x, y = {sx:.2f}, {sy:.2f} px (full-frame px), the isolated SIMCODE localization (of a window containing this frame) with the
+   largest signal in this frame (3 x 3 px sum minus background) and no other
+-  3 x 3 px box of the 9 x 9 px inset above 30 % of it (paper selection: p >= 0.63, calibrated max(sigma) <= 12 nm), no other pass-2 row
++  3 x 3 px box of the 9 x 9 px inset above 30 % of it (paper selection: p >= 0.63, calibrated max(sigma) <= {a.sigma_max_nm:g} nm = {a.sigma_max_nm / px_nm:.2f} px), no other pass-2 row
+   of these windows (any p) at 1.5-8 px; its photons {float(phs[best]) if not a.spot else float('nan'):.0f}
+   (network photons per 6-frame window, PSF-model intensity units).
+ - PSF FWHM (in-situ PSF model as loaded by analysis/baselines/zpsf.py, pixel-integrated, at z = {z_med_um * 1e3:.0f} nm): x {fw_psf[0]:.2f} px, y {fw_psf[1]:.2f} px
+diff --git a/analysis/papersim/fig_moving_pp.py b/analysis/papersim/fig_moving_pp.py
+index 20b98601..6070f253 100644
+--- a/analysis/papersim/fig_moving_pp.py
++++ b/analysis/papersim/fig_moving_pp.py
+@@ -6,8 +6,10 @@ A  one reconstructed 1000-frame block, 2 x 3: Input frame | SMLM | SIMFLUX / Gro
+    sigma 1 render pixel at zoom 10 (10.8 nm pixels), clipped at the 99th percentile, inferno, 500 nm scale bar (Dataset.renderFigure);
+    input frame = the block's first frame (gray); ground truth = all trajectory points of the block splatted bilinearly at zoom 30
+    (render_frames_to_bitmaps; here the trajectory stored every 10 frames, clipped at the 99.5th percentile instead of uint8).
+-   SIMCODE = SIMCODE v2 with its paper selection (p >= 0.63, calibrated max(sigma) <= 12 nm); the other methods = all their output
+-   rows (= the rows the Jaccard scores; metrics.py moving).
++   --rule common (default, the paper's one selection rule since 2026-11-15): every method = its own quality filters (in its table)
++   + max(sigma_x, sigma_y) <= 0.15 px (16.25 nm) on its own reported uncertainty; SIMCODE (kind v2c) also p >= 0.63 = the rows the
++   Jaccard scores (metrics.py moving --common 1 -> metrics_<model>_common.json). --rule old: SIMCODE p >= 0.63 + calibrated
++   max(sigma) <= 12 nm (v2sig), the other methods all their output rows (metrics_<model>.json).
+ B  mean Jaccard over the blocks at 10 / 20 / 40 nm, bars red / green / blue (alpha 0.7), legend 'Jaccard distance threshold = ...'.
+ --internal 1: also the preprint SIMCODE (extra column in A, extra group in B) -> <name>_internal.*
+ Numbers: the json written by metrics.py (metrics_<model>.json) and fig_moving_main.py's GT-matched errors (moving_gterr_<model>.json).
+@@ -46,11 +48,19 @@ def scalebar(ax, W, nm=500, fs=11):
+     ax.text(0.05, 0.08, f'{nm} nm', transform=ax.transAxes, color='white', va='bottom', fontsize=fs)
+ 
+ 
+-def write_table(out, md, model, meth, R):
++def write_table(out, md, model, meth, R, common=True):
+     """SI table of the figure's methods -> out_table.{md,csv,tex}; E = fig_moving_main.py's GT-matched errors (moving_gterr cache)"""
+     import csv
+     ef = os.path.join(md, 'full', f'moving_gterr_{model}.json')
+     E = json.load(open(ef)) if os.path.exists(ef) else {}
++    if any(k not in E for k, _ in meth):          # GT-matched error of a new row kind (v2c): fig_moving_main.moving_gterr, cached
++        import fig_moving_main as FM
++        g0 = json.load(open(os.path.join(md, 'gen.json'))); G = FM.gt_windows(md, R['nframes'])
++        for k, _ in meth:
++            if k not in E:
++                E[k] = FM.moving_gterr(M.load_method(k, R['methods'][k]['path']), G, g0['W'], R['nframes'], float(g0.get('window_threshold') or 0.0))
++                print('gterr', k, E[k], flush=True)
++        json.dump(E, open(ef, 'w'), indent=1)
+     nf, bs, nb = R['nframes'], R['block'], R['blocks']
+     nan = float('nan')
+     rows = []
+@@ -63,8 +73,10 @@ def write_table(out, md, model, meth, R):
+     with open(out + '_table.csv', 'w', newline='') as fh:
+         Wr = csv.DictWriter(fh, fieldnames=list(rows[0])); Wr.writeheader(); Wr.writerows(rows)
+     f = lambda v, fmt='{:.1f}': '-' if v != v else fmt.format(v)
+-    note = (f'Moving-microtubule simulation ({os.path.basename(md)}; {nf} frames, {nb} blocks of {bs} frames; SIMCODE = model '
+-            f'{model} with its selection p >= 0.63, max(sigma) <= 12 nm; the other methods all output rows; SIMFLUX with its own '
++    sel = ('every method = its own quality filters + max(sigma_x, sigma_y) <= 0.15 px (16.25 nm) on its own reported uncertainty '
++           f'(SMLM / SIMFLUX: CRLB; DECODE: network uncertainty; SIMCODE = model {model}: calibrated uncertainty, detection p >= 0.63)'
++           if common else f'SIMCODE = model {model} with its selection p >= 0.63, max(sigma) <= 12 nm; the other methods all output rows')
++    note = (f'Moving-microtubule simulation ({os.path.basename(md)}; {nf} frames, {nb} blocks of {bs} frames; {sel}; SIMFLUX with its own '
+             'pattern estimate). Jaccard = mean over the blocks (GT = all trajectory points of the block), as Fig. B. FRC = median over the '
+             'blocks of the half-split FRC within each block, on the FRC set (disjoint 6-frame windows, sigma < 0.15 px); "-" = too few '
+             'localizations per block. RMS error = GT-matched error of the FRC-set localizations (nearest emitter ON in the window, within '
+@@ -98,16 +110,18 @@ def main():
+     ap.add_argument('--block', type=int, default=32, help='the reconstructed block shown (default: the middle block, as the preprint)')
+     ap.add_argument('--internal', type=int, default=0)
+     ap.add_argument('--table_only', type=int, default=0, help='1: only the SI table (no figure)')
++    ap.add_argument('--rule', default='common', choices=['common', 'old'], help='selection rule (module doc)')
+     a = ap.parse_args()
++    common = a.rule == 'common'; v2k = 'v2c' if common else 'v2sig'
+     md = os.path.abspath(a.movie); run = os.path.join(md, 'full')
+-    R = json.load(open(os.path.join(run, f'metrics_{a.model}.json'))); g0 = json.load(open(os.path.join(md, 'gen.json')))
++    R = json.load(open(os.path.join(run, f'metrics_{a.model}' + ('_common' if common else '') + '.json'))); g0 = json.load(open(os.path.join(md, 'gen.json')))
+     W, bs = g0['W'], R['block']; b = a.block; f0, f1 = b * bs, (b + 1) * bs
+     traj = np.load(os.path.join(md, 'traj.npy'), mmap_mode='r'); ts = int(g0['traj_step'])
+-    meth = [('smlm', 'SMLM'), ('sf', 'SIMFLUX'), ('decode', 'DECODE'), ('v2sig', 'SIMCODE')]
+-    if a.internal: meth = meth[:3] + [('v1', 'SIMCODE (preprint)'), ('v2sig', 'SIMCODE v2')]
++    meth = [('smlm', 'SMLM'), ('sf', 'SIMFLUX'), ('decode', 'DECODE'), (v2k, 'SIMCODE')]
++    if a.internal: meth = meth[:3] + [('v1', 'SIMCODE (preprint)'), (v2k, 'SIMCODE v2')]
+     ncol = 3 if not a.internal else 4
+     out = os.path.join(a.outdir, a.name + ('_internal' if a.internal else ''))
+-    os.makedirs(a.outdir, exist_ok=True); write_table(out, md, a.model, meth, R)
++    os.makedirs(a.outdir, exist_ok=True); write_table(out, md, a.model, meth, R, common)
+     if a.table_only: return
+     fig = plt.figure(figsize=(7.4 if not a.internal else 9.6, 8.9))
+     gs = fig.add_gridspec(2, 1, height_ratios=[2 * 7.4 / 3 * 0.95, 3.4], hspace=0.12, left=0.1, right=0.98, top=0.95, bottom=0.07)
+@@ -121,7 +135,7 @@ def main():
+     slots = [(0, 1), (0, 2), (1, 1), (1, 2)] if not a.internal else [(0, 1), (0, 2), (0, 3), (1, 1), (1, 2)]
+     nloc = {}
+     for (k, lab), (r, c) in zip(meth, slots):
+-        T = M.load_method(k, R['methods'][k]['path']); s = (T['f'] > f0) & (T['f'] < f1); nloc[k] = int(s.sum())
++        T = M.load_method(k, R['methods'][k]['path']); T = M.common_rule(T) if common else T; s = (T['f'] > f0) & (T['f'] < f1); nloc[k] = int(s.sum())
+         X = fig.add_subplot(ga[r, c]); X.imshow(render_locs(T['x'][s], T['y'][s], W), cmap='inferno'); X.axis('off'); X.set_title(lab, fontsize=12)
+         scalebar(X, W)
+     if a.internal: fig.add_subplot(ga[1, 3]).axis('off')
+@@ -137,7 +151,7 @@ def main():
+     B.text(-0.06, 1.04, 'B', transform=B.transAxes, fontsize=16, fontweight='bold', ha='right', va='bottom')
+     for ext, kw in (('svg', dict(dpi=300)), ('pdf', dict(dpi=300)), ('png', dict(dpi=150))):
+         fig.savefig(f'{out}.{ext}', **kw); print(f'{out}.{ext}')
+-    json.dump(dict(block=b, frames=[f0, f1], localizations_in_block=nloc,
++    json.dump(dict(rule=R.get('rule', 'all output rows; SIMCODE sigma <= 12 nm'), block=b, frames=[f0, f1], localizations_in_block=nloc,
+                    jaccard_mean={k: R['methods'][k]['jaccard_mean'] for k, _ in meth}, thresholds_nm=R['thresholds_nm']),
+               open(out + '_values.json', 'w'), indent=1)
+ 
+diff --git a/analysis/papersim/metrics.py b/analysis/papersim/metrics.py
+index ab1e4422..3cec3928 100644
+--- a/analysis/papersim/metrics.py
++++ b/analysis/papersim/metrics.py
+@@ -9,6 +9,8 @@ Rows per method ('full' = what each method outputs, as the preprint scored it):
+           p >= 0.63 inside the simulated field (the run's crop (0, 0, W)) and calibrated max(sx, sy) <= simcode.table.SIGMA_MAX_NM
+           (simcode.table.select); v2siggt = the same rule on the diagnostic pass 2 with the ground-truth pattern
+           (run_simcode.py --gt_diag, gt_pattern/locs_p2.hdf5; not the method); v2sel = 'SIMCODE v2 all' = rows `sel` (loader only).
++          v2c = 'SIMCODE, common rule' (2026-11-15): the same rows with calibrated max(sx, sy) < 0.15 px (16.25 nm), the precision
++          cut of every other method (the Fig 2 rule of the *_wsm3d sets, common_rule.py).
+           (Removed 2026-11-14: the strict-subset row v2, the u <= 0.45 row v2q45 and the strict GT diagnostic v2gt.)
+   v1      <run>/v1/locs.npz: the preprint's SIMCODE, merged 'sfhd-ndi+smlm' rows (run_simcode_v1.py), its MVU sigma
+ Metrics:
+@@ -82,12 +84,12 @@ def load_method(kind, path):
+         z = np.load(path); i = z['ndi_idx']
+         return dict(x=z['mrg_x'].astype(np.float64), y=z['mrg_y'].astype(np.float64), f=z['frame'][i].astype(np.int64),
+                     sx=z['mrg_sx'].astype(np.float64), sy=z['mrg_sy'].astype(np.float64), photons=z['ndi_photons'].astype(np.float64))
+-    if kind in ('v2sel', 'v2sig', 'v2siggt'):
++    if kind in ('v2sel', 'v2sig', 'v2siggt', 'v2c'):
+         from simcode.dataset import Dataset
+         L = Dataset.load_npz(path) if path.endswith('.npz') else Dataset.load_table(path)     # (.npz: runs before 2026-11-15)
+         # v2sig: the paper's selection (user decision 2026-11-13: global calibrated-precision threshold, p >= 0.63, inside the
+         # field = the run's crop (0, 0, W)); v2sel: the rows sel
+-        L = L[L['sel']] if kind == 'v2sel' else L.select()
++        L = L[L['sel']] if kind == 'v2sel' else (L.select(max_precision_nm=SIGMA_MAX * C.PX_NM) if kind == 'v2c' else L.select())
+         z = L.columns(); m = np.ones(len(z['x']), bool)
+         return dict(x=z['x'][m].astype(np.float64), y=z['y'][m].astype(np.float64), f=z['frame'][m].astype(np.int64),
+                     sx=z['sx'][m].astype(np.float64), sy=z['sy'][m].astype(np.float64), photons=z['photons'][m].astype(np.float64))
+@@ -113,6 +115,7 @@ def method_paths(run, model='m1809'):
+     P = dict(smlm=f'{run}/base/smlm/smlm.npy', sf=f'{run}/base/sf/sf.hdf5', sf_gtp=f'{run}/base/sf_gtp/sf.hdf5',
+              decode=f'{run}/decode/locs.npz')
+     P['v2sig'] = f'{run}/v2_{model}/locs_p2.hdf5'      # 'SIMCODE v2, sigma <= 12 nm' (the v2 row since 2026-11-13)
++    P['v2c'] = P['v2sig']                              # 'SIMCODE, common rule' (2026-11-15): p >= 0.63, calibrated sigma < 0.15 px as every method
+     P['v1'] = f'{run}/v1/locs.npz'
+     P['decode_sim'] = f'{run}/decode_sim/locs.npz'
+     P['decode_pre'] = f'{run}/decode_pre/locs.npz'      # the preprint's own DECODE model (decode-3f-g1.3), Gaussian-PSF reproduction      # DECODE retrained for the simulation ranges (dec_sim1809)
+@@ -276,14 +279,23 @@ def density_metrics(run, md, nframes, model, timebins=120, only=None):
+     return R
+ 
+ 
+-def moving_metrics(run, md, nframes, model, bs=1000, thr_nm=(10, 20, 40), only=None):
++def common_rule(T):
++    """the paper's one selection rule (user decision 2026-11-15) on a loaded method table: each method's own quality filters (already
++    in its table) + max(sx, sy) <= 0.15 px on its own reported uncertainty (SIMCODE: kind v2c = p >= 0.63 + calibrated sigma <= 16.25 nm)"""
++    m = np.isfinite(T['sx']) & np.isfinite(T['sy']) & (np.maximum(T['sx'], T['sy']) <= SIGMA_MAX)
++    return {k: v[m] for k, v in T.items()}
++
++
++def moving_metrics(run, md, nframes, model, bs=1000, thr_nm=(10, 20, 40), only=None, common=False):
+     g = json.load(open(os.path.join(md, 'gen.json')))
+     traj = np.load(os.path.join(md, 'traj.npy'), mmap_mode='r'); tstep = int(g['traj_step'])
+     nb = nframes // bs
+-    R = dict(run=run, movie=md, nframes=nframes, blocks=nb, block=bs, traj_step=tstep, thresholds_nm=list(thr_nm), methods={})
++    R = dict(run=run, movie=md, nframes=nframes, blocks=nb, block=bs, traj_step=tstep, thresholds_nm=list(thr_nm), methods={},
++             rule='common: own quality filters + max(sx, sy) <= 0.15 px on own sigma (SIMCODE v2c: p >= 0.63)' if common else 'all output rows')
+     for name, path in method_paths(run, model).items():
+         if only and name not in only: continue
+         T = load_method(name, path)
++        if common: T = common_rule(T)
+         J = np.full((len(thr_nm), nb), np.nan)
+         for i in range(nb):
+             sel = (T['f'] > i * bs) & (T['f'] < (i + 1) * bs)
+@@ -307,8 +319,8 @@ def moving_metrics(run, md, nframes, model, bs=1000, thr_nm=(10, 20, 40), only=N
+ 
+ def plot(R, fn):
+     import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
+-    col = dict(smlm='tab:blue', sf='tab:green', sf_gtp='olive', decode='tab:orange', v2sel='salmon', v2siggt='purple', v2sig='crimson', v1='tab:brown', v1gt='peru', decode_sim='darkorange', decode_pre='orangered')
+-    lab = dict(smlm='SMLM', sf='SIMFLUX', sf_gtp='SIMFLUX (GT pattern)', decode='DECODE', v2sel='SIMCODE v2 all', v2siggt='v2 sigma <= 12 nm, GT pattern (diag.)', v2sig='SIMCODE v2, sigma <= 12 nm', v1='SIMCODE v1 (preprint)', v1gt='SIMCODE v1, GT pattern (diag.)', decode_sim='DECODE (retrained dec_sim1809)', decode_pre='DECODE (preprint model decode-3f-g1.3)')
++    col = dict(smlm='tab:blue', sf='tab:green', sf_gtp='olive', decode='tab:orange', v2sel='salmon', v2siggt='purple', v2sig='crimson', v2c='darkred', v1='tab:brown', v1gt='peru', decode_sim='darkorange', decode_pre='orangered')
++    lab = dict(smlm='SMLM', sf='SIMFLUX', sf_gtp='SIMFLUX (GT pattern)', decode='DECODE', v2sel='SIMCODE v2 all', v2siggt='v2 sigma <= 12 nm, GT pattern (diag.)', v2sig='SIMCODE v2, sigma <= 12 nm', v2c='SIMCODE, common rule (sigma < 0.15 px)', v1='SIMCODE v1 (preprint)', v1gt='SIMCODE v1, GT pattern (diag.)', decode_sim='DECODE (retrained dec_sim1809)', decode_pre='DECODE (preprint model decode-3f-g1.3)')
+     fig, ax = plt.subplots(1, 3, figsize=(17, 4.8))
+     for k, r in R['methods'].items():
+         if 'frc_curve' in r:
+@@ -333,19 +345,20 @@ def main():
+     ap.add_argument('--kind', default=None)
+     ap.add_argument('--timebins', type=int, default=120)
+     ap.add_argument('--only', default='', help='comma-separated method kinds: compute only these and merge them into the existing metrics json')
++    ap.add_argument('--common', type=int, default=0, help='moving: 1 = the common selection rule on every method (common_rule) -> metrics_<model>_common.json')
+     a = ap.parse_args()
+     only = [k for k in a.only.split(',') if k] or None
+     run = os.path.abspath(a.run); md = os.path.abspath(a.movie or a.run)
+     g = json.load(open(os.path.join(md, 'gen.json')))
+     nf = a.nframes or g['nframes']
+     kind = a.kind or g['kind']
+-    fn = os.path.join(run, f'metrics_{a.model}.json')
++    fn = os.path.join(run, f'metrics_{a.model}' + ('_common' if a.common else '') + '.json')
+     def merge(R):
+         if only and os.path.exists(fn):
+             old = json.load(open(fn)); old['methods'].update(R['methods']); return old
+         return R
+     if kind == 'moving':
+-        R = merge(moving_metrics(run, md, nf, a.model, only=only))
++        R = merge(moving_metrics(run, md, nf, a.model, only=only, common=bool(a.common)))
+         json.dump(R, open(fn, 'w'), indent=1)
+         return
+     R = merge(density_metrics(run, md, nf, a.model, a.timebins, only=only))
