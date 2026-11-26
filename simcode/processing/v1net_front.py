@@ -39,6 +39,8 @@ class V1Front:
         self.infer, self.dev, self.raw_th, self.px_nm = infer, dev, raw_th, px_nm
         self.rule, self.rule_kw = infer.parse_rule(rule)        # detection rule (simcode.v1net.decode_rules); 'v1' = the previous raw_th + 3 x 3 rule
         assert self.net.window == T
+        unets = [getattr(self.net, k, None) for k in ('unet_shared', 'unet_combiner', 'unet_intensity')]
+        self.stride = max((2 ** len(u.encoders) for u in unets if u is not None), default=4)
 
     def intensities(self, frames, d, d_raw, ctx):
         """hook of the per-frame intensity read-out: frames [B, 6, S, S] (photons) of the batch, d = the rows (window_rows, sigmas
@@ -58,6 +60,8 @@ class V1Front:
         timing = timing if timing is not None else {}
         sync = (lambda: torch.cuda.synchronize()) if str(dev).startswith('cuda') else (lambda: None)
         X0, Y0, S = region(movie, crop, margin)
+        if S % self.stride:
+            raise ValueError(f'V1Net requires the sensor-clipped crop including margin to be divisible by {self.stride} (got {S} px)')
         own0, own1 = f0, min(f1, movie.n)
         l0 = max(f0 - pad, 0) // 6 * 6; l1 = min(own1 + pad, movie.n)
         t_ = time.time()
