@@ -23,7 +23,7 @@ Read-out (as simcode.emitter.model.EmitterNet; g masked to the valid pixels):
   w0 = g / sum g^2,  w = w0 exp(m) / (w0 exp(m) . g)  (so w . g = 1),  w_t = w + D_t with the g-component of D_t projected out (w_t . g = 1),
   bg_t = bg0_t + q_bg,t sqrt(|bg0_t| + 1), a per-frame background: A has only the window-sum bg, so the start is bg0_t = bg_A f_t with
   f_t = the per-frame share of the window's FOV median levels (frame_fractions; captures per-angle / per-frame background changes), the
-  learned per-frame correction q_bg,t (from the patch: frames, A's channels) on top. (A per-frame bg output of A is a possible later option.)
+  learned per-frame correction q_bg,t (from the patch: frames, A's channels) on top. (A bg_frames = T base: its per-frame bg maps, below.)
   I_t = sum_q w_t,q (y_t,q - bg_t) + c dI_t,   full 6 x 6 covariance L L^T (Cholesky, scale c as EmitterNet).
 Loss (pint_loss): nll_full / 6 + 0.1 x the bg term of the emitter trainer ((bg_t - bg_true,t)^2 / (bg_true,t + 1)).
 
@@ -37,6 +37,13 @@ B v2 options (2026-11-26, both off by default; an old checkpoint builds and runs
                    The prior is A's position and A's RAW sigmas (sxy), or with
   pos_refine=True  a bounded position refinement as the old prior: xy_prior = xy_A + dxy_max tanh(.), log s = log s_A + ls_max tanh(.)
                    (zero init: exactly A's prior); its 2-D Gaussian NLL is part of the joint loss.
+
+Per-frame background of a bg_frames = T base (2026-11-26; PatchIntNet(bg_frames=T), default 1 = the window-bg path above, unchanged):
+A's T per-frame background maps bg_t (joint_learned.a_bg_frames; photoelectrons / px / frame) are (a) T extra patch channels,
+standardised per channel like the head channels (buffers bgt_mu / bgt_sd, set_input_stats), and (b) the background start
+bg0_t = the PSF-weighted mean of A's bg_t map over the patch, sum_q g_t,q bg_t,q / sum_q g_t,q (g = the valid-masked template; the
+weighting of the read-out, less noisy than the centre pixel and equal to it on a locally flat map), instead of bg_A f_t; the learned
+per-frame correction q_bg,t stays on top. maps(..., bgt=[B, T, H, W]) is then required.
 """
 import torch
 import torch.nn as nn
@@ -146,18 +153,24 @@ class PatchIntNet(nn.Module):
     NHEAD = 11
 
     def __init__(self, T=T, P=PP, ch=64, nblk=4, n_proj=16, n_feat=256, hidden=192, bf16=True, illum=False,
-                 input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0):
+                 input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0, bg_frames=1):
         super().__init__()
         if pos_refine and not joint:
             raise ValueError('PatchIntNet: pos_refine needs joint=True (the refined prior is the mean of the joint Gaussian)')
         self.T, self.P, self.ch, self.bf16, self.illum = T, P, ch, bf16, bool(illum)
         self.joint, self.pos_refine, self.dxy_max, self.ls_max = bool(joint), bool(pos_refine), float(dxy_max), float(ls_max)
         self.input_scale, self.input_offset = input_scale, input_offset
+        self.bg_frames = int(bg_frames)
+        if self.bg_frames not in (1, T):
+            raise ValueError(f'PatchIntNet: bg_frames {bg_frames}: 1 (window bg of A) or T = {T} (A\'s per-frame bg maps)')
+        self.nbg = T if self.bg_frames > 1 else 0                    # A's per-frame bg channels (standardised) in the patch
         self.register_buffer('head_mu', torch.zeros(self.NHEAD)); self.register_buffer('head_sd', torch.ones(self.NHEAD))
         self.register_buffer('feat_mu', torch.zeros(n_feat)); self.register_buffer('feat_sd', torch.ones(n_feat))
         self.register_buffer('stats_set', torch.zeros(()))
+        if self.nbg:
+            self.register_buffer('bgt_mu', torch.zeros(self.nbg)); self.register_buffer('bgt_sd', torch.ones(self.nbg))
         self.proj = nn.Conv2d(n_feat, n_proj, 1)
-        self.n_map = T + self.NHEAD + n_proj                         # channels gathered from the full maps (besides the raw frames)
+        self.n_map = T + self.NHEAD + n_proj + self.nbg              # channels gathered from the full maps (besides the raw frames)
         cin = self.n_map + 4                                         # + g, cx, cy, valid
         self.cin = nn.Conv2d(cin, ch, 3, padding=1)
         self.blk = nn.Sequential(*[ResBlock(ch, 1 + (i % 2)) for i in range(nblk)])
@@ -189,18 +202,32 @@ class PatchIntNet(nn.Module):
 
     # -------------------------------------------------------------- inputs
     @torch.no_grad()
-    def set_input_stats(self, head, feat):
-        """per-channel mean / sd of A's head and feature maps (all pixels of a batch) -> the standardisation buffers (once)."""
+    def set_input_stats(self, head, feat, bgt=None):
+        """per-channel mean / sd of A's head and feature maps (and per-frame bg maps bgt of a bg_frames > 1 net; all pixels of a batch)
+        -> the standardisation buffers (once)."""
         self.head_mu.copy_(head.mean((0, 2, 3))); self.head_sd.copy_(head.std((0, 2, 3)).clamp(min=1e-4))
         self.feat_mu.copy_(feat.mean((0, 2, 3))); self.feat_sd.copy_(feat.std((0, 2, 3)).clamp(min=1e-4))
+        if self.nbg:
+            self._need_bgt(bgt)
+            self.bgt_mu.copy_(bgt.float().mean((0, 2, 3))); self.bgt_sd.copy_(bgt.float().std((0, 2, 3)).clamp(min=1e-4))
         self.stats_set.fill_(1.)
 
-    def maps(self, frames, head, feat):
+    def _need_bgt(self, bgt):
+        if bgt is None or bgt.shape[1] != self.nbg:
+            raise ValueError(f'PatchIntNet(bg_frames={self.bg_frames}) needs A\'s {self.nbg} per-frame bg maps bgt [B, {self.nbg}, H, W] '
+                             '(joint_learned.a_bg_frames)')
+
+    def maps(self, frames, head, feat, bgt=None):
         """full-resolution map [B, 6 + 6 + 11 + n_proj, H, W]: raw frames (photons, for the read-out), normalised frames, standardised head,
-        projected standardised features (gradient flows into proj)."""
+        projected standardised features (gradient flows into proj). bg_frames > 1: + A's T per-frame bg maps bgt, standardised (patch
+        channels) and raw (photons / px / frame, for the background start): [B, 6 + 6 + 11 + n_proj + T + T, H, W]."""
         nh = (head - self.head_mu[None, :, None, None])/self.head_sd[None, :, None, None]
         nf = self.proj((feat - self.feat_mu[None, :, None, None])/self.feat_sd[None, :, None, None])
-        return torch.cat([frames.float(), (frames.float() - self.input_offset)*self.input_scale, nh, nf], 1)
+        parts = [frames.float(), (frames.float() - self.input_offset)*self.input_scale, nh, nf]
+        if self.nbg:
+            self._need_bgt(bgt)
+            parts += [(bgt.float() - self.bgt_mu[None, :, None, None])/self.bgt_sd[None, :, None, None], bgt.float()]
+        return torch.cat(parts, 1)
 
     def gather(self, M, b, x, y, z, bgA, tmpl, illum=None, angle=None, sxy=None, p=None):
         """patches of the map M (maps()) at A's detections (b, x, y, z, window bg bgA) -> batch dict for forward. tmpl: PSFTemplate
@@ -214,9 +241,11 @@ class PatchIntNet(nn.Module):
         vx = ((cx[:, None] + o[None]) >= 0) & ((cx[:, None] + o[None]) < W)
         valid = (vy[:, :, None] & vx[:, None, :]).float()
         g = tmpl(off, z, angle)
-        d = dict(pt=q[:, :self.T], feat=q[:, self.T:], off=off, z=z.float(), bgA=bgA.float(), valid=valid,
+        d = dict(pt=q[:, :self.T], feat=q[:, self.T:self.T + self.n_map], off=off, z=z.float(), bgA=bgA.float(), valid=valid,
                  f=frame_fractions(M[:, :self.T])[b],
                  g=g*(valid if g.dim() == 3 else valid[:, None]), cx=cx, cy=cy)
+        if self.nbg:
+            d['bgp'] = q[:, self.T + self.n_map:]                              # A's raw per-frame bg patches [n, T, P, P]
         if self.illum and illum is not None:
             d['illp'] = extract_patches(illum.float(), b, cy, cx, self.P)
         if self.joint:
@@ -227,8 +256,12 @@ class PatchIntNet(nn.Module):
 
     # -------------------------------------------------------------- forward
     def bg_start(self, d):
-        """per-frame background start bg0_t = bg_A f_t [n, T]: A's window-sum bg (A has no per-frame bg output) split over the frames by
-        the window's per-frame median levels f_t (frame_fractions, d['f']); B's learned per-frame correction comes on top."""
+        """per-frame background start bg0_t [n, T], B's learned per-frame correction comes on top. Window-bg A (bg_frames 1): bg_A f_t,
+        A's window-sum bg split over the frames by the window's per-frame median levels f_t (frame_fractions, d['f']). bg_frames > 1:
+        the PSF-weighted mean of A's per-frame bg map over the patch, sum g_t bg_t / sum g_t (d['bgp'], d['g'] valid-masked)."""
+        if self.nbg:
+            g = d['g'] if d['g'].dim() == 4 else d['g'][:, None]
+            return (g*d['bgp']).sum((2, 3))/g.sum((2, 3)).clamp(min=1e-12)
         return d['bgA'][:, None]*d['f']
 
     def forward(self, d):
@@ -357,6 +390,12 @@ def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None):
 
 
 # ------------------------------------------------------------------------------------------------ pipeline helper
+def a_bg_frames(A, out):
+    """A's per-frame background maps [B, T, H, W] of a bg_frames = T > 1 base, None for a window-bg base (= joint_learned.a_bg_frames)."""
+    from .joint_learned import a_bg_frames as f
+    return f(A, out)
+
+
 @torch.no_grad()
 def apply(A, B, tmpl, frames, p_min=0.3, rule=None, illum=None, angle=None):
     """A + B on windows frames [B, 6, H, W] (photons) -> (A's detection rows r, B's outputs on them, A's out). angle [B, 6]: the pattern
@@ -364,5 +403,5 @@ def apply(A, B, tmpl, frames, p_min=0.3, rule=None, illum=None, angle=None):
     out, head, feat = a_maps(A, frames)
     r = a_rows(out, p_min, rule, model=A)
     jk = dict(sxy=torch.stack([r['sx'], r['sy']], 1), p=r['p']) if B.joint else {}
-    d = B.gather(B.maps(frames, head, feat), r['b'], r['x'], r['y'], r['z'], r['bg'], tmpl, illum, None if angle is None else angle[r['b']], **jk)
+    d = B.gather(B.maps(frames, head, feat, a_bg_frames(A, out) if B.nbg else None), r['b'], r['x'], r['y'], r['z'], r['bg'], tmpl, illum, None if angle is None else angle[r['b']], **jk)
     return r, B(d), out

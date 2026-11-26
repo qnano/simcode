@@ -33,6 +33,7 @@ sx, sy become B's refined ones (sigmas x the same factor k). A pass-2 B (illum=T
 pattern estimated from the pass-1 run): its per-frame illumination maps (processing.common.pattern_frames + illum_maps, as the v1
 pass-2 network) are B's extra input. The chain pass 1 -> pattern -> pass 2 -> re-estimated pattern -> solve is two runs: the pass-1 run,
 then a run with this config whose own pattern stage re-estimates the pattern from the pass-2 intensities.
+A B on a bg_frames = 6 base (PatchIntNet bg_frames 6) gets A's per-frame bg maps of the window (patch_int.a_bg_frames), as the jsolve start.
 """
 import json, os
 import numpy as np, torch
@@ -81,6 +82,8 @@ class V1AltFront(V1Front):
             M = json.load(open(os.path.join(os.path.dirname(C['pint']), 'pint.json')))
             self.B = PI.PatchIntNet(**M['model'], bf16=False).to(dev)
             self.B.load_state_dict(torch.load(C['pint'], map_location=dev)); self.B.eval()
+            if self.B.nbg and self.A.bg_frames != self.B.bg_frames:
+                raise ValueError(f"v1net_int: B reads {self.B.bg_frames} per-frame bg maps, its base has bg_frames {self.A.bg_frames}")
             self.tmplB = PI.PSFTemplate(C['psf'], self.B.P, device=dev, mode=M.get('psf_template', 'mean'))
             self.illum_P = None
             if self.B.illum:
@@ -126,7 +129,7 @@ class V1AltFront(V1Front):
         if B.joint:
             jk = dict(sxy=torch.stack([d_raw['sx'], d_raw['sy']], 1), p=d_raw['p'])
         il = self._illum(frames, ctx) if B.illum else None
-        o = B(B.gather(B.maps(frames, head, feat), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB, illum=il, **jk))
+        o = B(B.gather(B.maps(frames, head, feat, self._bg_t0 if B.nbg else None), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB, illum=il, **jk))
         if full:
             return o
         return o['I'].float(), o['L'].float(), o['bg'].float()
@@ -205,6 +208,7 @@ class V1AltFront(V1Front):
                 raise RuntimeError('v1net_int: A\'s detections differ from the V1NetI rows')
             self.stats['n_checked'] += 1
         bgA = out[:, 0, 4]                       # A's window-sum background map
+        self._bg_t0 = self.PI.a_bg_frames(self.A, out)     # A's per-frame bg maps (bg_frames 6 base) or None: jsolve start, pint input
         n = len(d['b']); self.stats['n'] += n
         d = dict(d)
         if self.mode == 'pint':
@@ -221,7 +225,6 @@ class V1AltFront(V1Front):
                     d['x'] = d['x'] + o['dxy'][:, 0]; d['y'] = d['y'] + o['dxy'][:, 1]
                     d['sx'] = s[:, 0]; d['sy'] = s[:, 1]
         elif self.mode == 'jsolve':
-            self._bg_t0 = self.JL.a_bg_frames(self.A, out)     # A's per-frame bg maps (bg_frames 6 base) or None
             I, L, bg_t = self._jsolve(frames, head, feat, bgA, d, d_raw, ctx['rn2'])
         else:
             Ij, var, bg_t = self._jfit(frames, bgA, d, d_raw, ctx['rn2'])

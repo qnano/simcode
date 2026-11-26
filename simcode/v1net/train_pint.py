@@ -18,6 +18,9 @@ position (patch_int module doc; targets: the matched labels' x, y); validation a
 joint NLL and the prior z-scores. Pass 2: model {"illum": true} trains on the illumination scenes of the v1 pass-2 path (Sim6 illum=True:
 generic patterns, the true pattern perturbed with pert_model, default 'real') with the illumination as B's extra input; init = the
 pass-1 pint.pt (PatchIntNet.load_pass1: cin_il zero, so step 0 = the pass-1 net).
+Per-frame background (2026-11-26): model bg_frames defaults to A's bg_frames, so a B on a bg_frames = 6 base (base_v5 family) reads A's
+six per-frame bg maps (patch channels + the background start, patch_int module doc); a window-bg base gives the unchanged path.
+Validation logs the per-frame bg error of B (bg_t) and of its start (bg0_t) against the true per-frame bg at the emitter pixel.
 Outputs: out/pint.pt (state dict), out/pint.json (model kwargs, base, calib), last.ckpt, train.log, tb/.
 """
 import argparse
@@ -48,8 +51,8 @@ def calibrate_inputs(readout, base, sim):
     """Standardize frozen features on a calibration batch disjoint from training and validation."""
     scene, = sim.scenes(1, seed=sim.seed + 19)
     frames = scene['frames'][:, sim.mid*6:(sim.mid + 1)*6].float()
-    _, head, feat = PI.a_maps(base, frames)
-    readout.set_input_stats(head, feat)
+    out, head, feat = PI.a_maps(base, frames)
+    readout.set_input_stats(head, feat, PI.a_bg_frames(base, out) if readout.nbg else None)
 
 
 def prepare(S, A, sc, p_min, illum=False):
@@ -62,6 +65,7 @@ def prepare(S, A, sc, p_min, illum=False):
     ie = torch.as_tensor(ie, device=frames.device, dtype=torch.long); ig = torch.as_tensor(ig, device=frames.device, dtype=torch.long)
     sel = {k: r[k][ie] for k in ('b', 'x', 'y', 'z', 'bg', 'N', 'p', 'sx', 'sy')}
     sel['illum'] = S.illumination(sc) if illum else None
+    sel['bgt'] = PI.a_bg_frames(A, out)                                              # A's per-frame bg maps (bg_frames 6 base) or None
     sel['angle'] = (sc['steps'][:, S.mid*6:(S.mid + 1)*6].long()//3)[sel['b']]       # pattern angle of every frame ('per_angle' templates)
     tgt = dict(Ni=lab['Ni'][ig].float(), bgi=lab['bgi'][ig].float(), ig=ig.cpu().numpy(), n_det=len(r['p']), n_gt=len(lab['x']),
                txy=torch.stack([lab['x'][ig], lab['y'][ig]], 1).float())
@@ -69,10 +73,14 @@ def prepare(S, A, sc, p_min, illum=False):
 
 
 def run_B(B, frames, head, feat, sel, tmpl):
-    """B on the selected detections (joint nets: A's raw sx, sy and p as inputs; pass-2 nets: the illumination)."""
+    """B on the selected detections (joint nets: A's raw sx, sy and p as inputs; pass-2 nets: the illumination; bg_frames > 1 nets:
+    A's per-frame bg maps). The output also carries bg0 = B's per-frame background start (bg_start, not part of forward)."""
     jk = dict(sxy=torch.stack([sel['sx'], sel['sy']], 1), p=sel['p']) if B.joint else {}
-    return B(B.gather(B.maps(frames, head, feat), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl, illum=sel.get('illum'),
-                      angle=sel['angle'], **jk))
+    d = B.gather(B.maps(frames, head, feat, sel.get('bgt') if B.nbg else None), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl,
+                 illum=sel.get('illum'), angle=sel['angle'], **jk)
+    o = B(d)
+    o['bg0'] = B.bg_start(d)
+    return o
 
 
 def pos_of(sel, tgt):
@@ -106,6 +114,7 @@ def main(argv=None):
     dev = 'cuda'
     A, MA = load_base(cfg['base'], dev)
     mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
+    mk.setdefault('bg_frames', A.bg_frames)            # a bg_frames = 6 base: B reads A's per-frame bg maps (module doc)
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         B = PI.PatchIntNet(**mk).to(dev)
@@ -138,6 +147,7 @@ def main(argv=None):
     def validate(step):
         B.eval()
         D, Z, Tt, CR, E, NL, NJ, ZP, nm, ne, ng = [], [], [], [], [], [], [], [], 0, 0, 0
+        BG, BG0, BGT = [], [], []
         with torch.no_grad():
             for bi, (frames, head, feat, sel, tgt, lab) in enumerate(V):
                 o = run_B(B, frames, head, feat, sel, tmpl)
@@ -147,6 +157,7 @@ def main(argv=None):
                     NJ.append((PI.nll_joint(tgt['Ni'], o['I'], o['L'], o['C'], zp)[0] + PI.nll_prior(o, zp)).cpu().numpy())
                     ZP.append(zp.cpu().numpy())
                 e, t = o['I'].cpu().numpy(), tgt['Ni'].cpu().numpy()
+                BG.append(o['bg'].cpu().numpy()); BG0.append(o['bg0'].cpu().numpy()); BGT.append(tgt['bgi'].cpu().numpy())
                 D.append(e - t); Z.append((e - t)/o['sig'].cpu().numpy()); Tt.append(t); E.append(e); NL.append(nll.cpu().numpy())
                 if tb.cr_ni is not None:
                     CR.append(tb.cr_ni[bi][tgt['ig']])
@@ -160,12 +171,14 @@ def main(argv=None):
         tb.w.add_scalar('validation/nll', float(np.mean(c(NL))), step); tb.w.add_scalar('validation/fraction_slope', fs, step)
         tb.w.add_scalar('validation/rmse_Ni_photons', float(np.sqrt(np.mean(c(D)**2))), step)
         tb.w.add_scalar('validation/zscore_Ni', float(np.std(c(Z))), step)
-        extra = {}
+        bt, mb = c(BGT), c(BGT).mean()
+        extra = dict(bg_rel_bias=float((c(BG) - bt).mean()/mb), bg_rel_rmse=float(np.sqrt(((c(BG) - bt)**2).mean())/mb),
+                     bg0_rel_bias=float((c(BG0) - bt).mean()/mb), bg0_rel_rmse=float(np.sqrt(((c(BG0) - bt)**2).mean())/mb))
         if NJ:
             zp = c(ZP)
-            extra = dict(val_nll_joint=float(np.mean(c(NJ))), zp_std_x=float(np.std(zp[:, 0])), zp_std_y=float(np.std(zp[:, 1])))
-            for k, v in extra.items():
-                tb.w.add_scalar(f'validation/{k}', v, step)
+            extra.update(val_nll_joint=float(np.mean(c(NJ))), zp_std_x=float(np.std(zp[:, 0])), zp_std_y=float(np.std(zp[:, 1])))
+        for k, v in extra.items():
+            tb.w.add_scalar(f'validation/{k}', v, step)
         tb.w.flush()
         return dict(val_nll=float(np.mean(c(NL))), fraction_slope=fs, matched=nm, recall=nm/max(ng, 1), **extra, int_crlb=res)
 
@@ -205,6 +218,8 @@ def load_pint(weights, dev='cuda'):
     M = json.loads((Path(weights).parent/'pint.json').read_text())
     A, _ = load_base(M['base'], dev)
     B = PI.PatchIntNet(**M['model']).to(dev)
+    if B.nbg and A.bg_frames != B.bg_frames:
+        raise ValueError(f'load_pint: B reads {B.bg_frames} per-frame bg maps, its base has bg_frames {A.bg_frames}')
     B.load_state_dict(torch.load(weights, map_location=dev)); B.eval()
     return A, B, PI.PSFTemplate(M['calib'], B.P, mode=M.get('psf_template', 'mean')), M
 
