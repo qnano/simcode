@@ -51,6 +51,8 @@ def alt_config(filename):
 
 
 class V1AltFront(V1Front):
+    ALLOW_BASE = True       # the model folder's v1net may be A itself (stage 'base'): the read-out gives the per-frame intensities
+
     def __init__(self, weights, int_cfg, meta=None, dev='cuda', **kw):
         super().__init__(weights, meta, dev=dev, **kw)
         from simcode.v1net import patch_int as PI

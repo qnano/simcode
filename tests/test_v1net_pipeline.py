@@ -135,7 +135,7 @@ def test_base_refused():
 def test_run_end_to_end(monkeypatch):
     from simcode import run as R, table as SP
     from simcode.v1net import infer
-    monkeypatch.setattr(infer, 'load_model', lambda w, m=None, dev='cuda': (StandIn().to(dev), dict(stage='p2' if 'p2' in os.path.basename(w) else 'int')))
+    monkeypatch.setattr(infer, 'load_model', lambda w, m=None, dev='cuda', allow_base=False: (StandIn().to(dev), dict(stage='p2' if 'p2' in os.path.basename(w) else 'int')))
     with tempfile.TemporaryDirectory() as d:
         truth = movie_tif(f'{d}/m.tif'); model_folder(f'{d}/model', pass2=True)
         R.main(['--movie', f'{d}/m.tif', '--calib', CALIB, '--model', f'{d}/model', '--out', f'{d}/out', '--chunk', '240'])

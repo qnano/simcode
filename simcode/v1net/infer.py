@@ -50,14 +50,20 @@ def metadata_path(weights, meta=None):
     return meta
 
 
-def load_model(weights, meta=None, dev='cuda'):
+def load_model(weights, meta=None, dev='cuda', allow_base=False):
     """v1net.pt (+ its v1net.json: next to it, or the path `meta`) -> (net in eval mode, meta dict). Only a V1NetI (stage 'int', with the
-    per-frame intensities) can feed the pattern step: a base V1Net (stage 'base') is refused."""
+    per-frame intensities) can feed the pattern step: a base V1Net (stage 'base') is refused, unless allow_base (a front-end that
+    takes the per-frame intensities from another read-out, processing/v1net_alt_front.py; the base's rows then have no Ni)."""
     import json, os
     from .model_i import V1NetI, V1NetP2
     M = json.load(open(metadata_path(weights, meta)))
     if M.get('stage') == 'p2':       # pass 2: the intensity net with the illumination input (forward(images, illum))
         net = V1NetP2(**M['model']).to(dev)
+        net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
+        return net, M
+    if M.get('stage') == 'base' and allow_base:
+        from .model import V1Net
+        net = V1Net(**M['model']).to(dev)
         net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
         return net, M
     if M.get('stage') != 'int':

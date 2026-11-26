@@ -137,7 +137,10 @@ def _collect(net, S6, nb, seed, p_min, dev):
             E['N'].append(d['N'][r]); E['zt'].append(lab['z'][g]); E['Nt'].append(lab['N'][g])
             E['ex'].append(d['x'][r] - lab['x'][g]); E['ey'].append(d['y'][r] - lab['y'][g]); E['ez'].append(d['z'][r] - lab['z'][g])
             for k in ('sx', 'sy', 'sz'): E[k].append(d[k][r])
-            E['eI'].append(d['Ni'][r] - lab['Ni'][g]); E['sI'].append(d['sNi'][r])
+            if d.get('Ni') is not None:
+                E['eI'].append(d['Ni'][r] - lab['Ni'][g]); E['sI'].append(d['sNi'][r])
+            else:          # a base V1Net (no per-frame intensities): position sigmas only
+                E['eI'].append(np.full(lab['Ni'][g].shape, np.nan)); E['sI'].append(np.ones(lab['Ni'][g].shape))
     E = {k: np.concatenate(v) for k, v in E.items()}
     E['_counts'] = dict(windows=nwin, gt=ngt, det=ndet, matched=int(len(E['N'])))
     return E
@@ -188,7 +191,7 @@ def main(argv=None):
     from simcode.v1net import infer
     from simcode.v1net.sim6 import Sim6
     dev = 'cuda'
-    net, meta = infer.load_model(a.model, None, dev)
+    net, meta = infer.load_model(a.model, None, dev, allow_base=True)      # a base V1Net: x / y / z factors only (no sNi)
     S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
     zr = tuple(float(v) for v in a.zr.split(','))
     edges = list(DEFAULT_EDGES)

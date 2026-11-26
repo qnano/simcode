@@ -46,7 +46,7 @@ class Movie:
 def front(monkeypatch, net):
     from simcode.v1net import infer
     from simcode.processing.v1net_front import V1Front
-    monkeypatch.setattr(infer, 'load_model', lambda w, m=None, dev='cuda': (net, dict(stage='int')))
+    monkeypatch.setattr(infer, 'load_model', lambda w, m=None, dev='cuda', allow_base=False: (net, dict(stage='int')))
     return V1Front('stand-in.pt', dev='cpu')
 
 

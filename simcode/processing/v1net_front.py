@@ -28,10 +28,12 @@ RAW_TH = 0.1          # rule 'v1' (DECODE nms): pixels with aggregated p above t
 
 
 class V1Front:
+    ALLOW_BASE = False      # a base V1Net (no per-frame intensities) only with another intensity read-out (V1AltFront)
+
     def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False, rule=None, sigma_scale=None):
         """sigma_scale: json path / dict of simcode.v1net.sigma_scale (per-photon-bin factors of the network sigmas), None = none"""
         from simcode.v1net import infer, sigma_scale as SS
-        self.net, self.meta = infer.load_model(weights, meta, dev)
+        self.net, self.meta = infer.load_model(weights, meta, dev, allow_base=self.ALLOW_BASE)
         self.SS = SS; self.sscale = SS.load(sigma_scale) if sigma_scale else None
         self.pass2 = pass2
         if pass2 != (self.meta.get('stage') == 'p2'):
