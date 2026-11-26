@@ -14,18 +14,24 @@ def match(out, lab, p_th=0.5, dxy=1., dz=0.5):
     """out [B, 1, C, H, W] (columns p, x, y, z, ...; N_i at 1 + n_base + i), lab: Sim6.labels dict. Matches per frame (Hungarian,
     sqrt((d_xy / 1 px)^2 + (d_z / 0.5 um)^2) <= 1). Returns dict with the estimate rows, the matches and counts."""
     est, ef = detections(out, p_th)
+    ie, ig = match_positions(est[:, 1:4], ef, lab, dxy, dz)
+    gf = lab['fov']
+    return dict(est=est, ef=ef, ie=ie, ig=ig, n_est=len(ef), n_gt=len(gf))
+
+
+def match_positions(xyz, ef, lab, dxy, dz):
     gf = lab['fov'].cpu().numpy()
     gx, gy, gz = (lab[k].cpu().numpy() for k in 'xyz')
     ie, ig = [], []
     for f in np.unique(np.concatenate([ef, gf])):
         e, g = np.flatnonzero(ef == f), np.flatnonzero(gf == f)
         if len(e) == 0 or len(g) == 0: continue
-        d = np.sqrt(((est[e, 1, None] - gx[g])**2 + (est[e, 2, None] - gy[g])**2)/dxy**2 + ((est[e, 3, None] - gz[g])**2)/dz**2)
-        r, c = linear_sum_assignment(d)
+        d = np.sqrt(((xyz[e, 0, None] - gx[g])**2 + (xyz[e, 1, None] - gy[g])**2)/dxy**2 + ((xyz[e, 2, None] - gz[g])**2)/dz**2)
+        r, c = linear_sum_assignment(np.where(d <= 1, d, min(d.shape) + 1.))
         k = d[r, c] <= 1
         ie.append(e[r[k]]); ig.append(g[c[k]])
     ie = np.concatenate(ie) if ie else np.zeros(0, int); ig = np.concatenate(ig) if ig else np.zeros(0, int)
-    return dict(est=est, ef=ef, ie=ie, ig=ig, n_est=len(ef), n_gt=len(gf))
+    return ie, ig
 
 
 def detections(out, p_th=0.5):

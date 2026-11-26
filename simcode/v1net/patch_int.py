@@ -63,20 +63,9 @@ def a_rows(out, p_min=0.3, rule=None):
 def match_rows(r, lab, dxy=1., dz=0.5):
     """Hungarian match of detection rows r (a_rows) to the labels (Sim6.labels) per scene, sqrt((d_xy / 1 px)^2 + (d_z / 0.5 um)^2) <= 1,
     exactly the rule of tb.match -> (ie, ig) index arrays (numpy) into the rows / labels."""
-    import numpy as np
-    from scipy.optimize import linear_sum_assignment
-    ef = r['b'].cpu().numpy(); ex, ey, ez = (r[k].float().cpu().numpy() for k in 'xyz')
-    gf = lab['fov'].cpu().numpy(); gx, gy, gz = (lab[k].cpu().numpy() for k in 'xyz')
-    ie, ig = [], []
-    for f in np.unique(np.concatenate([ef, gf])):
-        e, g = np.flatnonzero(ef == f), np.flatnonzero(gf == f)
-        if len(e) == 0 or len(g) == 0: continue
-        d = np.sqrt(((ex[e, None] - gx[g])**2 + (ey[e, None] - gy[g])**2)/dxy**2 + ((ez[e, None] - gz[g])**2)/dz**2)
-        rr, cc = linear_sum_assignment(d)
-        k = d[rr, cc] <= 1
-        ie.append(e[rr[k]]); ig.append(g[cc[k]])
-    cat = lambda v: np.concatenate(v) if v else np.zeros(0, int)
-    return cat(ie), cat(ig)
+    from .tb import match_positions
+    xyz = torch.stack([r[k] for k in 'xyz'], 1).detach().float().cpu().numpy()
+    return match_positions(xyz, r['b'].cpu().numpy(), lab, dxy, dz)
 
 
 def patch_centres(x, y, H, W):
