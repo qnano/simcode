@@ -44,6 +44,12 @@ standardised per channel like the head channels (buffers bgt_mu / bgt_sd, set_in
 bg0_t = the PSF-weighted mean of A's bg_t map over the patch, sum_q g_t,q bg_t,q / sum_q g_t,q (g = the valid-masked template; the
 weighting of the read-out, less noisy than the centre pixel and equal to it on a locally flat map), instead of bg_A f_t; the learned
 per-frame correction q_bg,t stays on top. maps(..., bgt=[B, T, H, W]) is then required.
+
+Neighbour locations (2026-11-26; PatchIntNet(nb_map=True), default off): 3 extra patch channels marking the OTHER detections of the
+window at their sub-pixel positions, a bilinear splat (4 pixels, weights summing to 1, pixel centres = integers) of every detection of
+the window's merged detection list (the pipeline's rows, p >= V1_CAND_PMIN; training: A's rows at the same p_min) carrying
+(a) its p, (b) log1p(N) / NB_LOGN (N = A's window photons), (c) z / NB_Z, the detection itself excluded (its own splat subtracted
+from its patch: nb_inputs). Not a PSF image: the network sees where the neighbours are and how bright, not a rendered model.
 """
 import torch
 import torch.nn as nn
@@ -52,6 +58,7 @@ import torch.nn.functional as F
 from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
 
 PP = 21          # patch size (px)
+NB_CH, NB_LOGN, NB_Z = 3, 10., 0.7   # neighbour channels: p, log1p(N) / NB_LOGN, z / NB_Z
 RENDER = 41      # the simulator's PSF render support (sim6 'detected' labels: psf_sum on 41 x 41)
 T = 6
 
@@ -112,6 +119,81 @@ def frame_fractions(frames):
     return lv/lv.sum(1, keepdim=True)
 
 
+# ------------------------------------------------------------------------------------------------ neighbour locations
+def nb_values(p, N, z):
+    """the NB_CH splat values of detections [n, NB_CH]: p, log1p(N) / NB_LOGN, z / NB_Z."""
+    return torch.stack([p.float(), torch.log1p(N.float().clamp(min=0))/NB_LOGN, z.float()/NB_Z], 1)
+
+
+def _bilinear(x, y):
+    """the 4 bilinear corners (integer pixel coords, pixel centres = integers) and weights of positions x, y [n] -> ix, iy, w [n, 4]."""
+    x0, y0 = torch.floor(x.float()), torch.floor(y.float())
+    fx, fy = x.float() - x0, y.float() - y0
+    ix = torch.stack([x0, x0 + 1, x0, x0 + 1], 1).long(); iy = torch.stack([y0, y0, y0 + 1, y0 + 1], 1).long()
+    w = torch.stack([(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy], 1)
+    return ix, iy, w
+
+
+def neighbour_maps(b, x, y, v, Bn, H, W):
+    """bilinear splat of detections (window b, position x, y, values v [n, C]) -> [Bn, C, H, W]; corners outside the image dropped."""
+    C = v.shape[1]
+    M = torch.zeros(Bn, C, H*W, device=v.device, dtype=torch.float32)
+    if len(b):
+        ix, iy, w = _bilinear(x, y)
+        ok = (ix >= 0) & (ix < W) & (iy >= 0) & (iy < H)
+        idx = (iy.clamp(0, H - 1)*W + ix.clamp(0, W - 1))                                  # [n, 4]
+        val = (w*ok)[:, None, :]*v.float()[:, :, None]                                     # [n, C, 4]
+        flat = (b.long()[:, None]*H*W + idx).reshape(-1)                                     # [n * 4]
+        M = M.permute(1, 0, 2).reshape(C, -1)
+        M.index_add_(1, flat, val.permute(1, 0, 2).reshape(C, -1))
+        M = M.reshape(C, Bn, H*W).permute(1, 0, 2)
+    return M.reshape(Bn, C, H, W).contiguous()
+
+
+def own_splat(x, y, v, cx, cy, H, W, P=PP):
+    """the splat of each detection's own entry (x, y, v [n, C]) in its patch (centre cx, cy) -> [n, C, P, P] (the same corners and
+    weights as neighbour_maps, corners outside the image dropped)."""
+    n, C = v.shape
+    out = torch.zeros(n, C, P*P, device=v.device, dtype=torch.float32)
+    if n:
+        ix, iy, w = _bilinear(x, y)
+        ok = (ix >= 0) & (ix < W) & (iy >= 0) & (iy < H)
+        px, py = ix - cx[:, None] + P//2, iy - cy[:, None] + P//2
+        ok = ok & (px >= 0) & (px < P) & (py >= 0) & (py < P)
+        idx = (py.clamp(0, P - 1)*P + px.clamp(0, P - 1))
+        val = (w*ok)[:, None, :]*v.float()[:, :, None]
+        out.scatter_add_(2, idx[:, None, :].expand(n, C, 4), val)
+    return out.reshape(n, C, P, P)
+
+
+def match_self(rows, nb, tol=1e-4):
+    """index of each row (b, x, y) in the neighbour list nb (same window, |dx|, |dy| < tol px), -1 where none."""
+    n = len(rows['b'])
+    j = torch.full((n,), -1, dtype=torch.long, device=rows['x'].device)
+    if n == 0 or len(nb['b']) == 0:
+        return j
+    for bb in torch.unique(rows['b']).tolist():
+        i = torch.nonzero(rows['b'] == bb)[:, 0]; k = torch.nonzero(nb['b'] == bb)[:, 0]
+        if len(k) == 0:
+            continue
+        dd = torch.maximum((rows['x'][i, None].float() - nb['x'][None, k].float()).abs(), (rows['y'][i, None].float() - nb['y'][None, k].float()).abs())
+        m, a = dd.min(1)
+        j[i[m < tol]] = k[a[m < tol]]
+    return j
+
+
+def nb_inputs(nb, rows, Bn, H, W, self_idx=None):
+    """neighbour inputs of a nb_map net: nb = the window's merged detection list (dict b, x, y, z, p, N), rows = the detections B reads
+    out (dict b, x, y); self_idx [n] = each row's index in nb (None: match_self) -> (nbm [Bn, NB_CH, H, W], nb_own for gather)."""
+    v = nb_values(nb['p'], nb['N'], nb['z'])
+    nbm = neighbour_maps(nb['b'], nb['x'], nb['y'], v, Bn, H, W)
+    j = match_self(rows, nb) if self_idx is None else self_idx
+    has = (j >= 0).float()[:, None]; jj = j.clamp(min=0)
+    if len(v) == 0:
+        return nbm, (rows['x'], rows['y'], torch.zeros(len(j), NB_CH, device=nbm.device))
+    return nbm, (nb['x'][jj], nb['y'][jj], v[jj]*has)
+
+
 # ------------------------------------------------------------------------------------------------ PSF template
 class PSFTemplate:
     """PSF templates in detected-photon units (module doc): calib_psf(calib, 41) at (offset, z), / its 41 x 41 sum, central P x P crop.
@@ -153,7 +235,7 @@ class PatchIntNet(nn.Module):
     NHEAD = 11
 
     def __init__(self, T=T, P=PP, ch=64, nblk=4, n_proj=16, n_feat=256, hidden=192, bf16=True, illum=False,
-                 input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0, bg_frames=1):
+                 input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0, bg_frames=1, nb_map=False):
         super().__init__()
         if pos_refine and not joint:
             raise ValueError('PatchIntNet: pos_refine needs joint=True (the refined prior is the mean of the joint Gaussian)')
@@ -164,13 +246,14 @@ class PatchIntNet(nn.Module):
         if self.bg_frames not in (1, T):
             raise ValueError(f'PatchIntNet: bg_frames {bg_frames}: 1 (window bg of A) or T = {T} (A\'s per-frame bg maps)')
         self.nbg = T if self.bg_frames > 1 else 0                    # A's per-frame bg channels (standardised) in the patch
+        self.nb_map = bool(nb_map); self.nnb = NB_CH if self.nb_map else 0      # neighbour-location channels
         self.register_buffer('head_mu', torch.zeros(self.NHEAD)); self.register_buffer('head_sd', torch.ones(self.NHEAD))
         self.register_buffer('feat_mu', torch.zeros(n_feat)); self.register_buffer('feat_sd', torch.ones(n_feat))
         self.register_buffer('stats_set', torch.zeros(()))
         if self.nbg:
             self.register_buffer('bgt_mu', torch.zeros(self.nbg)); self.register_buffer('bgt_sd', torch.ones(self.nbg))
         self.proj = nn.Conv2d(n_feat, n_proj, 1)
-        self.n_map = T + self.NHEAD + n_proj + self.nbg              # channels gathered from the full maps (besides the raw frames)
+        self.n_map = T + self.NHEAD + n_proj + self.nbg + self.nnb   # channels gathered from the full maps (besides the raw frames)
         cin = self.n_map + 4                                         # + g, cx, cy, valid
         self.cin = nn.Conv2d(cin, ch, 3, padding=1)
         self.blk = nn.Sequential(*[ResBlock(ch, 1 + (i % 2)) for i in range(nblk)])
@@ -217,25 +300,38 @@ class PatchIntNet(nn.Module):
             raise ValueError(f'PatchIntNet(bg_frames={self.bg_frames}) needs A\'s {self.nbg} per-frame bg maps bgt [B, {self.nbg}, H, W] '
                              '(joint_learned.a_bg_frames)')
 
-    def maps(self, frames, head, feat, bgt=None):
+    def maps(self, frames, head, feat, bgt=None, nbm=None):
         """full-resolution map [B, 6 + 6 + 11 + n_proj, H, W]: raw frames (photons, for the read-out), normalised frames, standardised head,
         projected standardised features (gradient flows into proj). bg_frames > 1: + A's T per-frame bg maps bgt, standardised (patch
-        channels) and raw (photons / px / frame, for the background start): [B, 6 + 6 + 11 + n_proj + T + T, H, W]."""
+        channels) and raw (photons / px / frame, for the background start): [B, 6 + 6 + 11 + n_proj + T + T, H, W]. nb_map: + the
+        neighbour maps nbm [B, NB_CH, H, W] (nb_inputs; all detections, the own one is subtracted per patch in gather) before the raw bg."""
         nh = (head - self.head_mu[None, :, None, None])/self.head_sd[None, :, None, None]
         nf = self.proj((feat - self.feat_mu[None, :, None, None])/self.feat_sd[None, :, None, None])
         parts = [frames.float(), (frames.float() - self.input_offset)*self.input_scale, nh, nf]
         if self.nbg:
             self._need_bgt(bgt)
-            parts += [(bgt.float() - self.bgt_mu[None, :, None, None])/self.bgt_sd[None, :, None, None], bgt.float()]
+            parts.append((bgt.float() - self.bgt_mu[None, :, None, None])/self.bgt_sd[None, :, None, None])
+        if self.nnb:
+            if nbm is None or nbm.shape[1] != self.nnb:
+                raise ValueError(f'PatchIntNet(nb_map=True) needs the neighbour maps nbm [B, {self.nnb}, H, W] (patch_int.nb_inputs)')
+            parts.append(nbm.float())
+        if self.nbg:
+            parts.append(bgt.float())
         return torch.cat(parts, 1)
 
-    def gather(self, M, b, x, y, z, bgA, tmpl, illum=None, angle=None, sxy=None, p=None):
+    def gather(self, M, b, x, y, z, bgA, tmpl, illum=None, angle=None, sxy=None, p=None, nb_own=None):
         """patches of the map M (maps()) at A's detections (b, x, y, z, window bg bgA) -> batch dict for forward. tmpl: PSFTemplate
         (angle [n, T]: the pattern angle of every frame, for a 'per_angle' template; ignored by 'mean'). joint nets: sxy [n, 2] = A's raw
-        lateral sigmas (px), p [n] = A's p."""
+        lateral sigmas (px), p [n] = A's p. nb_map nets: nb_own = (x, y, values [n, NB_CH]) of each detection's own entry in the
+        neighbour maps (nb_inputs; values 0 where it has none), subtracted from its patch."""
         H, W = M.shape[-2:]
         cx, cy, off = patch_centres(x.float(), y.float(), H, W)
         q = extract_patches(M, b, cy, cx, self.P)
+        if self.nnb:
+            if nb_own is None:
+                raise ValueError('PatchIntNet(nb_map=True).gather needs nb_own (patch_int.nb_inputs)')
+            j = 2*self.T + self.NHEAD + self.proj.out_channels + self.nbg                 # the neighbour channels in q
+            q = torch.cat([q[:, :j], q[:, j:j + self.nnb] - own_splat(*nb_own, cx, cy, H, W, self.P), q[:, j + self.nnb:]], 1)
         o = torch.arange(self.P, device=M.device) - self.P//2
         vy = ((cy[:, None] + o[None]) >= 0) & ((cy[:, None] + o[None]) < H)
         vx = ((cx[:, None] + o[None]) >= 0) & ((cx[:, None] + o[None]) < W)
@@ -370,11 +466,19 @@ def marginal_chol(o):
     return torch.linalg.cholesky(S + 1e-6*torch.eye(S.shape[-1], device=S.device))
 
 
-def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None):
+def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None, w_slope=0., slope_bins=None, slope_min=20):
     """nll_full / 6 + w_bg x mean (bg_t - bg_true,t)^2 / (bg_true,t + 1) (the emitter trainer's terms) -> loss, parts.
     Joint nets (o has 'C'): pos = (txy [n, 2] true positions, xy [n, 2] A's positions); the intensity term is the conditional NLL given
     the prior error (nll_joint), plus the prior's 2-D NLL (constant in B without pos_refine): the joint NLL of (x, y, I_1..I_T), as
-    simcode.training.losses.loss_terms (nll_I / T + nll_p)."""
+    simcode.training.losses.loss_terms (nll_I / T + nll_p).
+    w_slope > 0 (default 0: the loss above exactly): + the modulation-slope term of the joint intensity solve (joint_learned.slope_term:
+    w_slope x (OLS slope of the estimated on the true per-frame fractions - 1)^2, per bin of the true window photons slope_bins)."""
+    if w_slope > 0:
+        from .joint_learned import slope_term
+        loss, parts = pint_loss(o, Ig, bgt, w_bg, pos)
+        st, sp = slope_term(o['I'], Ig, w_slope, slope_bins, slope_min)
+        parts.update(sp)
+        return (loss if st is None else loss + st), parts
     l_bg = (((o['bg'] - bgt)**2)/(bgt + 1.)).mean()
     if 'C' not in o:
         nll, _ = nll_full(Ig, o['I'], o['L'])

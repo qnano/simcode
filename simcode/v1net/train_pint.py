@@ -21,6 +21,9 @@ pass-1 pint.pt (PatchIntNet.load_pass1: cin_il zero, so step 0 = the pass-1 net)
 Per-frame background (2026-11-26): model bg_frames defaults to A's bg_frames, so a B on a bg_frames = 6 base (base_v5 family) reads A's
 six per-frame bg maps (patch channels + the background start, patch_int module doc); a window-bg base gives the unchanged path.
 Validation logs the per-frame bg error of B (bg_t) and of its start (bg0_t) against the true per-frame bg at the emitter pixel.
+Modulation-slope term (2026-11-26, off by default): w_slope, slope_bins, slope_min as the joint intensity solve (joint_learned.slope_term).
+Neighbour locations (model {"nb_map": true}, off by default): the neighbour list = A's rows at p >= nb_pmin (default 0.2 = the pipeline's
+V1_CAND_PMIN, its candidate list), splatted into 3 channels, each detection's own entry excluded (patch_int.nb_inputs).
 Outputs: out/pint.pt (state dict), out/pint.json (model kwargs, base, calib), last.ckpt, train.log, tb/.
 """
 import argparse
@@ -55,7 +58,7 @@ def calibrate_inputs(readout, base, sim):
     readout.set_input_stats(head, feat, PI.a_bg_frames(base, out) if readout.nbg else None)
 
 
-def prepare(S, A, sc, p_min, illum=False):
+def prepare(S, A, sc, p_min, illum=False, nb_pmin=None):
     """scene -> (frames, A's head / feature maps, matched rows of A's detections, matched labels Ni [n, 6], bgi [n, 6], z, ...)."""
     lab = S.labels(sc)
     frames = sc['frames'][:, S.mid*6:(S.mid + 1)*6].float()
@@ -66,6 +69,10 @@ def prepare(S, A, sc, p_min, illum=False):
     sel = {k: r[k][ie] for k in ('b', 'x', 'y', 'z', 'bg', 'N', 'p', 'sx', 'sy')}
     sel['illum'] = S.illumination(sc) if illum else None
     sel['bgt'] = PI.a_bg_frames(A, out)                                              # A's per-frame bg maps (bg_frames 6 base) or None
+    if nb_pmin is not None:      # neighbour list (nb_map nets): A's rows at the pipeline's candidate p, each selected row's own entry
+        rn = PI.a_rows(out, nb_pmin, model=A)
+        sel['nb'] = {k: rn[k] for k in ('b', 'x', 'y', 'z', 'p', 'N')}
+        sel['nb_self'] = PI.match_self(sel, sel['nb'])
     sel['angle'] = (sc['steps'][:, S.mid*6:(S.mid + 1)*6].long()//3)[sel['b']]       # pattern angle of every frame ('per_angle' templates)
     tgt = dict(Ni=lab['Ni'][ig].float(), bgi=lab['bgi'][ig].float(), ig=ig.cpu().numpy(), n_det=len(r['p']), n_gt=len(lab['x']),
                txy=torch.stack([lab['x'][ig], lab['y'][ig]], 1).float())
@@ -76,7 +83,14 @@ def run_B(B, frames, head, feat, sel, tmpl):
     """B on the selected detections (joint nets: A's raw sx, sy and p as inputs; pass-2 nets: the illumination; bg_frames > 1 nets:
     A's per-frame bg maps). The output also carries bg0 = B's per-frame background start (bg_start, not part of forward)."""
     jk = dict(sxy=torch.stack([sel['sx'], sel['sy']], 1), p=sel['p']) if B.joint else {}
-    d = B.gather(B.maps(frames, head, feat, sel.get('bgt') if B.nbg else None), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl,
+    if B.nnb:
+        if 'nb' not in sel:
+            raise ValueError('run_B: a nb_map net needs prepare(..., nb_pmin=...)')
+        nbm, own = PI.nb_inputs(sel['nb'], sel, frames.shape[0], *frames.shape[-2:], self_idx=sel['nb_self'])
+        jk['nb_own'] = own
+    else:
+        nbm = None
+    d = B.gather(B.maps(frames, head, feat, sel.get('bgt') if B.nbg else None, nbm), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl,
                  illum=sel.get('illum'), angle=sel['angle'], **jk)
     o = B(d)
     o['bg0'] = B.bg_start(d)
@@ -103,7 +117,7 @@ def main(argv=None):
     cfg = dict(seed=20261125, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
                weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, p_min_train=0.3, val_batches=16,
                log_every=500, save_every=5000, resume=True, tb_crlb_every=500,
-               psf_template='mean', init=None, pert_model='real')
+               psf_template='mean', init=None, pert_model='real', w_slope=0., slope_bins=None, slope_min=20, nb_pmin=0.2)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -126,7 +140,8 @@ def main(argv=None):
     S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
     Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
     # validation: fixed batches, A's maps / matched detections at p >= 0.5 precomputed (A frozen)
-    V = [prepare(Sv, A, sc, 0.5, p2) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+    nbp = cfg['nb_pmin'] if B.nnb else None
+    V = [prepare(Sv, A, sc, 0.5, p2, nbp) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
     tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v[5] for v in V])
     opt = torch.optim.AdamW([p for p in B.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
@@ -137,7 +152,7 @@ def main(argv=None):
     if not bool(B.stats_set):         # (an init state dict carries its stats)
         calibrate_inputs(B, A, S)
     (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
-    meta = dict(model=mk, base=cfg['base'], calib=cfg['calib'], init=cfg['init'], pert_model=cfg['pert_model'] if p2 else None, psf_template=cfg['psf_template'], patch=B.P, render=PI.RENDER, photon_label=cfg['photon_label'],
+    meta = dict(model=mk, nb_pmin=cfg['nb_pmin'] if B.nnb else None, base=cfg['base'], calib=cfg['calib'], init=cfg['init'], pert_model=cfg['pert_model'] if p2 else None, psf_template=cfg['psf_template'], patch=B.P, render=PI.RENDER, photon_label=cfg['photon_label'],
                 units='I_t photoelectrons per frame (detected photons), bg_t per frame per pixel')
     log = open(out/'train.log', 'a')
 
@@ -188,11 +203,12 @@ def main(argv=None):
     t0, run, nem = time.time(), [], []
     for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
-        frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'], p2)
+        frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'], p2, nbp)
         if len(tgt['Ni']) < 2:
             continue
         o = run_B(B, frames, head, feat, sel, tmpl)
-        loss, parts = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], cfg['w_bg'], pos_of(sel, tgt) if B.joint else None)
+        loss, parts = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], cfg['w_bg'], pos_of(sel, tgt) if B.joint else None,
+                                   cfg['w_slope'], cfg['slope_bins'], cfg['slope_min'])
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)

@@ -454,20 +454,30 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
         if bool(k.any()):
             l_f = ((o['I'][k]/Se[k] - Ig[k]/St[k])**2).sum(1).mean()
             loss = loss + w_frac*l_f; parts['frac'] = float(l_f.detach())
-    if w_slope > 0 and len(Ig) > 10:      # conditional unbiasedness of the fractions: OLS slope (est on true) = 1
-        if not slope_bins:
-            sl = fraction_slope_t(o['I'], Ig)
-            loss = loss + w_slope*(sl - 1)**2; parts['slope'] = float(sl.detach())
-        else:      # per bin of the TRUE window photons (edges slope_bins): every brightness class unbiased, mean over the filled bins
-            Nt = Ig.sum(1); e = list(slope_bins) + [float('inf')]; ls, n = 0., 0
-            for lo, hi in zip(e[:-1], e[1:]):
-                k = (Nt >= lo) & (Nt < hi)
-                if int(k.sum()) >= slope_min:
-                    sl = fraction_slope_t(o['I'][k], Ig[k]); ls = ls + (sl - 1)**2; n += 1
-                    parts[f'slope_{lo:g}'] = float(sl.detach())
-            if n:
-                loss = loss + w_slope*ls/n
+    st, sp = slope_term(o['I'], Ig, w_slope, slope_bins, slope_min)
+    parts.update(sp)
+    if st is not None:
+        loss = loss + st
     return loss, parts
+
+
+def slope_term(I, Ig, w_slope, slope_bins=None, slope_min=20):
+    """the modulation-slope term (conditional unbiasedness of the fractions: OLS slope est on true = 1) -> (term or None, parts):
+    w_slope (slope - 1)^2 over all emitters, or with slope_bins the mean over the bins of the TRUE window photons (edges slope_bins,
+    last bin open; bins with >= slope_min emitters) of (slope - 1)^2, x w_slope. Used by jsolve_loss and patch_int.pint_loss."""
+    parts = {}
+    if not (w_slope > 0 and len(Ig) > 10):
+        return None, parts
+    if not slope_bins:
+        sl = fraction_slope_t(I, Ig); parts['slope'] = float(sl.detach())
+        return w_slope*(sl - 1)**2, parts
+    Nt = Ig.sum(1); e = list(slope_bins) + [float('inf')]; ls, n = 0., 0
+    for lo, hi in zip(e[:-1], e[1:]):
+        k = (Nt >= lo) & (Nt < hi)
+        if int(k.sum()) >= slope_min:
+            sl = fraction_slope_t(I[k], Ig[k]); ls = ls + (sl - 1)**2; n += 1
+            parts[f'slope_{lo:g}'] = float(sl.detach())
+    return (w_slope*ls/n if n else None), parts
 
 
 def a_bg_frames(A, out):

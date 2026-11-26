@@ -34,6 +34,7 @@ pattern estimated from the pass-1 run): its per-frame illumination maps (process
 pass-2 network) are B's extra input. The chain pass 1 -> pattern -> pass 2 -> re-estimated pattern -> solve is two runs: the pass-1 run,
 then a run with this config whose own pattern stage re-estimates the pattern from the pass-2 intensities.
 A B on a bg_frames = 6 base (PatchIntNet bg_frames 6) gets A's per-frame bg maps of the window (patch_int.a_bg_frames), as the jsolve start.
+A nb_map B gets the neighbour-location channels of the rows it reads out (all candidates of the window, p >= V1_CAND_PMIN; patch_int.nb_inputs).
 """
 import json, os
 import numpy as np, torch
@@ -129,7 +130,10 @@ class V1AltFront(V1Front):
         if B.joint:
             jk = dict(sxy=torch.stack([d_raw['sx'], d_raw['sy']], 1), p=d_raw['p'])
         il = self._illum(frames, ctx) if B.illum else None
-        o = B(B.gather(B.maps(frames, head, feat, self._bg_t0 if B.nbg else None), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB, illum=il, **jk))
+        nbm = None
+        if B.nnb:      # neighbour locations: the window's own candidate list (these rows, p >= V1_CAND_PMIN), each row itself excluded
+            nbm, jk['nb_own'] = self.PI.nb_inputs(d, d, frames.shape[0], *frames.shape[-2:], self_idx=torch.arange(len(d['b']), device=d['x'].device))
+        o = B(B.gather(B.maps(frames, head, feat, self._bg_t0 if B.nbg else None, nbm), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB, illum=il, **jk))
         if full:
             return o
         return o['I'].float(), o['L'].float(), o['bg'].float()
