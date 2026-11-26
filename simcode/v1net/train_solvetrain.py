@@ -18,7 +18,7 @@ x, y, z, brightness, per-frame bg), A's prior RMSE, per-frame modulation slope v
 window-intensity bias, C's intensity NLL, median s_cal.
 Config keys: live, base, init (C checkpoint: a train_jlearn ckpt or jsolve.pt), init_config (its config.resolved.json), seed, batch, size,
 label_min, photon_label, p_joint, steps, lr, warmup, weight_decay, grad_clip, w_int, err_cut, pert_model, pert_scale, cmult, cov_scale,
-value ('solve' | 'refined'), max_step, solve_cal {box, mix_T, prior_off}, val_batches, log_every, save_every, out.
+exact_step (one projected exact-Hessian step after LM30, default false, value 'solve'), value ('solve' | 'refined'), max_step, solve_cal {box, mix_T, prior_off}, val_batches, log_every, save_every, out.
 """
 import argparse
 import json
@@ -87,7 +87,7 @@ def run_solve(I, L, r0, sp, Cj, pt, sc):
     Ii, Sig, r0i, spi, Cji = DS.make_inputs(I.detach(), L.detach(), r0, sp, Cj, sc['cov_scale'])
     md = DS.find_modes(Ii, Sig, r0i, spi, pt, Cji, box=sc['box'], cmult=sc['cmult'], temp=sc['mix_T'])
     o = DS.solve_layer(I, L, r0, sp, pt, Cj, md, c=sc['cmult'], a=sc['cov_scale'], value=sc['value'], max_step=sc['max_step'],
-                       newton=sc.get('newton', 0))
+                       newton=sc.get('newton', 0), exact_step=sc.get('exact_step', False))
     return o, md
 
 
@@ -166,7 +166,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261126, batch=32, size=64, halo=0, label_min=150, photon_label='detected', p_joint=0.5, steps=3000, lr=5e-5,
                warmup=200, weight_decay=1e-4, grad_clip=1.0, w_int=0.0, err_cut=0.75, pert_model='real', pert_scale=1.0, cmult=0.0,
-               cov_scale=1.0, value='solve', max_step=0.5, newton=0, solve_cal=dict(box=1.5, mix_T=1.0, prior_off=[0., 0.]),
+               cov_scale=1.0, value='solve', max_step=0.5, newton=0, exact_step=False, solve_cal=dict(box=1.5, mix_T=1.0, prior_off=[0., 0.]),
                val_batches=8, log_every=250, save_every=1000, w_bg=0.1, w_slope=10.0, slope_bins=[150, 400, 700, 1000, 1500],
                psf_crlb=None)
     cfg.update(json.loads(a.config.read_text()))
@@ -178,7 +178,7 @@ def main(argv=None):
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
     A, C, jf, mk, icfg = load_c(cfg['init'], cfg['init_config'], dev)
-    sc = dict(cfg['solve_cal']); sc.update(cmult=cfg['cmult'], cov_scale=cfg['cov_scale'], value=cfg['value'], max_step=cfg['max_step'], newton=cfg['newton'])
+    sc = dict(cfg['solve_cal']); sc.update(cmult=cfg['cmult'], cov_scale=cfg['cov_scale'], value=cfg['value'], max_step=cfg['max_step'], newton=cfg['newton'], exact_step=cfg['exact_step'])
     if any(sc['prior_off']): raise ValueError('prior_off != 0 not supported in the pilot')
     kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], illum=True, pert_model=cfg['pert_model'])
     S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], **kw)

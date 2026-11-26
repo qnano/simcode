@@ -210,8 +210,9 @@ def _bounds(st, box, q0=None, Tn=T):
 
 def _project(q, lo, hi):
     q = torch.maximum(torch.minimum(q, hi), lo)
-    toff = torch.minimum(torch.maximum(q[:, 4], q[:, 3] + 0.25), hi[:, 4])
-    return torch.cat([q[:, :4], toff[:, None]], 1)
+    ton = torch.minimum(q[:, 3], hi[:, 4] - 0.25)
+    toff = torch.maximum(q[:, 4], ton + 0.25)
+    return torch.cat([q[:, :3], ton[:, None], toff[:, None]], 1)
 
 
 def _free_mask(q, kinetic, lo, hi, Tn=T, tol=1e-5):
@@ -273,11 +274,12 @@ def refine(q, th, kinetic, lo, hi, steps=3, Tn=T):
     return q
 
 
-def solve_layer(I, L, r0, sp, pt, Cj, modes, c=0.0, a=1.0, newton=0, value='solve', max_step=0.5, Tn=T):
+def solve_layer(I, L, r0, sp, pt, Cj, modes, c=0.0, a=1.0, newton=0, value='solve', max_step=0.5, Tn=T, exact_step=False):
     """differentiable solve (module doc) on the mode structure `modes` (find_modes on the same inputs, detached). Inputs may be float64.
     value 'solve' (default): the forward values are exactly the existing solve's (each mode at its LM end point p*), the gradient is the
       implicit-function derivative at p* (exact Hessian there); modes whose remaining Newton step exceeds max_step x their Fisher sd
       (not converged by the solve's 30 LM iterations) get no position gradient (counted in 'unconv').
+    exact_step=True: take one cost-decreasing projected exact-Hessian step at the LM endpoint before implicit differentiation.
     value 'refined': `newton` damped Newton steps on the exact cost from p* first, then the implicit step (value = the stationary point;
       the reference of the finite-difference gradient check).
     Returns dict r [n,2] (posterior mean), s_cal [n,2], s_pm, spread_pm, R [n,M,2], S [n,M,2], w [n,M], Q [n,M], ill [n,M] (free Hessian
@@ -293,7 +295,10 @@ def solve_layer(I, L, r0, sp, pt, Cj, modes, c=0.0, a=1.0, newton=0, value='solv
     q0 = torch.cat([P[:, :3], P[:, 4:6]], 1)
     kinetic = modes['kinetic'][None].expand(n, M).reshape(-1)
     lo, hi = _bounds(modes['st'].to(dt).reshape(n * M, 2), modes['box'], q0, Tn)
-    q_ref = refine(q0, th, kinetic, lo, hi, newton, Tn) if (newton > 0 and value == 'refined') else q0
+    if exact_step and value != 'solve':
+        raise ValueError("exact_step requires value='solve'")
+    steps = newton if value == 'refined' else int(exact_step)
+    q_ref = refine(q0, th, kinetic, lo, hi, steps, Tn) if steps else q0
     fr = _free_mask(q_ref, kinetic, lo, hi, Tn)
     # implicit step: delta = -H^-1 g(q_ref; theta) (H detached): d delta / d theta = the implicit derivative of the argmin
     qq = q_ref.detach().clone().requires_grad_(True)
@@ -312,7 +317,7 @@ def solve_layer(I, L, r0, sp, pt, Cj, modes, c=0.0, a=1.0, newton=0, value='solv
         q_out = q_ref + (delta - delta.detach())
     else:
         unconv = torch.zeros_like(ok)
-        q_out = q_ref - torch.where(ok[:, None], d, torch.zeros_like(d))
+        q_out = _project(q_ref - torch.where(ok[:, None], d, torch.zeros_like(d)), lo, hi)
     # mode cost and Fisher sd at q_out (values: at q_ref for 'solve')
     cost, rI, JI, rp = cost_terms(q_out, th, Tn)
     cov = fisher_cov(JI, th['sp'], free_cols)
