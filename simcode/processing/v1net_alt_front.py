@@ -103,28 +103,31 @@ class V1AltFront(V1Front):
         ih = torch.nonzero(hi)[:, 0]; il = torch.nonzero(~hi)[:, 0]
         I = torch.zeros(n, T, device=dev); var = torch.zeros(n, T, device=dev)
         rn2b = rn2[None].expand(frames.shape[0], *rn2.shape)
-        coef = None
+        fits = []
         if len(ih):
             sxyz = torch.stack([d_raw['sx'], d_raw['sy'], d_raw['sz']], 1)[ih].float()
             o = JF.fit(frames, bgA, d['b'][ih], d['x'][ih], d['y'][ih], d['z'][ih], rn2=rn2b, N_init=d_raw['N'][ih], sxyz=sxyz,
                        pos_scale=torch.tensor(J['pos_scale'], device=dev, dtype=torch.float32), cond=False)
             self.stats['n_unconverged'] += o['n_unconverged']
-            I[ih] = o['I_pc']; var[ih] = o['sig_pc']**2; coef = o['bg_coef']
+            I[ih] = o['I_pc']; var[ih] = o['sig_pc']**2
+            fits.append((ih, o['bg_coef']))
             self.stats['kappa_sum'] += float(o['kappa'].sum()); self.stats['kappa_n'] += int(o['kappa'].numel())
         if len(il):          # low-p detections: own intensity, all others fixed (the jointly fitted high-p ones, the low-p ones at 0)
             m = I.clone(); m[il] = 0
             o2 = JF.fit(frames, bgA, d['b'], d['x'], d['y'], d['z'], rn2=rn2b, neighbour_fixed=m, cond=False)
             I[il] = o2['I'][il]; var[il] = o2['sig'][il]**2
-            if coef is None: coef = o2['bg_coef']
+            fits.append((il, o2['bg_coef']))
         self.stats['n_lowp'] += int(len(il))
         # per-frame bg per pixel at the detection: b0_t (A's map x f_t) + the affine correction at the centre pixel
         Bn, _, H, W = frames.shape
         cx = torch.round(d['x'].float()).long().clamp(0, W - 1); cy = torch.round(d['y'].float()).long().clamp(0, H - 1)
         f = self.PI.frame_fractions(frames)
         bg_t = bgA[d['b'], cy, cx][:, None]*f[d['b']]
-        if coef is not None and coef.shape[-1]:
-            Pk = self.JI.poly_basis(H, W, coef.shape[-1], dev)                      # [K, HW]
-            bg_t = bg_t + (coef[d['b']]*Pk[:, cy*W + cx].T[:, None, :]).sum(-1)
+        for idx, coef in fits:
+            if coef.shape[-1]:
+                basis = self.JI.poly_basis(H, W, coef.shape[-1], dev)
+                pixel = cy[idx] * W + cx[idx]
+                bg_t[idx] += (coef[d['b'][idx]] * basis[:, pixel].T[:, None, :]).sum(-1)
         return I, var, bg_t
 
     def _jsolve(self, frames, head, feat, bgA, d, d_raw, rn2):
@@ -143,7 +146,7 @@ class V1AltFront(V1Front):
             I[il] = Io; L[il] = torch.diag_embed(vo.clamp(min=1e-6).sqrt())
             Bn, _, H, W = frames.shape
             cx = torch.round(d['x'][il].float()).long().clamp(0, W - 1); cy = torch.round(d['y'][il].float()).long().clamp(0, H - 1)
-            bg_t[il] = o['bgmap'].reshape(Bn, T, -1)[d['b'][il], :, cy*W + cx].float()     # the learned map (no affine terms)
+            bg_t[il] = o['fitted_bg'][d['b'][il], :, cy, cx].float()
         self.stats['n_lowp'] += int(len(il))
         return I, L, bg_t
 

@@ -309,7 +309,8 @@ class JointLearnedNet(nn.Module):
             model1 = mu1 - bl.detach() - polyc
             wres1 = ((yv - mu1)/V.sqrt()).clamp(-8, 8)
             pix = (cy.clamp(0, H - 1)*W + cx.clamp(0, W - 1))
-            bg_t = (bl.detach() + polyc)[b, :, pix]
+            fitted_bg = bl.detach() + polyc
+            bg_t = fitted_bg[b, :, pix]
         # ---- per-emitter head
         if n:
             pin, valid = self._patch_inputs(aI, rs(model1), rs(wres1)/2, g.detach(), b, cx, cy, I1.detach())
@@ -338,7 +339,7 @@ class JointLearnedNet(nn.Module):
         out = dict(n_unconverged=n_unconverged, I=I, L=L, sig=sig, I_solve=I1, var_solve=var, vif=vif, overlap=ovl, scale=scale, rel_common=rr, bg_t=bg_t,
                    bgmap=rs(bl), xyz=xyz, I0=I0, logw=rs(m))
         if extra:
-            out.update(Wt=Wt.detach(), mu=mu1, V=V, N=N, slot=slot)
+            out.update(Wt=Wt.detach(), fitted_bg=rs(fitted_bg), mu=mu1, V=V, N=N, slot=slot)
         return out
 
     # -------------------------------------------------------------- read-out of detections outside the joint set
