@@ -90,7 +90,7 @@ class Sim6:
         bgmap = scene['bg'][:, sl].sum(1)
         fov = g['fov'][keep].long()
         xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
-        out = dict(fov=fov, x=g['x'][keep] - h, y=g['y'][keep] - h, z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
+        out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
                    bg=bgmap[fov, yi, xi])
         # per-frame background at the emitter's pixel [n, 6] and the read-noise variance there [n] (the per-frame intensity CRLB of tb.py)
         out['bgi'] = scene['bg'][:, sl][fov, :, yi, xi]
@@ -141,6 +141,10 @@ class Sim6:
         """[B, 6] pattern angle (step // 3) of every frame of the input window."""
         return (scene['steps'][:, self.mid*W:(self.mid + 1)*W]//3).long()
 
+    def supervised_grid(self, tensor):
+        h = self.halo
+        return tensor[..., h:-h, h:-h] if h else tensor
+
     def make(self, scene, intensities=False, bg_frames=1):
         """-> (frames [B, 6, H, W], targets). targets: base (x, y, z, bg, N) or, with intensities, + N_0..N_5 (build_targets_i);
         bg_frames > 1 (V1Net(bg_frames=6)): targets = (those GMM targets, the per-frame bg maps [B, 6, H, W], self.bg_frames)."""
@@ -154,5 +158,5 @@ class Sim6:
         else:
             t, f = build_targets(act, xyz, p['bg'], p['N']), frames
         if bg_frames > 1:
-            t = (t, self.bg_frames(scene))
+            t = (t, self.supervised_grid(self.bg_frames(scene)))
         return f, t

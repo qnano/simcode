@@ -106,7 +106,7 @@ def main(argv=None):
     def validate(step=None, images=False, crlb_ratio=False):
         net.eval()
         with torch.no_grad():
-            outs = [call(net, f) for f, _ in vb]
+            outs = [Sv.supervised_grid(call(net, f)) for f, _ in vb]
             v = float(np.mean([float(loss_fn(o, t)) for o, (_, t) in zip(outs, vb)]))
             ic = {}
             if step is not None:
@@ -131,7 +131,7 @@ def main(argv=None):
     for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)*g.get('lr_scale', 1.)
         f, t = S.make(sc, inten, bgT)
-        loss = loss_fn(call(net, f), t)
+        loss = loss_fn(S.supervised_grid(call(net, f)), t)
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
