@@ -1,5 +1,6 @@
 """Regression tests of the v1net pass-1 front (processing/v1net_front.py), CPU only (a stand-in network, a tiny in-memory movie):
   z      the exported z is relative to the calibration's focal plane (px of the lateral pixel), as the other models' rows (review 2026-11-26 #1)
+  sI     sI has the shape [n, 6] (per-frame marginal sds = the row norms of L), as processing/pass1_inference (review #12)
 Run: python -m pytest tests/test_v1fix_front.py"""
 import numpy as np
 import pytest
@@ -62,3 +63,12 @@ def test_z_relative_to_focus(monkeypatch):
     assert np.allclose(R['z'], 1.0, atol=1e-5), R['z']
     assert np.allclose(R['sz'], 0.1*10, atol=1e-5)          # the sd is only scaled (0.1 um -> 1 px), no offset
 
+
+
+def test_sI_per_frame(monkeypatch):
+    f = front(monkeypatch, OneEmitter())
+    R, _ = f.run_chunk(Movie(), cal(), 0, 12, crop=(0, 0, 16), margin=0, pad=0)
+    n = len(R['x'])
+    assert R['sI'].shape == (n, T) and R['L'].shape == (n, T, T)
+    assert np.allclose(R['sI'], np.sqrt((R['L']**2).sum(-1)))
+    assert np.allclose(R['sI'][0], 5. + np.arange(T))

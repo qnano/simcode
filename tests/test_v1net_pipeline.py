@@ -97,11 +97,11 @@ def test_front_columns():
         front = V1Front(f'{d}/model/v1net.pt')
         R, info = front.run_chunk(open_movie(f'{d}/m.tif'), load_calib(CALIB), 0, 24, crop=(5, 5, 110))
     n = len(R['x']); assert n > 0
-    ref = dict(wstart=(), x=(), y=(), sx=(), sy=(), z=(), sz=(), bzx=(), bzy=(), p=(), phot=(), phot_t=(6,), I=(6,), sI=(), bg=(), L=(6, 6),
+    ref = dict(wstart=(), x=(), y=(), sx=(), sy=(), z=(), sz=(), bzx=(), bzy=(), p=(), phot=(), phot_t=(6,), I=(6,), sI=(6,), bg=(), L=(6, 6),
                C=(6, 2), out=(), tc=(), frame=(), x_det=(), y_det=())      # the columns of the pass-1 chunk files of the other models
     for k, s in ref.items():
         assert k in R and R[k].shape == (n, *s), (k, R[k].shape if k in R else None)
-    assert np.allclose(R['L'][:, np.arange(6), np.arange(6)], np.sqrt((R['sI'] ** 2)[:, None] * 0 + R['L'][:, np.arange(6), np.arange(6)] ** 2))
+    assert np.allclose(R['sI'], np.sqrt((R['L'] ** 2).sum(-1)))       # per-frame marginal sds (diagonal L: its diagonal)
     assert (R['L'][:, 0, 1] == 0).all() and (R['C'] == 0).all()
     assert R['wstart'].dtype == np.int64 and R['out'].dtype == bool
     assert info['S'] == 120 and info['own'] == (0, 24)

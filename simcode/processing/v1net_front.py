@@ -107,7 +107,7 @@ class V1Front:
             L = d['L'] if d.get('L') is not None else torch.diag_embed(d['sNi'])
             bgf = d['bg_t'].mean(1) if d.get('bg_t') is not None else d['bg'] / T
             r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=(d['z'] - zfocus) * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
-                     phot=I.sum(1), phot_t=I, I=I, sI=d['sNi'].pow(2).sum(1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
+                     phot=I.sum(1), phot_t=I, I=I, sI=L.square().sum(-1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
                      out=out, tc=tc, frame=fabs, x_det=gx, y_det=gy, N_net=d['N'], sN_net=d['sN'])
             rows.append({k_: v.float().cpu().numpy() if v.is_floating_point() else v.cpu().numpy() for k_, v in r.items()})
         if not rows:
