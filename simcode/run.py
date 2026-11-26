@@ -34,7 +34,7 @@ is a model folder whose model.json entry has {"v1net": "v1net.pt", "v1net_json":
 detection rule of pass 1 (simcode.v1net.decode_rules: a name -- "merge" (default, offset-aware merging), "merge_soft", "merge2", "v1" (the previous
 raw_th + 3 x 3 aggregation rule), "decode" -- or {"rule": name, kwargs...}), "cal_sim": optional
 solve calibration (default v1net.infer.DEFAULT_CAL, written to <out>/cal_v1net.json), "v1net_sigma_scale": optional json of per-photon-bin
-sigma factors (simcode/v1net/sigma_scale.py)}; its photons are detected photons (processing/v1net_front.V1_PHOT_RATIO): pass 1 = the network on every 6-frame window
+sigma factors (simcode/v1net/sigma_scale.py)}; the active readout metadata sets the photon convention: pass 1 = the network on every 6-frame window
 (processing/v1net_front.py: N_i -> I, sigma N_i -> L, position prior x, y, sx, sy), then the same pattern estimation and explicit
 pattern solve as for the other models; pass 2 (model.json "v1net_pass2": weights of a stage-3 V1NetP2, "v1net_pass2_json", optional "cal_sim_pass2"): the
 intensity network with the estimated pattern's illumination maps as extra input (same detections and positions, new N_i and sigmas), then the
@@ -94,7 +94,7 @@ def build_parser():
                     'fp32 are opt-in (fp32 / tf32: slower)')
     ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to the model photons the '
                     'pattern estimation constants were set in (run_uncalibrated --phot_scale): 0 = auto (1, or '
-                    'processing/v1net_front.V1_PHOT_RATIO for a V1NetI model); e.g. the measured detected / model photon ratio of a data set')
+                    'processing/v1net_front.V1_PHOT_RATIO for detected photon labels); e.g. the measured detected / model photon ratio of a data set')
     ap.add_argument('--cov_scale_fit', default='model', choices=('model', '0', '1'), help='pattern stage: fit the covariance scale a of the '
                     'network intensity covariance with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2)); model = the model.json '
                     'key pattern_cov_scale (default false: c only, as before)')
@@ -271,9 +271,9 @@ def _stages(a, N, cal, Units, atomic_json):
     px = spsf.read_calib(config.resolve(a.calib))['pixelsize_um'] * 1e3
     crop = tuple(float(v) for v in a.crop.split(',')) if a.crop else SP.run_crop(a.out)
     from simcode.processing.common import CAND_PMIN
+    from simcode.processing.run_uncalibrated import photon_scale
     summ = dict(movie=a.movie, calib=a.calib, model=N['name'], cal_pass1=cal, cal_pass2=a.cal_pass2, cand_pmin=CAND_PMIN,
-                photons=('detected photons (photoelectrons in the image; V1NetI, photon_label detected): the pattern estimation scales min_phot '
-                         'and its photon constants by ' + (f'--phot_scale {a.phot_scale}' if a.phot_scale else 'processing/v1net_front.V1_PHOT_RATIO') if a.v1net else 'model photons (PSF-model total)'),
+                photons=(f'pass-1 photon scale {photon_scale(a):g} relative to model photons' if a.v1net else 'model photons (PSF-model total)'),
                 run_config='run_config.json (the complete, resolved settings of this run)')
     wrote = False
     for _ in Units(a.out, 'table', pattern=SP.DEFAULT_TABLE + '.hdf5', claim=a.claim, redo=not a.claim, title=False).todo(['']):

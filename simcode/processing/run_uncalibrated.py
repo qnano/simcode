@@ -55,10 +55,10 @@ def build_parser():
     ap.add_argument('--nn_min', type=float, default=3.0)
     ap.add_argument('--min_phot', type=float, default=300.0, help='window-photon cut of the clean emitter-windows of the pattern estimation, in '
                     'model photons (the PSF-model total of the detector / emitter models); applied as min_phot x the photon scale of the rows '
-                    '(--phot_scale: 1 for those models, V1_PHOT_RATIO for a V1NetI model, whose photons are detected photons)')
+                    '(--phot_scale: 1 for those models, V1_PHOT_RATIO for detected photon labels)')
     ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to model photons (the pattern '
                     'estimation scales its photon constants and --min_phot with it); 0 = auto: 1, or processing/v1net_front.V1_PHOT_RATIO (detected / '
-                    'model photons) with --v1net')
+                    'model photons) for detected labels')
     # deprecated (2026-11-19): the pattern stage always estimates the per-orientation intensity map (pattern_estimation.estimate_relmap);
     # 1 = that, 0 is ignored with a warning
     ap.add_argument('--intensity_map', type=int, default=1, choices=(0, 1))
@@ -134,6 +134,29 @@ def _solve_chunks(units, chunks):
         if not units.use_claim: reader.close()
 
 
+def photon_scale(a):
+    """Conversion for the active pass-1 intensity readout, including pattern-only reruns."""
+    if a.phot_scale:
+        return a.phot_scale
+    if not a.v1net:
+        return 1.
+    from pathlib import Path
+    from simcode.v1net.infer import metadata_path
+    from simcode.processing.v1net_front import V1_PHOT_RATIO
+    if a.v1net_int:
+        alt = json.loads(Path(a.v1net_int).read_text())
+        if alt['mode'] == 'jfit':
+            return V1_PHOT_RATIO
+        net = 'jsolve' if alt['mode'] == 'jsolve' else 'pint'
+        meta = Path(alt[net]).with_name(net + '.json')
+        default = 'detected'
+    else:
+        meta = Path(metadata_path(a.v1net, a.v1net_meta))
+        default = 'model'
+    label = json.loads(meta.read_text()).get('photon_label', default)
+    return {'model': 1., 'detected': V1_PHOT_RATIO}[label]
+
+
 def main(argv=None):
     a = build_parser().parse_args(argv)
     if a.intensity_map == 0:
@@ -143,9 +166,7 @@ def main(argv=None):
     from simcode.util.proctitle import set_title; set_title('pipeline')     # recognizable name in nvidia-smi / ps
     for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta', 'v1net_sigma_scale', 'v1net_int'):
         setattr(a, k, config.resolve(getattr(a, k)))
-    if not a.phot_scale:
-        from simcode.processing.v1net_front import V1_PHOT_RATIO
-        a.phot_scale = V1_PHOT_RATIO if a.v1net else 1.0
+    a.phot_scale = photon_scale(a)
     a.movie = os.path.abspath(os.path.expanduser(a.movie))
     from simcode.processing.common import load_calib, load_pass1_rows, chunk_read_plan
     from simcode.io.movie import open_movie, Prefetch
@@ -191,7 +212,7 @@ def main(argv=None):
                 p1 = V1Front(a.v1net, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
             RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default', sigma_scale=a.v1net_sigma_scale or None,
                                         intensities=(p1.cfg if a.v1net_int else 'v1net head'),
-                                        photons='detected photons (photoelectrons in the image), phot_scale %.3f of model photons' % a.phot_scale)
+                                        phot_scale=a.phot_scale)
             RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
         else:
             from simcode.processing.inference_fast import Pass1FrontFast

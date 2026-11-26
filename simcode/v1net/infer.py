@@ -42,15 +42,20 @@ DEFAULT_CAL = dict(box=1.5, mix_T=1.0, prior_off=[0.0, 0.0],
                    note='default solve calibration of a v1net model (box / mix_T of the m1809 models, prior_off 0)')
 
 
+def metadata_path(weights, meta=None):
+    import os
+    if not meta:        # <weights stem>.json (v1net_p2.json for v1net_p2.pt), else the trainer's v1net.json next to the weights
+        w = os.path.abspath(weights); stem = os.path.splitext(w)[0] + '.json'
+        meta = stem if os.path.exists(stem) and not w.endswith('v1net.pt') else os.path.join(os.path.dirname(w), META_JSON)
+    return meta
+
+
 def load_model(weights, meta=None, dev='cuda'):
     """v1net.pt (+ its v1net.json: next to it, or the path `meta`) -> (net in eval mode, meta dict). Only a V1NetI (stage 'int', with the
     per-frame intensities) can feed the pattern step: a base V1Net (stage 'base') is refused."""
     import json, os
     from .model_i import V1NetI, V1NetP2
-    if not meta:        # <weights stem>.json (v1net_p2.json for v1net_p2.pt), else the trainer's v1net.json next to the weights
-        w = os.path.abspath(weights); stem = os.path.splitext(w)[0] + '.json'
-        meta = stem if os.path.exists(stem) and not w.endswith('v1net.pt') else os.path.join(os.path.dirname(w), META_JSON)
-    M = json.load(open(meta))
+    M = json.load(open(metadata_path(weights, meta)))
     if M.get('stage') == 'p2':       # pass 2: the intensity net with the illumination input (forward(images, illum))
         net = V1NetP2(**M['model']).to(dev)
         net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
