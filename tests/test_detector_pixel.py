@@ -1,4 +1,5 @@
 """Native-grid registration, finite context and checkpoint compatibility (2026-11-21)."""
+import pytest
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ from simcode.pattern.illumination import illum_maps
 from simcode.processing.inference_fast import QueuedFront
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 class TestPixelDetector(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(507)

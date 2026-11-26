@@ -7,6 +7,9 @@ from simcode.simulate.batches import TrainingBatches, BGR
 PSF = 'models/m1809/calib_1809_2_psf_v4_axis.psf.zip'
 
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+
+
 def _bg(gen, kind, n=6):
     vals = []
     for _ in range(n):

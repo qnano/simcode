@@ -3,6 +3,7 @@
 Set PLAIN_REFERENCE_TORCH_PSF to the original 44b387a checkout to test the dependency
 migration too. Both runs otherwise use the installed torch-psf. Requires CUDA and Git history.
 """
+import torch
 import io
 import os
 from pathlib import Path
@@ -89,6 +90,7 @@ def record(folder):
     np.savez(folder/'capture.npz', **captured)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('revision', [BASE, '4f3e051'])
 def test_default_plain_training_exact(revision):
     with tempfile.TemporaryDirectory() as temp:

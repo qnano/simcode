@@ -110,6 +110,7 @@ def test_widefield_free_readout_and_tubulin_config():
     assert tubulin['plain']['sim']['phot'] == [180., 2700.]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('window', [3,6])
 def test_strict_scene_step_and_logged_output_gradients(tmp_path, window):
     from simcode.detector import model

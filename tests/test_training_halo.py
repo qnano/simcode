@@ -1,4 +1,5 @@
 """Interior supervision and an exact replay of the pre-halo training recipes (2026-11-21)."""
+import pytest
 import os
 from pathlib import Path
 import subprocess
@@ -112,6 +113,7 @@ def exact_replay(revision=BASE):
             assert all(torch.equal(t, u) for t, u in zip(old_losses, new_losses)), 'training losses differ'
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 class TestTrainingHalo(unittest.TestCase):
     def test_zero_matches_pre_halo_trainers(self):
         self.assertEqual(detector.parser().parse_args([]).halo, 0)

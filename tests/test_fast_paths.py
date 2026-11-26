@@ -15,6 +15,7 @@ the 1809/2 production run with that set (tests/data/pattern_est_1809_2.pt). Chec
   pattern-aware pass 2 (Pass2Front vs Pass2FrontFast, fp32): identical rows, |d prior| < 1e-4 px, solve positions as above; the
     z from pass 1: identical links to the pass-1 rows (> 90 % of the selection linked), z differences as the solve positions
 """
+import pytest
 import contextlib, json, os, sys
 import numpy as np, torch
 
@@ -127,11 +128,13 @@ def _check_pass1(fp32, **kw):
     return Ra
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_pass1_fp32():
     for kw in (dict(), dict(streams=False), dict(det_batch=16, emitter_batch=1024), dict(det_batch=7, emitter_batch=333)):
         _check_pass1(True, **kw)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_pass1_bf16():
     _check_pass1(False)
 
@@ -144,6 +147,7 @@ def _solve_cmp(a, c, tag, med_tol=1e-5):
     print(f'  ok {tag}: n {len(d)} median|dr| {med:.1e} p99 {p99:.1e} max {float(d.max()):.1e} kin-weight equal {kin:.4f}')
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_pattern_solve():
     from simcode.solve import solve_fast as MF
     from simcode.solve import solve as SV
@@ -168,6 +172,7 @@ def test_pattern_solve():
         _solve_cmp(a, MF.solve_emitters_fast(o, PW, b, cal, compile='on'), 'pattern solve (compiled)', med_tol=5e-5)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_pass2_p2_fp32():
     from simcode.processing.pass2_inference import Pass2Front
     from simcode.processing.inference_fast import Pass2FrontFast
@@ -216,6 +221,7 @@ def test_pass2_p2_fp32():
           f'linked to pass 1 {lk.mean():.3f} (selection {lk[s12].mean():.3f}), z median |d| {np.median(dz):.1e}')
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_prefetch_reader():
     """Prefetch (background read of the next chunk) returns the same frames as the reader, in plan order and on a miss"""
     from simcode.processing.common import chunk_read_plan
@@ -263,6 +269,7 @@ def test_spatial_hash():
     print(f'  ok spatial hash vs cKDTree ({", ".join(devs)}; r 1 / 2 / 5, shifted keys, duplicates, empty keys)')
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_compiled_emitter():
     """compile_emitter 'on' (2026-11-20): the same candidates (the detector is not compiled), and the compiled emitter network is
     no further from the fp32 reference (precision 'fp32': no autocast, TF32 off) than the eager bf16 network: rms of the I / x

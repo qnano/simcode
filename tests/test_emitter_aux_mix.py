@@ -1,4 +1,5 @@
 """Whole-field supervision, including missed emitters, borders, and disabled replay."""
+import pytest
 import json
 import math
 import os
@@ -219,11 +220,13 @@ def replay(revision):
         assert all(torch.equal(v, right['model'][k]) for k, v in left['model'].items())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_disabled_training_and_checkpoints_exact():
     subprocess.run([sys.executable, __file__], check=True, cwd=ROOT,
                    env=dict(os.environ, CUBLAS_WORKSPACE_CONFIG=':4096:8'))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_unmatched_pass2_updates_trunk_and_evaluates_truth():
     from simcode import config
     from simcode.benchmark.training_halo import fixture

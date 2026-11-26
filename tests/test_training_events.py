@@ -1,4 +1,5 @@
 """TensorBoard output maps use pixel-relative positions, including at distant detector cells."""
+import pytest
 from io import BytesIO
 
 import numpy as np
@@ -53,6 +54,7 @@ def test_training_events(tmp_path):
     for t in range(1,7):
         assert f'train/emitter/photons/frame_{t}' in run.Tags()['images']
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_shared_emitter_training_writes_events(tmp_path):
     """Both emitter passes reuse detector features when rendering local output maps."""
     from types import SimpleNamespace

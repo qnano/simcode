@@ -11,12 +11,16 @@ calibration jsons / camera maps in models/insitu. Run: python tests/test_heights
   - Simulator with zmin < 0: the PSF spline covers the heights below the coverslip (the vectorial model's continuation there)
   - TrainingBatches on a v2 calibration: GT heights follow the calibration
 """
+import pytest
 import json, os, sys
 import numpy as np, torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 V2 = 'insitu/calib_2p5nM_m2_psf_v2.json'
 OLD = 'insitu/calib_1809_2_psf3d_avg.json'
+
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
 
 def _cal(name):

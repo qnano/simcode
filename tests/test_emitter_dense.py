@@ -1,4 +1,5 @@
 """Dense sharing, checkpoint compatibility and queue boundaries (2026-11-21)."""
+import pytest
 import subprocess
 import tempfile
 import types
@@ -66,6 +67,7 @@ def test_free_output_lion_step():
     torch.testing.assert_close(delta_sigma, -expected, atol=1e-6, rtol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 class TestDense(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(120)

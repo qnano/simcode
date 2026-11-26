@@ -1,4 +1,5 @@
 """Frozen detector sharing and crop sensitivity of dense_det (2026-11-21)."""
+import pytest
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ from simcode.emitter.train import load_for_training
 from simcode.processing.inference_fast import QueuedFront
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 class TestDetectorFeatures(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(307)

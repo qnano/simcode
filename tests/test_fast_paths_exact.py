@@ -1,4 +1,5 @@
 """Bitwise checks on small chunks; no checkpoints or Triton needed (2026-11-21)."""
+import pytest
 import io
 import os
 import sys
@@ -44,6 +45,7 @@ def front():
     return IF.QueuedFront(Peaks(), {'h': net}, None)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @torch.no_grad()
 def test_queue_bits():
     """Fixed batches spanning detector pieces, compared with the stacked windows and original FIFO order."""
@@ -124,6 +126,7 @@ def test_slots():
     same(inverse[possible] % batch, rows % batch)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_nms_bits():
     """Tied scores, threshold failures and chains of suppressing neighbours across rows and image borders."""
     torch.manual_seed(71)
@@ -135,6 +138,7 @@ def test_nms_bits():
         for k in ref: same(ref[k], got[k])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_column_copies():
     """Chunk-wide host copies preserve strided views, special float values, flags and integer links."""
     x = torch.tensor([float('nan'), -0., -float('inf'), 2.], device='cuda').repeat(3, 1).T
@@ -144,6 +148,7 @@ def test_column_copies():
         same(host[k], (v.float() if v.is_floating_point() else v).cpu().numpy())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_link_distances():
     from simcode.util.spatial_hash import nearest
     p = np.array([2., 2., 4., 4.])
@@ -156,6 +161,7 @@ def test_link_distances():
         assert stats['ties'] == 2
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_solve_prefetch():
     from simcode.processing.run_uncalibrated import _solve_chunks
     from simcode.io.work import Units
@@ -184,6 +190,7 @@ def test_solve_prefetch():
             assert seen == [0, 12]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @torch.no_grad()
 def test_pass2_pruning():
     qf = front()
