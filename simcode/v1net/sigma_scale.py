@@ -204,9 +204,16 @@ def _stats(E, S, edges, zr):
     return out, tot
 
 
-def matrix_calibration(fit, check, edges, zr):
-    """Fit and verify in whitened coordinates, with separate scenes for assessment."""
+def matrix_calibration(fit, check, edges, zr, method='rms'):
+    """Fit and verify in whitened coordinates, with separate scenes for assessment.
+    method 'rms' (default, the files before 2026-11-26): per photon bin the Cholesky factor of the second moment of the whitened
+    errors (whitened rms 1). 'quantile' (robust, 2026-11-26): the same shape, scaled so that the 68.27 % quantile of the squared
+    Mahalanobis radius of the fit set's errors equals the chi2(3) quantile (3.5267): the 1-sigma (68.3 %) ellipsoid holds 68.3 % of the
+    errors also when they are heavy-tailed (the rms fit over-covers the core there). The check report then also has per-bin
+    coverages at 1 and 2 sigma (per axis and ellipsoid) and whitened rms ('check_bins')."""
     from scipy.stats import chi2, norm
+    if method not in ('rms', 'quantile'):
+        raise ValueError(f"matrix calibration method {method!r}: 'rms' or 'quantile'")
     def residuals(e):
         use = (e['zt'] >= zr[0]) & (e['zt'] <= zr[1])
         bins = np.searchsorted(edges[1:-1], e['N'][use], side='right')
@@ -218,19 +225,35 @@ def matrix_calibration(fit, check, edges, zr):
     bins, w = residuals(fit)
     if len(w) < 50:
         raise ValueError('matrix calibration needs at least 50 matched positions')
+    q3 = chi2.ppf(chi2.cdf(1.0, 1), 3)              # 68.27 % quantile of chi2(3)
     factors = []
     for i in range(len(edges)-1):
         v = w[bins == i]
         if len(v) < 50:
             v = w
-        factors.append(np.linalg.cholesky(v.T @ v / len(v) + 1e-6*np.eye(3)))
+        A = np.linalg.cholesky(v.T @ v / len(v) + 1e-6*np.eye(3))
+        if method == 'quantile':
+            r2 = (np.linalg.solve(A, v.T)**2).sum(0)
+            A = A * np.sqrt(np.quantile(r2, chi2.cdf(1.0, 1)) / q3)
+        factors.append(A)
     bins, w = residuals(check)
     z = np.linalg.solve(np.asarray(factors)[bins], w[..., None])[..., 0]
     def report(v):
         return dict(n=len(v), rms=np.sqrt((v*v).mean(0)).tolist(), coverage=(abs(v)<=1).mean(0).tolist(),
                     marginal_pit=[np.histogram(u, bins=10, range=(0, 1))[0].tolist() for u in norm.cdf(v).T],
                     joint_pit=np.histogram(chi2.cdf((v*v).sum(1), 3), bins=10, range=(0, 1))[0].tolist())
-    return np.asarray(factors).tolist(), dict(before=report(w), after=report(z))
+    out = dict(before=report(w), after=report(z))
+    if method != 'rms':
+        def cov12(v):
+            r2 = (v*v).sum(1)
+            return dict(n=len(v), white_rms=np.sqrt((v*v).mean(0)).tolist() if len(v) else None,
+                        cov1=(abs(v) <= 1).mean(0).tolist() if len(v) else None, cov2=(abs(v) <= 2).mean(0).tolist() if len(v) else None,
+                        ellipsoid_1sigma=float((r2 <= q3).mean()) if len(v) else None,
+                        ellipsoid_2sigma=float((r2 <= chi2.ppf(chi2.cdf(4.0, 1), 3)).mean()) if len(v) else None)
+        out['method'] = method
+        out['all'] = dict(before=cov12(w), after=cov12(z))
+        out['check_bins'] = [dict(bin=[edges[i], edges[i+1]], before=cov12(w[bins == i]), after=cov12(z[bins == i])) for i in range(len(edges)-1)]
+    return np.asarray(factors).tolist(), out
 
 
 def main(argv=None):
@@ -245,6 +268,8 @@ def main(argv=None):
     ap.add_argument('--p_min', type=float, default=0.63, help='detections used: p >= p_min (the tables\' selection)')
     ap.add_argument('--zr', default='0,0.45', help='true-z range of the matched emitters (um)')
     ap.add_argument('--label_min', type=float, default=150.0)
+    ap.add_argument('--matrix_fit', default='rms', choices=('rms', 'quantile'),
+                    help="xyz_matrix: 'rms' (default, second moment) or 'quantile' (68.27 %% Mahalanobis-radius coverage; matrix_calibration)")
     a = ap.parse_args(argv)
     from simcode.util.proctitle import set_title; set_title('v1-sigscale')
     from simcode.v1net import infer
@@ -266,7 +291,7 @@ def main(argv=None):
     if 'xyz_matrix' in keys:
         if 'cov_xyz' not in Ef or any(k in keys for k in ('sx', 'sy', 'sz')):
             raise ValueError('xyz_matrix requires full_xyz and replaces sx, sy and sz')
-        matrices, report = matrix_calibration(Ef, Ec, edges, zr)
+        matrices, report = matrix_calibration(Ef, Ec, edges, zr, a.matrix_fit)
         S = dict(bin='N', edges=edges, xyz_matrix=matrices, check=report,
                  seeds=[a.seed, a.seed+1], counts_fit=Ef['_counts'], counts_check=Ec['_counts'])
         print('held-out position check', report)
@@ -283,6 +308,7 @@ def main(argv=None):
     if 'xyz_matrix' in S:
         S['fit'] = dict(model=os.path.abspath(a.model), live=os.path.abspath(a.live), batches=a.nb, p_min=a.p_min,
                         z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'))
+        if a.matrix_fit != 'rms': S['fit']['matrix_fit'] = a.matrix_fit
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
         with open(a.out, 'w') as f:
             json.dump(S, f, indent=1)

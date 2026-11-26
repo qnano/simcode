@@ -139,3 +139,24 @@ def test_bfloat16_input_uses_float_likelihood():
     assert loss.dtype == torch.float32
     loss.sum().backward()
     assert features.grad.isfinite().all()
+
+
+def test_matrix_calibration_quantile():
+    """'quantile' fit: the 1-sigma ellipsoid holds 68.3 % of heavy-tailed errors (the rms fit over-covers); 'rms' unchanged."""
+    from scipy.stats import chi2
+    rng = np.random.default_rng(2)
+    def sample(n=20000):
+        g = rng.normal(size=(n, 3)); s = np.where(rng.random(n) < .1, 4., 1.)[:, None]       # 10 % wide component
+        x = (g*s) @ np.array([[.5, .3, -.4], [0, 1.5, .6], [0, 0, .8]])
+        return dict(N=np.arange(n)*2000./n, zt=np.zeros(n), cov_xyz=np.tile(np.eye(3), (n, 1, 1)), ex=x[:, 0], ey=x[:, 1], ez=x[:, 2])
+    fit, check = sample(), sample()
+    m_rms, s_rms = sigma_scale.matrix_calibration(fit, check, [0, 1000, 2001], (-1, 1))
+    m_rms0, _ = sigma_scale.matrix_calibration(fit, check, [0, 1000, 2001], (-1, 1), 'rms')
+    np.testing.assert_array_equal(m_rms, m_rms0)
+    assert 'check_bins' not in s_rms
+    m_q, s_q = sigma_scale.matrix_calibration(fit, check, [0, 1000, 2001], (-1, 1), 'quantile')
+    assert abs(s_q['all']['after']['ellipsoid_1sigma'] - chi2.cdf(1, 1)) < .015
+    # same shape, smaller scale than the rms fit for these tails
+    r = np.asarray(m_q)/np.asarray(m_rms)
+    assert np.allclose(r[:, 0, 0], r[:, 1, 1]) and np.all(r[:, 0, 0] < 1)
+    assert len(s_q['check_bins']) == 2 and s_q['method'] == 'quantile'
