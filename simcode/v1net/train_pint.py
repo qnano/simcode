@@ -25,6 +25,10 @@ Modulation-slope term (2026-11-26, off by default): w_slope, slope_bins, slope_m
 Neighbour locations (model {"nb_map": true}, off by default): the neighbour list = A's rows at p >= nb_pmin (default 0.2 = the pipeline's
 V1_CAND_PMIN, its candidate list), splatted into 3 channels, each detection's own entry excluded (patch_int.nb_inputs).
 Shared per-frame features (model {"shared_proj": k}, off by default; with n_proj, the combiner projection width): patch_int module doc.
+Fixed per-frame background (model {"learn_bg": false}, default true): bg_t = B's background start, no learned correction; the bg
+loss term is left out (w_bg -> 0; the bg errors are still logged).
+Full-covariance base (A cov='full_xyz', 2026-11-26): a joint B defaults to model prior_cov = true, the joint NLL around A's correlated
+xy prior (the Cholesky of the xy block of A's raw position covariance; patch_int module doc); prior_cov false keeps the per-axis prior.
 Outputs: out/pint.pt (state dict), out/pint.json (model kwargs, base, calib), last.ckpt, train.log, tb/.
 """
 import argparse
@@ -51,6 +55,18 @@ def load_base(path, dev='cuda'):
     return A, M
 
 
+def model_kwargs(model, A, MA):
+    """PatchIntNet kwargs of a config's model dict on the base A (MA = its v1net.json): A's input normalisation, bg_frames = A's,
+    prior_cov for a joint B on a full-covariance A, n_shared = A's shared per-frame channels (explicit keys win)."""
+    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **model)
+    mk.setdefault('bg_frames', A.bg_frames)            # a bg_frames = 6 base: B reads A's per-frame bg maps (module doc)
+    if mk.get('joint') and getattr(A, 'cov', None) == 'full_xyz':
+        mk.setdefault('prior_cov', True)               # a full-covariance base: A's correlated xy prior (module doc)
+    if mk.get('shared_proj'):
+        mk.setdefault('n_shared', list(MA['model'].get('unet_shared_features', [48]))[0])      # A's shared per-frame channels
+    return mk
+
+
 def calibrate_inputs(readout, base, sim):
     """Standardize frozen features on a calibration batch disjoint from training and validation."""
     scene, = sim.scenes(1, seed=sim.seed + 19)
@@ -71,6 +87,8 @@ def prepare(S, A, sc, p_min, illum=False, nb_pmin=None, shared=False):
     ie, ig = PI.match_rows(r, lab)
     ie = torch.as_tensor(ie, device=frames.device, dtype=torch.long); ig = torch.as_tensor(ig, device=frames.device, dtype=torch.long)
     sel = {k: r[k][ie] for k in ('b', 'x', 'y', 'z', 'bg', 'N', 'p', 'sx', 'sy')}
+    if r.get('cov_xyz') is not None:        # a full-covariance base: A's raw 3 x 3 position covariance (prior_cov nets)
+        sel['cov_xyz'] = r['cov_xyz'][ie]
     sel['illum'] = S.illumination(sc) if illum else None
     sel['sh'] = sh
     sel['bgt'] = PI.a_bg_frames(A, out)                                              # A's per-frame bg maps (bg_frames 6 base) or None
@@ -88,6 +106,8 @@ def run_B(B, frames, head, feat, sel, tmpl):
     """B on the selected detections (joint nets: A's raw sx, sy and p as inputs; pass-2 nets: the illumination; bg_frames > 1 nets:
     A's per-frame bg maps). The output also carries bg0 = B's per-frame background start (bg_start, not part of forward)."""
     jk = dict(sxy=torch.stack([sel['sx'], sel['sy']], 1), p=sel['p']) if B.joint else {}
+    if B.prior_cov:
+        jk['lxy'] = PI.raw_lxy(sel)
     if B.nnb:
         if 'nb' not in sel:
             raise ValueError('run_B: a nb_map net needs prepare(..., nb_pmin=...)')
@@ -134,10 +154,7 @@ def main(argv=None):
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
     A, MA = load_base(cfg['base'], dev)
-    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
-    mk.setdefault('bg_frames', A.bg_frames)            # a bg_frames = 6 base: B reads A's per-frame bg maps (module doc)
-    if mk.get('shared_proj'):
-        mk.setdefault('n_shared', list(MA['model'].get('unet_shared_features', [48]))[0])      # A's shared per-frame channels
+    mk = model_kwargs(cfg['model'], A, MA)
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         B = PI.PatchIntNet(**mk).to(dev)
@@ -145,6 +162,7 @@ def main(argv=None):
         sd = torch.load(cfg['init'], map_location=dev)
         print('init', cfg['init'], B.load_pass1(sd) if p2 else B.load_state_dict(sd), flush=True)
     tmpl = PI.PSFTemplate(cfg['calib'], B.P, mode=cfg['psf_template'])
+    w_bg = cfg['w_bg'] if B.learn_bg else 0.          # learn_bg false: no bg loss term (bg_t = the start, nothing to learn)
     sk = dict(illum=True, pert_model=cfg['pert_model']) if p2 else {}
     S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
     Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
@@ -216,7 +234,7 @@ def main(argv=None):
         if len(tgt['Ni']) < 2:
             continue
         o = run_B(B, frames, head, feat, sel, tmpl)
-        loss, parts = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], cfg['w_bg'], pos_of(sel, tgt) if B.joint else None,
+        loss, parts = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], w_bg, pos_of(sel, tgt) if B.joint else None,
                                    cfg['w_slope'], cfg['slope_bins'], cfg['slope_min'])
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')

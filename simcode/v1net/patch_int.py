@@ -56,6 +56,17 @@ channels per frame, a_maps(..., shared=True)), standardised per channel (buffers
 reduced by ONE 1 x 1 conv (n_shared -> k) shared across the frames, on the full map before cropping -> T x k frame-resolved channels
 (frame t's features at frame t's pixels), placed after the combiner projections. maps(..., sh=[B, T, n_shared, H, W]) is then required.
 (The combiner projection width is the existing n_proj, default 16.)
+
+Fixed per-frame background (2026-11-26; PatchIntNet(learn_bg=False), default True = the learned correction above): bg_t = bg0_t, the
+background start itself (for a bg_frames = T base the PSF-weighted patch mean of A's per-frame bg maps), no learned correction q_bg,t
+(its output columns stay in the layer, unused); the trainer then leaves the bg loss term out (w_bg -> 0, the bg error is still logged).
+
+Correlated lateral prior (2026-11-26; PatchIntNet(prior_cov=True), joint nets only, default False): for a full-covariance base (V1Net
+cov='full_xyz') the prior of the joint Gaussian is A's correlated xy prior: z_p = L_xy^-1 (xy_true - xy_A), L_xy = the Cholesky of the
+xy block of A's RAW 3 x 3 position covariance (= the leading 2 x 2 block of the 3 x 3 Cholesky; z is marginalised into L), prior NLL
+0.5 |z_p|^2 + log det L_xy; A's xy correlation rho_xy is an extra scalar input (after log sx, sy, p; sx, sy = A's marginal sds).
+gather(..., lxy=[n, 2, 2]) is then required. Not with pos_refine (its refined prior is per-axis). The solve consumes C in units of the
+rows' (calibrated) prior: C_rows = C L_xy^-1 L_xy,rows (processing/v1net_alt_front.py).
 """
 import torch
 import torch.nn as nn
@@ -246,10 +257,13 @@ class PatchIntNet(nn.Module):
 
     def __init__(self, T=T, P=PP, ch=64, nblk=4, n_proj=16, n_feat=256, hidden=192, bf16=True, illum=False,
                  input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0, bg_frames=1, nb_map=False,
-                 shared_proj=0, n_shared=48):
+                 shared_proj=0, n_shared=48, learn_bg=True, prior_cov=False):
         super().__init__()
         if pos_refine and not joint:
             raise ValueError('PatchIntNet: pos_refine needs joint=True (the refined prior is the mean of the joint Gaussian)')
+        if prior_cov and (not joint or pos_refine):
+            raise ValueError('PatchIntNet: prior_cov needs joint=True and pos_refine=False (the refined prior is per-axis)')
+        self.learn_bg, self.prior_cov = bool(learn_bg), bool(prior_cov)
         self.T, self.P, self.ch, self.bf16, self.illum = T, P, ch, bf16, bool(illum)
         self.joint, self.pos_refine, self.dxy_max, self.ls_max = bool(joint), bool(pos_refine), float(dxy_max), float(ls_max)
         self.input_scale, self.input_offset = input_scale, input_offset
@@ -279,7 +293,7 @@ class PatchIntNet(nn.Module):
             nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
         self.down = nn.Sequential(nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(), nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(),
                                   nn.AdaptiveAvgPool2d(4))
-        nsc = 2*T + 3 + (3 if self.joint else 0)                     # norm bg0_t, norm I_lin0_t, offset x / y, z (+ log sx, sy, p of A)
+        nsc = 2*T + 3 + (3 if self.joint else 0) + (1 if self.prior_cov else 0)   # norm bg0_t, norm I_lin0_t, offset x / y, z (+ log sx, sy, p of A) (+ rho_xy)
         self.mlp = nn.Sequential(nn.Linear(ch*16 + nsc, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU())
         self.nt = T*(T + 1)//2
         self.out = nn.Linear(hidden, T + self.nt + T)                # dI | log diag L, off-diag L | dbg
@@ -349,11 +363,12 @@ class PatchIntNet(nn.Module):
             parts.append(bgt.float())
         return torch.cat(parts, 1)
 
-    def gather(self, M, b, x, y, z, bgA, tmpl, illum=None, angle=None, sxy=None, p=None, nb_own=None):
+    def gather(self, M, b, x, y, z, bgA, tmpl, illum=None, angle=None, sxy=None, p=None, nb_own=None, lxy=None):
         """patches of the map M (maps()) at A's detections (b, x, y, z, window bg bgA) -> batch dict for forward. tmpl: PSFTemplate
         (angle [n, T]: the pattern angle of every frame, for a 'per_angle' template; ignored by 'mean'). joint nets: sxy [n, 2] = A's raw
         lateral sigmas (px), p [n] = A's p. nb_map nets: nb_own = (x, y, values [n, NB_CH]) of each detection's own entry in the
-        neighbour maps (nb_inputs; values 0 where it has none), subtracted from its patch."""
+        neighbour maps (nb_inputs; values 0 where it has none), subtracted from its patch. prior_cov nets: lxy [n, 2, 2] = the Cholesky
+        of the xy block of A's raw position covariance (lower triangular, px)."""
         H, W = M.shape[-2:]
         cx, cy, off = patch_centres(x.float(), y.float(), H, W)
         q = extract_patches(M, b, cy, cx, self.P)
@@ -378,6 +393,10 @@ class PatchIntNet(nn.Module):
             if sxy is None or p is None:
                 raise ValueError('PatchIntNet(joint=True).gather needs sxy (A\'s raw sx, sy) and p')
             d['sxy'] = sxy.float(); d['p'] = p.float()
+        if self.prior_cov:
+            if lxy is None:
+                raise ValueError('PatchIntNet(prior_cov=True).gather needs lxy (the Cholesky of the xy block of A\'s raw position covariance)')
+            d['lxy'] = lxy.float()
         return d
 
     # -------------------------------------------------------------- forward
@@ -410,6 +429,8 @@ class PatchIntNet(nn.Module):
         sc = torch.cat([norm_photons(bg0), norm_photons(I0), off, d['z'][:, None]], 1)
         if self.joint:
             sc = torch.cat([sc, d['sxy'].clamp(min=1e-4).log(), d['p'][:, None]], 1)
+        if self.prior_cov:
+            sc = torch.cat([sc, lxy_rho(d['lxy'])[:, None]], 1)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16):
             h0 = self.cin(x)
             if self.illum and d.get('illp') is not None:
@@ -425,7 +446,10 @@ class PatchIntNet(nn.Module):
         D = D - ((D*g).sum((2, 3), keepdim=True)/gg)*g
         wt = w + D                                                             # wt_t . g_t = 1
         nt = self.nt
-        bg = bg0 + q[:, T + nt:T + nt + T]*(bg0.abs() + 1).sqrt()          # per-frame bg: start + learned per-frame correction
+        if self.learn_bg:
+            bg = bg0 + q[:, T + nt:T + nt + T]*(bg0.abs() + 1).sqrt()      # per-frame bg: start + learned per-frame correction
+        else:
+            bg = bg0                                                           # the start itself (learn_bg=False)
         Ilin = (wt*(pt - bg[..., None, None])).sum((2, 3))
         c = (Ilin.clamp(min=0).sum(1, keepdim=True)/T + bg.clamp(min=0).mean(1, keepdim=True)*9).sqrt().clamp(min=3.0)
         L = torch.zeros(n, T, T, device=dev)
@@ -446,6 +470,8 @@ class PatchIntNet(nn.Module):
             else:
                 o['dxy'] = torch.zeros_like(ls)
             o['lsxy'] = ls                                                       # log prior sd (px): A's, or refined
+            if self.prior_cov:
+                o['lxy'] = d['lxy']                                              # A's correlated xy prior (Cholesky)
         return o
 
 
@@ -469,8 +495,22 @@ def nll_full(Ig, I, L):
     return nll, z
 
 
+def lxy_rho(lxy):
+    """xy correlation of a 2 x 2 lower Cholesky factor [n, 2, 2]."""
+    return lxy[:, 1, 0]/(lxy[:, 1, 0]**2 + lxy[:, 1, 1]**2).sqrt().clamp(min=1e-12)
+
+
+def whiten_xy(lxy, e):
+    """L^-1 e for lower-triangular 2 x 2 factors lxy [n, 2, 2], e [n, 2] (explicit substitution)."""
+    z0 = e[:, 0]/lxy[:, 0, 0]
+    return torch.stack([z0, (e[:, 1] - lxy[:, 1, 0]*z0)/lxy[:, 1, 1]], 1)
+
+
 def prior_z(o, txy, xy):
-    """standardised prior error z_p = (xy_true - xy_prior) / s [n, 2] of a joint net's output o (xy [n, 2] = A's position)."""
+    """standardised prior error z_p = (xy_true - xy_prior) / s [n, 2] of a joint net's output o (xy [n, 2] = A's position); a prior_cov
+    net: z_p = L_xy^-1 (xy_true - xy_A)."""
+    if 'lxy' in o:
+        return whiten_xy(o['lxy'], txy - (xy + o['dxy']))
     return (txy - (xy + o['dxy']))/o['lsxy'].exp()
 
 
@@ -485,6 +525,8 @@ def nll_joint(Ig, I, L, C, zp):
 
 def nll_prior(o, zp):
     """2-D Gaussian NLL of the true position under the prior (constant 0.5 log 2 pi left out, as the emitter trainer) [n]."""
+    if 'lxy' in o:
+        return (0.5*zp**2).sum(1) + o['lxy'].diagonal(dim1=1, dim2=2).abs().clamp(min=1e-6).log().sum(1)
     return (0.5*zp**2 + o['lsxy']).sum(1)
 
 
@@ -510,20 +552,28 @@ def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None, w_slope=0., slope_bins=None, slope
         parts.update(sp)
         return (loss if st is None else loss + st), parts
     l_bg = (((o['bg'] - bgt)**2)/(bgt + 1.)).mean()
+    t_bg = w_bg*l_bg if w_bg else 0.        # w_bg = 0 (learn_bg=False): no bg term at all
     if 'C' not in o:
         nll, _ = nll_full(Ig, o['I'], o['L'])
-        return nll.mean()/6 + w_bg*l_bg, dict(nll=float(nll.mean().detach()), bg=float(l_bg.detach()))
+        return nll.mean()/6 + t_bg, dict(nll=float(nll.mean().detach()), bg=float(l_bg.detach()))
     if pos is None:
         raise ValueError('pint_loss: a joint net needs pos = (true xy, A xy)')
     zp = prior_z(o, *pos)
     nll, _ = nll_joint(Ig, o['I'], o['L'], o['C'], zp)
     nlp = nll_prior(o, zp)
-    return (nll.mean()/6 + nlp.mean() + w_bg*l_bg,
+    return (nll.mean()/6 + nlp.mean() + t_bg,
             dict(nll=float(nll.mean().detach()), nll_p=float(nlp.mean().detach()), bg=float(l_bg.detach()),
                  C_rms=float(o['C'].detach().pow(2).mean().sqrt()), zp_rms=float(zp.detach().pow(2).mean().sqrt())))
 
 
 # ------------------------------------------------------------------------------------------------ pipeline helper
+def raw_lxy(r):
+    """Cholesky of the xy block of the rows' position covariance r['cov_xyz'] (a full-covariance base) [n, 2, 2]."""
+    if r.get('cov_xyz') is None:
+        raise ValueError('PatchIntNet(prior_cov=True) needs the rows of a full-covariance base (cov_xyz)')
+    return torch.linalg.cholesky(r['cov_xyz'][:, :2, :2].float())
+
+
 def a_bg_frames(A, out):
     """A's per-frame background maps [B, T, H, W] of a bg_frames = T > 1 base, None for a window-bg base (= joint_learned.a_bg_frames)."""
     from .joint_learned import a_bg_frames as f
@@ -537,6 +587,8 @@ def apply(A, B, tmpl, frames, p_min=0.3, rule=None, illum=None, angle=None):
     out, head, feat, sh = a_maps(A, frames, shared=True)
     r = a_rows(out, p_min, rule, model=A)
     jk = dict(sxy=torch.stack([r['sx'], r['sy']], 1), p=r['p']) if B.joint else {}
+    if B.prior_cov:
+        jk['lxy'] = raw_lxy(r)
     nbm = None
     if B.nnb:
         nbm, jk['nb_own'] = nb_inputs(r, r, frames.shape[0], *frames.shape[-2:], self_idx=torch.arange(len(r['b']), device=frames.device))

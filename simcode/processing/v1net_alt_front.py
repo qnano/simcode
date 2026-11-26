@@ -35,6 +35,10 @@ pass-2 network) are B's extra input. The chain pass 1 -> pattern -> pass 2 -> re
 then a run with this config whose own pattern stage re-estimates the pattern from the pass-2 intensities.
 A B on a bg_frames = 6 base (PatchIntNet bg_frames 6) gets A's per-frame bg maps of the window (patch_int.a_bg_frames), as the jsolve start.
 A shared_proj B gets A's shared per-frame U-Net features of the window (a_maps(..., shared=True)).
+A joint B on a full-covariance A (rows with cov_xyz, 2026-11-26): the solve standardises the prior error with the Cholesky L_xy of the
+xy block of the rows' (calibrated) 3 x 3 covariance (solve.solve_inputs), so the rows' C = C_B S_B^-1 L_xy, S_B = B's training prior:
+L_xy of A's raw covariance for a prior_cov B (trained on A's correlated prior), diag(A's raw sx, sy) otherwise. (Without cov_xyz the
+per-axis rescale above, unchanged.) A pos_refine B is refused there.
 A nb_map B gets the neighbour-location channels of the rows it reads out (all candidates of the window, p >= V1_CAND_PMIN; patch_int.nb_inputs).
 """
 import json, os
@@ -60,6 +64,20 @@ def read_paths(filename, keys):
 
 def alt_config(filename):
     return read_paths(filename, ('base', 'pint', 'jsolve', 'psf', 'illum_pattern'))
+
+
+def coupling_to_rows(C, d, d_raw, prior_cov):
+    """B's coupling block C [n, T, 2] (per unit of B's standardised prior error z_B = S_B^-1 dxy) -> per unit of the rows' standardised
+    error z = L_xy^-1 dxy (solve.solve_inputs: L_xy = cholesky(cov_xyz[:2, :2]) of the rows, else diag(sx, sy)): C S_B^-1 L_xy, S_B =
+    cholesky of the xy block of A's raw covariance (prior_cov B) or diag(A's raw sx, sy) (module doc)."""
+    def factor(r, full):
+        if full:
+            return torch.linalg.cholesky(r['cov_xyz'][:, :2, :2].float())
+        return torch.diag_embed(torch.stack([r['sx'], r['sy']], 1).float().clamp(min=1e-6))
+    SB = factor(d_raw, prior_cov)
+    Lr = factor(d, 'cov_xyz' in d)
+    M = torch.linalg.solve_triangular(SB, Lr, upper=False)              # S_B^-1 L_xy (lower triangular)
+    return C @ M
 
 
 class V1AltFront(V1Front):
@@ -130,6 +148,8 @@ class V1AltFront(V1Front):
         jk = {}
         if B.joint:
             jk = dict(sxy=torch.stack([d_raw['sx'], d_raw['sy']], 1), p=d_raw['p'])
+            if B.prior_cov:
+                jk['lxy'] = self.PI.raw_lxy(d_raw)
         il = self._illum(frames, ctx) if B.illum else None
         nbm = None
         if B.nnb:      # neighbour locations: the window's own candidate list (these rows, p >= V1_CAND_PMIN), each row itself excluded
@@ -221,9 +241,11 @@ class V1AltFront(V1Front):
         if self.mode == 'pint':
             o = self._pint(frames, head, feat, d, d_raw, ctx, full=True)
             I, L, bg_t = o['I'].float(), o['L'].float(), o['bg'].float()
-            if 'C' in o:
-                if 'cov_xyz' in d:
-                    raise NotImplementedError('v1net_int: a joint B with a full-covariance (cov_xyz) A')
+            if 'C' in o and ('cov_xyz' in d or self.B.prior_cov):
+                if self.B.pos_refine:
+                    raise NotImplementedError('v1net_int: a pos_refine B with a full-covariance (cov_xyz) A')
+                d['C'] = coupling_to_rows(o['C'].float(), d, d_raw, self.B.prior_cov)
+            elif 'C' in o:
                 # k = calibrated / raw sigma per axis: C in units of the rows' sigmas (module doc)
                 k = torch.stack([d['sx']/d_raw['sx'].clamp(min=1e-6), d['sy']/d_raw['sy'].clamp(min=1e-6)], 1).float()
                 d['C'] = o['C'].float()*k[:, None, :]
