@@ -91,7 +91,7 @@ class V1Front:
                 out = self.net(x, il)
             else:
                 out = self.net(x)
-            d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw)
+            d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d
             if self.sscale is not None: d = self.SS.apply(self.sscale, d)
             if len(d['b']): d = self.intensities(x, d, d_raw, ctx)
@@ -115,6 +115,18 @@ class V1Front:
             r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=(d['z'] - zfocus) * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
                      phot=I.sum(1), phot_t=I, I=I, sI=L.square().sum(-1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
                      out=out, tc=tc, frame=fabs, x_det=gx, y_det=gy, N_net=d['N'], sN_net=d['sN'])
+            if 'C' in d:
+                r['C'] = d['C']
+                r['sI'] = (L.square().sum(-1) + d['C'].square().sum(-1)).sqrt()
+            if 'cov_xyz' in d:
+                units = L.new_tensor([1., 1., zpx])
+                cov = d['cov_xyz'] * units[:, None] * units[None, :]
+                r['cov_xyz'] = cov
+                # sz is the conditional SD in the chunk format; cov_xyz carries the marginals.
+                lp = torch.linalg.cholesky(cov)
+                r['sz'] = lp[:, 2, 2]
+                slope = torch.linalg.solve_triangular(lp[:, :2, :2].mT, lp[:, 2, :2, None], upper=True)
+                r['bzx'], r['bzy'] = slope[..., 0].unbind(1)
             rows.append({k_: v.float().cpu().numpy() if v.is_floating_point() else v.cpu().numpy() for k_, v in r.items()})
         if rows:
             R = {key: np.concatenate([r[key] for r in rows]) for key in rows[0]}
@@ -124,5 +136,7 @@ class V1Front:
             R = {key: np.empty(0, np.float32) for key in scalars}
             for key, shape in dict(phot_t=(T,), I=(T,), sI=(T,), L=(T, T), C=(T, 2)).items():
                 R[key] = np.empty((0, *shape), np.float32)
+            if getattr(self.net, 'cov', None):
+                R['cov_xyz'] = np.empty((0, 3, 3), np.float32)
             R.update(wstart=np.empty(0, np.int64), out=np.empty(0, bool))
         return R, dict(X0=X0, Y0=Y0, S=S, own=(own0, own1), loaded=(l0, l1))

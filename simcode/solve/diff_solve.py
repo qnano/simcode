@@ -62,9 +62,9 @@ def cost_terms(q, th, Tn=T):
     rp [N,2] (the GLS quantities of the Fisher matrix)."""
     mu, Jm = model(q, th['pt'], Tn)
     sp = th['sp']
-    rp = (q[:, :2] - th['r0']) / sp
+    rp, derivative = SV.prior_terms(q[:, :2] - th['r0'], th['Cj'], SV.prior_whitener(sp))
     Ie = th['I'] + (th['Cj'] * rp[:, None, :]).sum(-1)
-    Jm = torch.cat([Jm[..., :2] - th['Cj'] / sp[:, None, :], Jm[..., 2:]], -1)
+    Jm = torch.cat([Jm[..., :2] - derivative, Jm[..., 2:]], -1)
     c = th['c']
     if th['cpos']:
         cc = c if not torch.is_tensor(c) or c.ndim == 0 else c[:, None]
@@ -86,8 +86,12 @@ def fisher_cov(JI, sp, free_cols, exact=False, return_dropped=False):
     bright emitters this drops the B direction, see RESULT.md; the value is reproduced, the gradient is that of the rank-reduced pinv).
     exact=True: the plain inverse of the kept block (no float32 threshold). -> [N,5,5] (zero rows / columns for non-kept parameters)"""
     Hm = (JI[..., :, None] * JI[..., None, :]).sum(1)
-    isp2 = (1.0 / sp) ** 2
-    Hm = Hm + torch.diag_embed(torch.cat([isp2, torch.zeros_like(Hm[:, :3, 0])], 1))
+    if sp.ndim == 3:
+        W = SV.prior_whitener(sp)
+        Hm = Hm + torch.nn.functional.pad(W.mT @ W, (0, 3, 0, 3))
+    else:
+        isp2 = (1.0 / sp) ** 2
+        Hm = Hm + torch.diag_embed(torch.cat([isp2, torch.zeros_like(Hm[:, :3, 0])], 1))
     dg = Hm.diagonal(dim1=1, dim2=2)
     keep = free_cols & (dg > 0)
     km = keep.to(Hm.dtype)

@@ -238,7 +238,9 @@ class Dataset(_TorchPSFDataset):
             F['pos'] = np.concatenate([F['pos'], np.asarray(C.pop('z'), np.float64)[:, None]], 1)
             F['crlb'] = np.concatenate([F['crlb'], np.asarray(C.pop('sz'), np.float32)[:, None]], 1)
             xz, yz = np.asarray(C.pop('cov_xz'), np.float32), np.asarray(C.pop('cov_yz'), np.float32)
-            F['cov'] = np.stack([np.zeros_like(xz), xz, yz], 1)
+            if 'cov_xy' in C:
+                meta = dict(meta, full_position_cov=True)
+            F['cov'] = np.stack([C.pop('cov_xy', np.zeros_like(xz)), xz, yz], 1)
         if 'sz' in C: F['crlb_z'] = C.pop('sz')
         F['n_frames'] = np.full(len(F['frame']), int(window), np.int32)
         for k, v in C.items():
@@ -391,6 +393,8 @@ class Dataset(_TorchPSFDataset):
             T['sx'], T['sy'] = F['crlb'][:, 0], F['crlb'][:, 1]
             if F['crlb'].shape[1] > 2: T['sz'] = F['crlb'][:, 2]
         if 'cov' in F: T['cov_xz'], T['cov_yz'] = F['cov'][:, 1], F['cov'][:, 2]
+        if 'cov' in F and self.meta.get('full_position_cov'):
+            T['cov_xy'] = F['cov'][:, 0]
         back = {v: k for k, v in _RENAME.items()}
         for k, v in F.items():
             if k not in ('pos', 'crlb', 'cov', 'n_frames'): T[back.get(k, k)] = v

@@ -19,6 +19,7 @@ cov_mode) were removed: no production or paper run used them.
 """
 import torch
 from simcode.solve import pattern as C
+from simcode.solve.solve import prior_terms, prior_whitener
 
 T = 6
 _CACHE = {}
@@ -51,9 +52,9 @@ def _eval(p, ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, cmult, kin, Tn):
     """residual / Jacobian / cost at p (as solve.pattern_solve_all.rj; joint prior / intensity covariance: the intensities shifted
     by Cr z_p, z_p = (p_xy - r0) / sp): returns rI [M,T], JI [M,T,K], rp [M,2] (= z_p), cost [M]"""
     mu, Jm = _model(p, ptr, kin, Tn)
-    rp = (p[:, :2] - r0r) / spr
+    rp, derivative = prior_terms(p[:, :2] - r0r, Cr, spr)
     Ie = Ir + (Cr * rp[:, None, :]).sum(-1)
-    Jm = torch.cat([Jm[..., :2] - Cr / spr[:, None, :], Jm[..., 2:]], -1)
+    Jm = torch.cat([Jm[..., :2] - derivative, Jm[..., 2:]], -1)
     rhs = torch.cat([(Ie - mu)[..., None], Jm], -1)                          # [M,T,1+K]
     ldx = 0.0
     if cmult > 0:
@@ -73,6 +74,10 @@ def _normal(JI, rI, rp, spr):
     """J^T J [M,K,K] and J^T r [M,K] incl. the Gaussian prior rows (d rp / d xy = 1 / sp)"""
     Hm = _gram(JI)
     gr = (JI * rI[..., None]).sum(1)
+    if spr.ndim == 3:
+        Hm[:, :2, :2] += _gram(spr)
+        gr[:, :2] += (spr * rp[..., None]).sum(1)
+        return Hm, gr
     isp = 1.0 / spr
     Hm[:, 0, 0] += isp[:, 0] ** 2; Hm[:, 1, 1] += isp[:, 1] ** 2
     gr[:, 0] += rp[:, 0] * isp[:, 0]; gr[:, 1] += rp[:, 1] * isp[:, 1]
@@ -130,7 +135,7 @@ def pattern_solve_all_fast(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, 
     ri = rows // ns; hk = rows % ns; hi_ = hk // nk; kidx = hk % nk
     M = len(rows)
     st = (r0[:, None] + dr)[ri, hi_]
-    Ir, r0r, spr, ptr, Cr = I[ri], r0[ri], sp[ri], pt[ri], Cj[ri]
+    Ir, r0r, spr, ptr, Cr = I[ri], r0[ri], prior_whitener(sp)[ri], pt[ri], Cj[ri]
     if cmult > 0:
         Sigr = Sig[ri]; ld0 = (2 * torch.log(Lc.diagonal(dim1=1, dim2=2).clamp(min=1e-12)).sum(1))[ri]; Lfix = None
     else:
@@ -195,6 +200,8 @@ def pattern_solve_all_fast(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, 
                dof=torch.full((n,), float(Tn + 2 - nfree), device=dev))
     il_, _, _ = C.illum_at(ptr[pidx], P_[:, 0], P_[:, 1]); a_f, _, _ = C.onfrac(P_[:, 4], P_[:, 5], Tn)
     out['mu'] = (P_[:, 2:3] * a_f * il_).view(n, H, Tn)
+    if sp.ndim == 3:
+        out['cov_xy'] = cov[:, 0, 1].view(n, H)
     out['p'] = P_.view(n, H, 6)                                             # (2026-11-26) full parameters of each start's solution (x, y, B, B, t_on, t_off; diff_solve)
     if cmult > 0:
         c2 = torch.nan_to_num(chi2, nan=1e30)[pidx]

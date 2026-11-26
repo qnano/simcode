@@ -106,7 +106,7 @@ def main(argv=None):
         print('resumed at step', start, flush=True)
     (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
 
-    tb = TB(out, start, n_base=5, n_int=6 if inten else 0, calib=cfg.get('calib'), labs=vl)
+    tb = TB(out, start, n_base=5, n_int=6 if inten else 0, calib=cfg.get('calib'), labs=vl, model=net)
 
     def validate(step=None, images=False, crlb_ratio=False):
         net.eval()

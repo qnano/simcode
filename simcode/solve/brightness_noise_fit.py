@@ -73,6 +73,8 @@ def chunk_rows(d, pattern, rows_of_chunk):
         PW = pattern_frames(pattern, (uw[:, None] + np.arange(T)[None]).reshape(-1), X0, Y0, dev).reshape(len(uw), T, 5)
         o = dict(I=tt(R['I'][keep]), L=tt(R['L'][keep]), C=tt(R['C'][keep]), x=tt(R['x'][keep] - X0), y=tt(R['y'][keep] - Y0),
                  lsxy=torch.log(tt(np.c_[R['sx'][keep], R['sy'][keep]])), x_det=tt(R['x_det'][keep] - X0), y_det=tt(R['y_det'][keep] - Y0))
+        if 'cov_xyz' in R:
+            o['cov_xyz'] = tt(R['cov_xyz'][keep])
         if pattern.get('relmap') is not None:      # the pattern's per-orientation intensity map at each row (2026-11-19)
             from simcode.solve.pattern import relmap_factors
             o['relg'] = relmap_factors(pattern['relmap'], tt(R['x'][keep]), tt(R['y'][keep]))
@@ -110,6 +112,15 @@ def solve_rows(rows, cal, chunk=8192, keep_all=False, fast=True):
             m = torch.ones(len(Bh), dtype=torch.bool, device=dev) if keep_all else torch.tensor(iso[sl], device=dev)
             vals = dict(e=oo['I'] - s['mu'], mu=s['mu'], Sn=s['Sig'], J=J, sp=s['s_prior'], ang=C.angle_k(pt)[1],
                         ph=tt(ph[sl]), q=s['chi2'], dof=s['dof'])
+            if 'cov_xyz' in oo:
+                # Same standardized prior residual and conditional intensity shift as the MAP fit.
+                lp = torch.linalg.cholesky(oo['cov_xyz'][:, :2, :2])
+                W = SV.prior_whitener(lp)
+                coupling = oo['C'] * float(cal.get(SV.CS_KEY, 1.))
+                zp, derivative = SV.prior_terms(s['r_map'] - s['r_prior'], coupling, W)
+                vals['e'] = vals['e'] + (coupling * zp[:, None]).sum(-1)
+                vals['J'] = torch.cat((J[:, :, :2] - derivative, J[:, :, 2:]), -1)
+                vals['prior_precision'] = W.mT @ W
             for k, v in vals.items():
                 add(k, v[m])
             add('n_all', torch.tensor([n if c0 == 0 else 0], device=dev))
@@ -130,6 +141,8 @@ def resid_cov(S, c, a=1.0):
     Si_J = torch.linalg.solve(Sg, J)
     A = J.transpose(1, 2) @ Si_J
     P = torch.diag_embed(torch.stack([1 / S['sp'][:, 0] ** 2, 1 / S['sp'][:, 1] ** 2, torch.zeros_like(S['sp'][:, 0])], 1))
+    if 'prior_precision' in S:
+        P[:, :2, :2] = S['prior_precision']
     A = A + P + 1e-9 * torch.eye(3, device=dev)
     return Sg - J @ torch.linalg.solve(A, J.transpose(1, 2))
 

@@ -10,10 +10,10 @@ from scipy.optimize import linear_sum_assignment
 PX_NM = 108.33          # nominal pixel size of the m1809 setup, for the nm scale of x / y
 
 
-def match(out, lab, p_th=0.5, dxy=1., dz=0.5):
+def match(out, lab, p_th=0.5, dxy=1., dz=0.5, model=None, rule=None):
     """out [B, 1, C, H, W] (columns p, x, y, z, ...; N_i at 1 + n_base + i), lab: Sim6.labels dict. Matches per frame (Hungarian,
     sqrt((d_xy / 1 px)^2 + (d_z / 0.5 um)^2) <= 1). Returns dict with the estimate rows, the matches and counts."""
-    est, ef = detections(out, p_th)
+    est, ef = detections(out, p_th, model, rule)
     ie, ig = match_positions(est[:, 1:4], ef, lab, dxy, dz)
     gf = lab['fov']
     return dict(est=est, ef=ef, ie=ie, ig=ig, n_est=len(ef), n_gt=len(gf))
@@ -34,18 +34,20 @@ def match_positions(xyz, ef, lab, dxy, dz):
     return ie, ig
 
 
-def detections(out, p_th=0.5):
+def detections(out, p_th=0.5, model=None, rule=None):
     """Detections of the pipeline's default rule (offset-aware merging, simcode.v1net.decode_rules via infer.window_rows) with merged
     p >= p_th -> est [n, C] in the network's column layout (p, mu ..., sigma ...), frame index [n]."""
     from .infer import window_rows
     from .decode_rules import layout
-    r = window_rows(out.detach().float(), p_min=p_th)
-    n, _ = layout(out.shape[2])
+    r = window_rows(out.detach().float(), p_min=p_th, model=model, rule=rule, raw_th=.05 if rule == 'v1' else .1)
+    n = model.gmm_params if model is not None else layout(out.shape[2])[0]
     cols = [r['p']] + [r[k] for k in ('x', 'y', 'z', 'bg', 'N')]
     if n > 5 and r['Ni'] is not None: cols += [r['Ni'][:, i] for i in range(r['Ni'].shape[1])]
     cols += [r[k] for k in ('sx', 'sy', 'sz')] + [torch.zeros_like(r['p']), r['sN']]
     if n > 5 and r['sNi'] is not None: cols += [r['sNi'][:, i] for i in range(r['sNi'].shape[1])]
     est = torch.stack([torch.as_tensor(c, device=r['p'].device if torch.is_tensor(r['p']) else None).float() for c in cols], 1)
+    if 'cov_xyz' in r:
+        est = torch.cat((est, r['cov_xyz'].flatten(1)), 1)
     b = r['b']
     return est.cpu().numpy(), (b.cpu().numpy() if torch.is_tensor(b) else np.asarray(b))
 
@@ -106,9 +108,10 @@ def gt_ni_crlb(lab, calib, roisize=41, z_range=(0., 0.7), device='cuda'):
 
 
 class TB:
-    def __init__(self, out, start=0, n_base=5, n_int=0, calib=None, labs=None):
+    def __init__(self, out, start=0, n_base=5, n_int=0, calib=None, labs=None, model=None, rule=None):
         from torch.utils.tensorboard import SummaryWriter
         self.w = SummaryWriter(str(out/'tb'), purge_step=start if start else None)
+        self.model, self.rule = model, rule
         self.n_base, self.n_int = n_base, n_int
         self.cr = None
         self.cr_ni = None
@@ -133,14 +136,21 @@ class TB:
         nt = self.n_base + self.n_int                      # sigma of parameter i at column 1 + nt + i
         err = {k: [] for k in 'xyz'}; zs = {k: [] for k in 'xyz'}; di = []; ratio = []; est_N = []; true_N = []; cr = []
         zi, ti, cri = [], [], []                           # per-frame intensity z-scores, label N_i, CRLB of N_i (matched emitters)
+        whitened, correlations = [], []
         ne = ng = nm = 0
         for bi, (out, lab) in enumerate(zip(outs, labs)):
-            m = match(out, lab)
+            m = match(out, lab, model=self.model, rule=self.rule)
             e, g = m['est'][m['ie']], m['ig']
             ne += m['n_est']; ng += m['n_gt']; nm += len(g)
             for i, k in enumerate('xyz'):
                 d = e[:, 1 + i] - lab[k].cpu().numpy()[g]
                 err[k].append(d); zs[k].append(d/e[:, 1 + nt + i])
+            if len(g) and e.shape[1] == 1 + 2*nt + 9:
+                cov = e[:, -9:].reshape(-1, 3, 3)
+                err_xyz = np.stack([err[k][-1] for k in 'xyz'], -1)
+                whitened.append(np.linalg.solve(np.linalg.cholesky(cov), err_xyz[..., None])[..., 0])
+                s = np.sqrt(cov.diagonal(axis1=1, axis2=2))
+                correlations.append(cov[:, [1,2,2], [0,0,1]] / (s[:, [1,2,2]] * s[:, [0,0,1]]))
             est_N.append(e[:, 1 + 4]); true_N.append(lab['N'].cpu().numpy()[g])
             if self.n_int:
                 d = e[:, 1 + self.n_base:1 + nt] - lab['Ni'].cpu().numpy()[g]
@@ -158,6 +168,15 @@ class TB:
         for k, sc in zip('xyz', (PX_NM, PX_NM, 1000)):
             w.add_scalar(f'validation/rmse_{k}_nm', r(err[k])*sc, step)
             w.add_scalar(f'validation/zscore_{k}', sd(zs[k]), step)
+        if whitened:
+            from scipy.stats import chi2, norm
+            z = c(whitened)
+            for i, name in enumerate(('xy', 'xz', 'yz')):
+                w.add_histogram('position/rho_' + name, c(correlations)[:, i], step)
+            for i, name in enumerate('xyz'):
+                w.add_scalar('position/coverage_1sd_' + name, np.mean(np.abs(z[:, i]) <= 1), step)
+                w.add_histogram('position/pit_' + name, norm.cdf(z[:, i]), step)
+            w.add_histogram('position/pit_joint', chi2.cdf((z*z).sum(1), 3), step)
         w.add_scalar('validation/recall', nm/max(ng, 1), step)
         w.add_scalar('validation/precision', nm/max(ne, 1), step)
         w.add_scalar('validation/jaccard', nm/max(ne + ng - nm, 1), step)
@@ -189,7 +208,8 @@ class TB:
         mean(angle-1 frames) / mean(angle-0 frames) per window: rms error (angle_ratio_rmse), mean error (angle_ratio_bias), the true
         spread (angle_ratio_true_sd); the same per pixel (angle_ratio_px_rmse). -> scalars."""
         T = maps[0].shape[1]
-        est = torch.cat([o[:, 0, -T:].float() for o in outs]); tru = torch.cat([m.float() for m in maps])
+        start = 1 + 2*(self.n_base + self.n_int)
+        est = torch.cat([o[:, 0, start:start+T].float() for o in outs]); tru = torch.cat([m.float() for m in maps])
         w, res = self.w, {}
         def put(k, v):
             res[k] = float(v); w.add_scalar('bg_frames/' + k, float(v), step)
@@ -239,7 +259,7 @@ class TB:
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
-        est, ef = detections(out, 0.5)
+        est, ef = detections(out, 0.5, self.model, self.rule)
         fig, ax = plt.subplots(2, 2, figsize=(8, 8))
         for f, a in zip(range(n), ax.ravel()):
             a.imshow(frames[f, 0].cpu().numpy(), cmap='gray', vmin=0, vmax=max(float(np.percentile(frames[f, 0].cpu().numpy(), 99.5)), 1.))

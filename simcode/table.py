@@ -190,6 +190,9 @@ def build_table(out, tag, px_nm=PX_NM_DEFAULT, drift=None, *, kind='net', crop=N
     if kind == 'solve':
         T.update(q_dof=R['q_dof'].astype(np.float32), kin=R['kin_hy'].astype(np.float32),
                  dnll=R['dnll'].astype(np.float32) if 'dnll' in R else np.full(n, np.nan, np.float32))
+    xy_key = 'cov_xy_net' if kind == 'net' else 'cov_xy'
+    if xy_key in R:
+        T['cov_xy'] = R[xy_key].astype(np.float32)
     T.update(x_prior=f('x_prior'), y_prior=f('y_prior'))
     # z (3D networks, 2026-11-14): the network's 3D prior conditioned on this table's x, y. Pass 1: the pass-1 network's;
     # pass 2: the LINKED PASS-1 candidate's (z_conditioning.pass1_z_columns / network_columns; NaN without a pass-1 partner)

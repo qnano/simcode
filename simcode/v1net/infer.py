@@ -17,7 +17,7 @@ def aggregate_p(p, raw_th, split_th=0.6):
 
 
 @torch.no_grad()
-def rows(out, raw_th=0.5):
+def rows(out, raw_th=0.5, cov=None):
     """out [B, 1, 11, H, W] (V1Net output, 3D) -> dict of numpy arrays: frame (index in the batch), x, y (px, centre = integer),
     z (um), N (photoelectrons), bg, sx, sy, sz (um), sN, sbg, p (aggregated)."""
     o = out[:, 0]
@@ -30,6 +30,11 @@ def rows(out, raw_th=0.5):
     for i, nm in enumerate(names):
         r[nm] = g(1 + i)
         r['s' + nm] = g(1 + n + i)
+    if cov:
+        from .covariance import xyz_factor
+        sd = o[b, 1+n:4+n, y, x].float()
+        L = xyz_factor(sd, o[b, -3:, y, x].float())
+        r['cov_xyz'] = (L @ L.mT).cpu().numpy()
     return r
 
 
@@ -91,7 +96,7 @@ def parse_rule(spec):
 
 
 @torch.no_grad()
-def window_rows(out, raw_th=0.1, p_min=0.3, rule=None, rule_kw=None):
+def window_rows(out, raw_th=0.1, p_min=0.3, rule=None, rule_kw=None, model=None, cov=None):
     """out [B, 1, 1 + 2 n, H, W] (V1NetI output: p, mu(x, y, z, bg, N, N_0..N_5), sigma(same)) -> dict of numpy / torch arrays per
     detection: b (window index in the batch), ix, iy (the pixel of the maximum / the cluster's seed), p (aggregated, >= p_min), mu / sigma
     columns x, y, z, bg, N and Ni [n, 6], sNi [n, 6] (tensors, on the output's device).
@@ -101,7 +106,7 @@ def window_rows(out, raw_th=0.1, p_min=0.3, rule=None, rule_kw=None):
     rule, kw = rule, dict(rule_kw or {})
     if rule is None: rule, kw = DEFAULT_RULE, {**DEFAULT_RULE_KW, **kw}
     if rule == 'v1': kw.setdefault('raw_th', raw_th)
-    G = DR.grid_from_v1net(out)
+    G = DR.grid_from_v1net(out, model=model, cov=cov)
     if rule == 'v1':
         pa = DR.aggregate_p(G['p'], kw['raw_th'])
         r = DR._rows(G, pa, (pa > kw['raw_th']) & (pa >= p_min))

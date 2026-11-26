@@ -39,6 +39,11 @@ def packet_to_batch(q, threshold, device):
             build_targets(a[..., 0], a[..., 1:4], a[..., 4], a[..., 5]))
 
 
+def plain_labels(targets, names):
+    batch, spot = torch.where(targets[:, 0, :, 0] > 0)
+    return dict(fov=batch, **{k: targets[batch, 0, spot, i] for i, k in enumerate(names, 1)})
+
+
 def torch_backend():
     """Numerical settings used for this run, alongside the seed in the resolved config."""
     return dict(torch_version=str(torch.__version__), deterministic=torch.are_deterministic_algorithms_enabled(),
@@ -92,17 +97,28 @@ def main(argv=None):
     torch.manual_seed(cfg['seed'] + 1000*start)               # the stream starts at its own seed (and a fresh one after a resume)
     (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
 
-    def validate():
+    tb = None
+    if net.cov:
+        from .tb import TB
+        tb = TB(out, start, model=net, rule="v1")
+        val_labels = [plain_labels(t, net.param_names) for _, t in vb]
+
+    def validate(step):
         net.eval()
         with torch.no_grad():
-            v = float(np.mean([float(loss_fn(net(f), t)) for f, t in vb]))
+            if tb is None:
+                v = float(np.mean([float(loss_fn(net(f), t)) for f, t in vb]))
+            else:
+                outputs = [net(f) for f, _ in vb]
+                v = float(np.mean([float(loss_fn(o, t)) for o, (_, t) in zip(outputs, vb)]))
+                tb.validation(step, v, outputs, val_labels)
         net.train()
         return v
 
     log = open(out/'train.log', 'a')
     def emit(d):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
-    emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()), config=cfg))
+    emit(dict(step=start, validation_loss=validate(start), params=sum(p.numel() for p in net.parameters()), config=cfg))
     net.train()
     t0, run = time.time(), []
     stream = live.packets(cfg['steps'] - start, seed=cfg['seed'] + 1000*start)
@@ -117,7 +133,7 @@ def main(argv=None):
         opt.step()
         run.append(float(loss))
         if (step + 1) % cfg['log_every'] == 0:
-            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(), lr=opt.param_groups[0]['lr'],
+            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(step + 1), lr=opt.param_groups[0]['lr'],
                       s_per_step=(time.time() - t0)/len(run)))
             run, t0 = [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
@@ -125,7 +141,8 @@ def main(argv=None):
             ck.with_suffix('.tmp').replace(ck)
             torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
     torch.save(net.state_dict(), out/'v1net.pt')
-    (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame')))
+    (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame',
+                                                  **(dict(stage='base', scene='plain') if net.cov else {}))))
 
 
 if __name__ == '__main__':

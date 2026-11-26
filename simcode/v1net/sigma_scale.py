@@ -74,10 +74,24 @@ def apply(S, d):
         if C.get('var', 'p_sum') != 'p_sum': raise ValueError(f"sigma_scale crowd var {C.get('var')!r}: only 'p_sum'")
         cr = crowd_sum(d, float(C['radius_px']))
         d['crowd'] = cr
+    if 'xyz_matrix' in S:
+        if any(k in S for k in ('sx', 'sy', 'sz')):
+            raise ValueError('xyz_matrix already calibrates all three position sigmas')
+        import torch
+        L = torch.linalg.cholesky(d['cov_xyz'])
+        A = factors(S, 'xyz_matrix', n)
+        corrected = L @ A
+        d['cov_xyz'] = corrected @ corrected.mT
+        d['sx'], d['sy'], d['sz'] = corrected.norm(dim=-1).unbind(-1)
     for k in KEYS:
         if k in S and d.get(k) is not None:
             f = factors2d(S, k, n, cr) if is2d(S, k) else factors(S, k, n)
             d[k] = d[k] * (f[:, None] if d[k].ndim == 2 else f)
+    if 'cov_xyz' in d and any(k in S for k in ('sx', 'sy', 'sz')):
+        import torch
+        sd = torch.stack([d[k] for k in ('sx', 'sy', 'sz')], -1)
+        scale = sd / d['cov_xyz'].diagonal(dim1=-2, dim2=-1).sqrt()
+        d['cov_xyz'] = d['cov_xyz'] * scale[:, :, None] * scale[:, None, :]
     return d
 
 
@@ -112,24 +126,37 @@ def fit_crowd_json(base, tables, keys=('sx', 'sy'), nmin=200, note=''):
 
 
 # ---------------------------------------------------------------------------------------------------- fit
-def _collect(net, S6, nb, seed, p_min, dev):
+def calibration_batches(source, nb, seed, dev, net, plain, label_min):
+    if plain:
+        from examples.baselines.decode_replay import packet
+        from .train import packet_to_batch, plain_labels
+        for q in source.packets(nb, seed=seed):
+            frames, targets = packet_to_batch(packet(q, label_min), label_min, dev)
+            yield frames, plain_labels(targets, net.param_names)
+    else:
+        for sc in source.scenes(nb, seed=seed):
+            yield sc['frames'][:, source.mid*6:(source.mid+1)*6].float().to(dev), source.labels(sc)
+
+
+def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150.):
     import torch
     from scipy.optimize import linear_sum_assignment
     from simcode.v1net import infer
     PX = 108.33
     E = {k: [] for k in ('N', 'zt', 'Nt', 'ex', 'ey', 'ez', 'sx', 'sy', 'sz', 'eI', 'sI')}
     nwin = ngt = ndet = 0
-    for sc in S6.scenes(nb, seed=seed):
-        lab = {k: v.cpu().numpy() for k, v in S6.labels(sc).items()}
-        f6 = sc['frames'][:, S6.mid * 6:(S6.mid + 1) * 6].float().to(dev)
+    for f6, labels in calibration_batches(S6, nb, seed, dev, net, plain, label_min):
+        lab = {k: v.cpu().numpy() for k, v in labels.items()}
         with torch.no_grad():
-            d = infer.window_rows(net(f6), p_min=p_min)
+            d = infer.window_rows(net(f6), p_min=p_min, model=net, rule='v1' if plain else None, raw_th=.05 if plain else .1)
         d = {k: v.float().cpu().numpy() if hasattr(v, 'cpu') else v for k, v in d.items()}
         B = f6.shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
         for w in range(B):
             gi = np.nonzero(lab['fov'] == w)[0]; ri = np.nonzero(d['b'] == w)[0]
             if not len(gi) or not len(ri): continue
             dxy = np.hypot(lab['x'][gi][:, None] - d['x'][ri][None], lab['y'][gi][:, None] - d['y'][ri][None]) * PX
+            if plain:
+                dxy = np.hypot(117.*(lab['x'][gi, None] - d['x'][None, ri]), 127.*(lab['y'][gi, None] - d['y'][None, ri]))
             dz = np.abs(lab['z'][gi][:, None] - d['z'][ri][None]) * 1e3
             c = np.sqrt((dxy / 250.) ** 2 + (dz / 500.) ** 2); c[c > 1] = 1e6
             a_, b_ = linear_sum_assignment(c); ok = c[a_, b_] < 1e5
@@ -137,10 +164,13 @@ def _collect(net, S6, nb, seed, p_min, dev):
             E['N'].append(d['N'][r]); E['zt'].append(lab['z'][g]); E['Nt'].append(lab['N'][g])
             E['ex'].append(d['x'][r] - lab['x'][g]); E['ey'].append(d['y'][r] - lab['y'][g]); E['ez'].append(d['z'][r] - lab['z'][g])
             for k in ('sx', 'sy', 'sz'): E[k].append(d[k][r])
+            if 'cov_xyz' in d:
+                E.setdefault('cov_xyz', []).append(d['cov_xyz'][r])
             if d.get('Ni') is not None:
                 E['eI'].append(d['Ni'][r] - lab['Ni'][g]); E['sI'].append(d['sNi'][r])
             else:          # a base V1Net (no per-frame intensities): position sigmas only
-                E['eI'].append(np.full(lab['Ni'][g].shape, np.nan)); E['sI'].append(np.ones(lab['Ni'][g].shape))
+                shape = (len(g), net.window)
+                E['eI'].append(np.full(shape, np.nan)); E['sI'].append(np.ones(shape))
     E = {k: np.concatenate(v) for k, v in E.items()}
     E['_counts'] = dict(windows=nwin, gt=ngt, det=ndet, matched=int(len(E['N'])))
     return E
@@ -174,13 +204,42 @@ def _stats(E, S, edges, zr):
     return out, tot
 
 
+def matrix_calibration(fit, check, edges, zr):
+    """Fit and verify in whitened coordinates, with separate scenes for assessment."""
+    from scipy.stats import chi2, norm
+    def residuals(e):
+        use = (e['zt'] >= zr[0]) & (e['zt'] <= zr[1])
+        bins = np.searchsorted(edges[1:-1], e['N'][use], side='right')
+        cov = e['cov_xyz'][use].astype(np.float64)
+        error = np.stack([e['e'+k][use] for k in 'xyz'], -1)
+        white = np.linalg.solve(np.linalg.cholesky(cov), error[..., None])[..., 0]
+        return bins, white
+
+    bins, w = residuals(fit)
+    if len(w) < 50:
+        raise ValueError('matrix calibration needs at least 50 matched positions')
+    factors = []
+    for i in range(len(edges)-1):
+        v = w[bins == i]
+        if len(v) < 50:
+            v = w
+        factors.append(np.linalg.cholesky(v.T @ v / len(v) + 1e-6*np.eye(3)))
+    bins, w = residuals(check)
+    z = np.linalg.solve(np.asarray(factors)[bins], w[..., None])[..., 0]
+    def report(v):
+        return dict(n=len(v), rms=np.sqrt((v*v).mean(0)).tolist(), coverage=(abs(v)<=1).mean(0).tolist(),
+                    marginal_pit=[np.histogram(u, bins=10, range=(0, 1))[0].tolist() for u in norm.cdf(v).T],
+                    joint_pit=np.histogram(chi2.cdf((v*v).sum(1), 3), bins=10, range=(0, 1))[0].tolist())
+    return np.asarray(factors).tolist(), dict(before=report(w), after=report(z))
+
+
 def main(argv=None):
     import argparse, torch
     ap = argparse.ArgumentParser(description='fit the per-photon-bin sigma rescale of a V1NetI model on held-out simulated scenes')
     ap.add_argument('--model', required=True, help='v1net.pt (v1net.json next to it)')
     ap.add_argument('--live', required=True, help='args.json of the training scenes (the run config "live")')
     ap.add_argument('--out', required=True)
-    ap.add_argument('--keys', default='sz', help='sigmas to rescale (comma list of sx, sy, sz, sNi); the others are only reported')
+    ap.add_argument('--keys', help='comma-separated factors; default sz for legacy models, xyz_matrix for full_xyz')
     ap.add_argument('--nb', type=int, default=150, help='batches of 16 windows per set (fit set + an independent check set)')
     ap.add_argument('--seed', type=int, default=777001, help='scene seed of the fit set (check set: seed + 1); not a training seed')
     ap.add_argument('--p_min', type=float, default=0.63, help='detections used: p >= p_min (the tables\' selection)')
@@ -192,20 +251,42 @@ def main(argv=None):
     from simcode.v1net.sim6 import Sim6
     dev = 'cuda'
     net, meta = infer.load_model(a.model, None, dev, allow_base=True)      # a base V1Net: x / y / z factors only (no sNi)
-    S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
+    plain = meta.get('scene') == 'plain'
+    if plain:
+        from examples.baselines.decode_replay import Live
+        S6 = Live(a.live, a.seed, 16, size=40, halo=0)
+    else:
+        S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
     zr = tuple(float(v) for v in a.zr.split(','))
     edges = list(DEFAULT_EDGES)
-    Ef = _collect(net, S6, a.nb, a.seed, a.p_min, dev)
-    Ec = _collect(net, S6, a.nb, a.seed + 1, a.p_min, dev)
+    Ef = _collect(net, S6, a.nb, a.seed, a.p_min, dev, plain, a.label_min)
+    Ec = _collect(net, S6, a.nb, a.seed + 1, a.p_min, dev, plain, a.label_min)
+    default_key = 'xyz_matrix' if 'cov_xyz' in Ef else 'sz'
+    keys = [k for k in (a.keys if a.keys is not None else default_key).split(',') if k]
+    if 'xyz_matrix' in keys:
+        if 'cov_xyz' not in Ef or any(k in keys for k in ('sx', 'sy', 'sz')):
+            raise ValueError('xyz_matrix requires full_xyz and replaces sx, sy and sz')
+        matrices, report = matrix_calibration(Ef, Ec, edges, zr)
+        S = dict(bin='N', edges=edges, xyz_matrix=matrices, check=report,
+                 seeds=[a.seed, a.seed+1], counts_fit=Ef['_counts'], counts_check=Ec['_counts'])
+        print('held-out position check', report)
+        keys.remove('xyz_matrix')
+    else:
+        S = dict(bin='N', edges=edges)
     raw_f, _ = _stats(Ef, None, edges, zr)
-    keys = [k for k in a.keys.split(',') if k]
-    S = dict(bin='N', edges=edges)
     for k in keys:
         nm = k[1:] if k != 'sNi' else 'Ni'
         f = [r[f'q68_{nm}'] if r['n'] >= 50 else float('nan') for r in raw_f]
         f = np.asarray(f); good = np.isfinite(f)
         f = np.interp(np.arange(len(f)), np.nonzero(good)[0], f[good])          # bins with < 50 matches: the neighbouring factor
         S[k] = [float(v) for v in f]
+    if 'xyz_matrix' in S:
+        S['fit'] = dict(model=os.path.abspath(a.model), live=os.path.abspath(a.live), batches=a.nb, p_min=a.p_min,
+                        z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'))
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        with open(a.out, 'w') as f:
+            json.dump(S, f, indent=1)
+        return
     before, tot_b = _stats(Ec, None, edges, zr); after, tot_a = _stats(Ec, S, edges, zr)
     S['fit'] = dict(model=os.path.abspath(a.model), live=os.path.abspath(a.live), seeds=[a.seed, a.seed + 1], batches=a.nb, p_min=a.p_min,
                     z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'), counts_fit=Ef['_counts'], counts_check=Ec['_counts'],

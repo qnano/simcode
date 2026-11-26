@@ -117,8 +117,11 @@ class _SolveRows:
 
     def read(self, f0):
         with np.load(f'{self.out}/pass1_{f0}.npz') as rows:
-            return {k: rows[k] for k in ('X0', 'Y0', 'out', 'wstart', 'frame', 'p', 'phot', 'I', 'L', 'C', 'x', 'y', 'sx',
-                                         'sy', 'x_det', 'y_det', 'z', 'sz', 'bzx', 'bzy')}
+            keys = ('X0', 'Y0', 'out', 'wstart', 'frame', 'p', 'phot', 'I', 'L', 'C', 'x', 'y',
+                    'sx', 'sy', 'x_det', 'y_det', 'z', 'sz', 'bzx', 'bzy')
+            if 'cov_xyz' in rows:
+                keys += ('cov_xyz',)
+            return {k: rows[k] for k in keys}
 
 
 def _solve_chunks(units, chunks):
