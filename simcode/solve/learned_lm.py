@@ -61,7 +61,7 @@ class LearnedLM(nn.Module):
         return dict(p=p, cc=[ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, lo_xy, hi_xy], cmult=float(cmult), kin=bool(kinetics), Tn=Tn,
                     n=n, H=H, nk=nk)
 
-    def forward(self, S, K=None, learned=True):
+    def forward(self, S, K=None, learned=True, trace=False):
         """run K iterations from the setup S -> (p [M,6], cost [M]) (differentiable w.r.t. a, s through the accepted steps)"""
         K = self.K if K is None else int(K)
         ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, lo_xy, hi_xy = S['cc']
@@ -69,6 +69,7 @@ class LearnedLM(nn.Module):
         p = S['p']
         rI, JI, rp, cost = SF._eval(p, ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, cm, kin, Tn)
         lam = torch.full((len(p),), 1e-2, device=p.device)
+        tr = []
         sc = torch.exp(self.s) if learned else torch.ones(5, device=p.device)
         scf = torch.cat([sc[:3], sc[3:]]) if kin else sc[:3]
         for k in range(K):
@@ -85,7 +86,8 @@ class LearnedLM(nn.Module):
             JI = torch.where(acc[:, None, None], JIn, JI); rp = torch.where(acc[:, None], rpn, rp)
             cost = torch.where(acc, cn, cost)
             lam = torch.where(acc, lam / 3, lam * 4).clamp(1e-7, 1e7).detach()
-        return p, cost
+            if trace: tr.append((p, cost))
+        return (p, cost, tr) if trace else (p, cost)
 
 
 def solve_all(lm, I, Sig, r0, sp, pt, Cj, dr, kinetics, K, box=1.5, cmult=0.0, learned=True):
