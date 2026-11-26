@@ -49,9 +49,7 @@ the envelope (background(): st x (1 - env_bg + env_bg En), En = envelope normali
 from simcode.util.repeatable import cumsum, multinomial
 import json, math
 import numpy as np, torch
-from simcode.simulate.simulator import Simulator
 from simcode import config as _cfg
-from simcode import psf as _spsf
 
 dev = 'cuda'
 _M = lambda f: _cfg.model('insitu/' + f)
@@ -181,6 +179,8 @@ class AcquisitionSim:
         self.p = dict(PRESETS[preset], **over); self.preset = preset
         # emitter heights from the calibration (2026-11-15): a calibration with fitted spot heights (emitter_z_quantiles_um) sets
         # the height distribution (height_quantiles / draw_z) and widens the render range to it; None = the presets' TIRF draw
+        from simcode.simulate.simulator import Simulator
+        from simcode import psf as _spsf
         c = _spsf.read_calib(_cfg.resolve(self.p['calib']))
         self.zq = height_quantiles(c)
         # physical range of the drawn heights (calibration key emitter_z_range_um, e.g. [0, 0.40]; draws are clipped to it)
@@ -567,7 +567,16 @@ class AcquisitionSim:
                 first_axis = (steps[fov[chunk]] // 3 == 0)[:, :, None]
                 stamps = torch.where(first_axis, stamps, psf1[chunk].flatten(1)[:, None, :])
             values = phot[chunk, :, None] * stamps
-            img.view(-1).index_add_(0, indices.flatten(), values.flatten())
+            idx, val = indices.flatten(), values.flatten()
+            if img.is_cuda and not torch.are_deterministic_algorithms_enabled():
+                # Reduce equal pixels in a fixed emitter order. Only distinct
+                # destinations are written, independent of CUDA block scheduling.
+                order = idx.argsort(stable=True)
+                pixels, counts = torch.unique_consecutive(idx[order], return_counts=True)
+                totals = torch.segment_reduce(val[order], 'sum', lengths=counts)
+                img.view(-1)[pixels] += totals
+            else:
+                img.view(-1).index_add_(0, idx, val)
 
     def scene(self, nb, em=None, bgmode='fluct', exact_est=False, emitter_var=True, cam_err=None, psf_var=None, **kw):
         cam_err = emitter_var if cam_err is None else cam_err
