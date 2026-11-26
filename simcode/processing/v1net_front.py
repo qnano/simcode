@@ -114,8 +114,13 @@ class V1Front:
                      phot=I.sum(1), phot_t=I, I=I, sI=L.square().sum(-1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
                      out=out, tc=tc, frame=fabs, x_det=gx, y_det=gy, N_net=d['N'], sN_net=d['sN'])
             rows.append({k_: v.float().cpu().numpy() if v.is_floating_point() else v.cpu().numpy() for k_, v in r.items()})
-        if not rows:
-            raise RuntimeError(f'v1net pass 1: no detection in frames {f0}..{f1} (check the movie / the model)')
-        R = {k_: np.concatenate([r_[k_] for r_ in rows]) for k_ in rows[0]}
-        R['wstart'] = R['wstart'].astype(np.int64)
+        if rows:
+            R = {key: np.concatenate([r[key] for r in rows]) for key in rows[0]}
+            R['wstart'] = R['wstart'].astype(np.int64)
+        else:
+            scalars = 'x y sx sy z sz bzx bzy p phot bg tc frame x_det y_det N_net sN_net'.split()
+            R = {key: np.empty(0, np.float32) for key in scalars}
+            for key, shape in dict(phot_t=(T,), I=(T,), sI=(T,), L=(T, T), C=(T, 2)).items():
+                R[key] = np.empty((0, *shape), np.float32)
+            R.update(wstart=np.empty(0, np.int64), out=np.empty(0, bool))
         return R, dict(X0=X0, Y0=Y0, S=S, own=(own0, own1), loaded=(l0, l1))
