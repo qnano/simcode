@@ -93,11 +93,24 @@ def run_solve(I, L, r0, sp, Cj, pt, sc):
 
 def pos_loss(o, rt, err_cut):
     err = (o['r'] - rt).detach().norm(dim=1)
-    fin = torch.isfinite(o['r']).all(1) & torch.isfinite(o['s_cal']).all(1)
-    keep = fin & (err < err_cut)
-    nll, z = DS.position_nll(o['r'], o['s_cal'], rt)
-    loss = nll[keep].mean() if bool(keep.any()) else o['r'].sum()*0
-    return loss, dict(keep=keep, err=err, z=z.detach(), nll=nll.detach(), fin=fin)
+    s = o['s_cal']
+    fin = torch.isfinite(o['r']).all(1) & torch.isfinite(rt).all(1) & torch.isfinite(s).all(1) & (s > 0).all(1)
+    keep = fin & o.get('valid', True) & (err < err_cut)
+    nll, z = DS.position_nll(o['r'][keep], s[keep], rt[keep])
+    loss = nll.sum() / max(len(nll), 1)
+    panel_z = torch.full_like(rt, float('nan'))
+    panel_nll = torch.full_like(err, float('nan'))
+    panel_z[keep], panel_nll[keep] = z.detach(), nll.detach()
+    return loss, dict(keep=keep, err=err, z=panel_z, nll=panel_nll, fin=fin)
+
+
+def finite_matches(v, o):
+    """Discard invalid matched inputs before the batched linear algebra and auxiliary NLL."""
+    I, L, r, sp, _, pt, rt, _ = solve_inputs(v, o)
+    valid = torch.ones_like(v['ie'], dtype=torch.bool)
+    for t in (I, L, r, sp, pt, rt, v['Ni']):
+        valid &= torch.isfinite(t.flatten(1)).all(1)
+    return dict(v, **{key: v[key][valid] for key in ('ie', 'ig', 'Ni', 'crlb') if key in v})
 
 
 # ------------------------------------------------------------------------------------------------ SIM CRLB
@@ -192,6 +205,9 @@ def main(argv=None):
         for v in V:
             with torch.no_grad():
                 o = runC(v)
+            v = finite_matches(v, o)
+            if not len(v['ie']):
+                continue
             I, L, r0, sp, Cj, pt, rt, b = solve_inputs(v, o)
             so, md = run_solve(I, L, r0, sp, Cj, pt, sc)
             _, pp = pos_loss(so, rt, cfg['err_cut'])
@@ -204,11 +220,13 @@ def main(argv=None):
             nd = ~md['dup']
             acc['ill'].append((so['ill'].float()*so['w'].detach()).sum(1)); acc['unc'].append((so['unconv'].float()*so['w'].detach()).sum(1))
         C.train()
+        if not acc['err']:
+            return dict(n=0, val_pos_nll=None, bins={})
         c = {k: torch.cat(v_).float().cpu() for k, v_ in acc.items()}
         keep = c['keep'].bool(); en = c['err'].norm(dim=1)
         res = dict(val_pos_nll=float(c['nll'][keep].mean()), excl_frac=float(1 - keep.float().mean()), wrong_period_frac=float((en > 1.0).float().mean()),
                    ill_w=float(c['ill'].mean()), unconv_w=float(c['unc'].mean()), n=int(len(keep)),
-                   z_sd=[float(c['z'][keep, j].std()) for j in range(2)], z_q68=float(torch.quantile(c['z'][keep].abs().flatten(), 0.6827)),
+                   z_sd=[float(c['z'][keep, j].std()) for j in range(2)], z_q68=float(torch.quantile(c['z'][keep].abs().flatten(), 0.6827)) if keep.any() else None,
                    s_med_nm=float(c['s'][keep].mean(1).median()*PX_NM), int_nll=float(c['inll'].mean()))
         bins = {}
         N = c['N']; e = list(NBINS)
@@ -231,16 +249,21 @@ def main(argv=None):
     C.train()
     emit(dict(step=0, config=cfg, **validate(0)))
     if a.val_only: return
-    t0 = time.time(); hist = []; nskip = 0; nskip_loss = 0
-    for step, s_ in enumerate(S.scenes(cfg['steps'], seed=cfg['seed']), 0):
-        lr = cfg['lr']*min(1., (step + 1)/max(cfg['warmup'], 1))
-        for gr in opt.param_groups: gr['lr'] = lr
-        v = prepare(S, A, s_, cfg['p_joint'], cfg['pert_model'], cfg['pert_scale'])
-        if len(v['ie']) < 10: continue
+    hist = []
+    skipped = dict(empty=0, loss=0, gradient=0)
+
+    def update(v):
+        if not len(v['ie']):
+            return 'empty'
         o = runC(v)
+        v = finite_matches(v, o)
+        if not len(v['ie']):
+            return 'empty'
         I, L, r0, sp, Cj, pt, rt, b = solve_inputs(v, o)
         so, md = run_solve(I, L, r0, sp, Cj, pt, sc)
         lp, pp = pos_loss(so, rt, cfg['err_cut'])
+        if not pp['keep'].any() and not cfg['w_int']:
+            return 'empty'
         loss = lp
         li = torch.zeros((), device=dev)
         if cfg['w_int'] > 0:
@@ -248,22 +271,36 @@ def main(argv=None):
             li, _ = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'], 0., cfg['w_slope'], cfg['slope_bins'])
             loss = loss + cfg['w_int']*li
         if not torch.isfinite(loss):
-            nskip += 1; nskip_loss += 1; continue
+            return 'loss'
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(C.parameters(), cfg['grad_clip'])
         if not torch.isfinite(gn):
-            nskip += 1; opt.zero_grad(set_to_none=True); continue
+            opt.zero_grad(set_to_none=True)
+            return 'gradient'
         opt.step()
         hist.append([float(lp.detach()), float(li.detach()), float(gn), float(1 - pp['keep'].float().mean()),
                      float((so['ill'].float()*so['w'].detach()).sum(1).mean()), float((so['unconv'].float()*so['w'].detach()).sum(1).mean()),
                      float(pp['z'][pp['keep']].std()), len(v['ie'])])
-        if (step + 1) % cfg['log_every'] == 0:
-            hm = np.mean(hist, 0); gmax = float(np.max(np.array(hist)[:, 2]))
+        return None
+
+    t0 = time.time()
+    interval_start = 0
+    for step, s_ in enumerate(S.scenes(cfg['steps'], seed=cfg['seed']), 0):
+        lr = cfg['lr']*min(1., (step + 1)/max(cfg['warmup'], 1))
+        for gr in opt.param_groups: gr['lr'] = lr
+        v = prepare(S, A, s_, cfg['p_joint'], cfg['pert_model'], cfg['pert_scale'])
+        reason = update(v)
+        if reason:
+            skipped[reason] += 1
+        if (step + 1) % cfg['log_every'] == 0 or step + 1 == cfg['steps']:
+            hm = np.mean(hist, 0) if hist else [None] * 8
+            gmax = max((row[2] for row in hist), default=None)
             emit(dict(step=step + 1, train_pos_nll=hm[0], train_int_loss=hm[1], grad_norm=hm[2], grad_norm_max=gmax, train_excl_frac=hm[3], train_ill_w=hm[4],
-                      train_unconv_w=hm[5], train_z_sd=hm[6], matched_per_step=hm[7], skipped=nskip, skipped_loss=nskip_loss, lr=lr, s_per_step=(time.time() - t0)/len(hist),
+                      train_unconv_w=hm[5], train_z_sd=hm[6], matched_per_step=hm[7], skipped=sum(skipped.values()), skipped_loss=skipped['loss'],
+                      empty_batches=skipped['empty'], lr=lr, s_per_step=(time.time() - t0)/(step + 1 - interval_start),
                       mem_gb=torch.cuda.max_memory_allocated()/1e9, **validate(step + 1)))
-            hist, t0 = [], time.time()
+            hist, t0, interval_start = [], time.time(), step + 1
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=C.state_dict(), opt=opt.state_dict(), step=step + 1), out/'last.ckpt')
     torch.save(C.state_dict(), out/'jsolve.pt')

@@ -288,6 +288,8 @@ def solve_layer(I, L, r0, sp, pt, Cj, modes, c=0.0, a=1.0, newton=0, value='solv
     if not torch.is_tensor(c): c = torch.tensor(float(c), device=I.device, dtype=dt)
     th = _theta(I, Sig, r0, sp, pt, Cj, c, M)
     P = modes['P'].to(dt).reshape(n * M, 6)
+    invalid = ~torch.isfinite(P).all(1)
+    P = torch.where(invalid[:, None], torch.zeros_like(P), P)
     q0 = torch.cat([P[:, :3], P[:, 4:6]], 1)
     kinetic = modes['kinetic'][None].expand(n, M).reshape(-1)
     lo, hi = _bounds(modes['st'].to(dt).reshape(n * M, 2), modes['box'], q0, Tn)
@@ -317,16 +319,19 @@ def solve_layer(I, L, r0, sp, pt, Cj, modes, c=0.0, a=1.0, newton=0, value='solv
     S = cov.diagonal(dim1=1, dim2=2)[:, :2].clamp(min=1e-20).sqrt()
     R = q_out[:, :2].view(n, M, 2); S = S.view(n, M, 2); Q = cost.view(n, M)
     Qp = Q + modes['pen'].to(dt)[None]
-    dup = modes['dup'] | ~torch.isfinite(Qp.detach())
+    dup = modes['dup'] | invalid.view(n, M) | ~torch.isfinite(Qp.detach())
+    valid = (~dup).any(1)
     q0m = Qp.detach().masked_fill(dup, float('inf')).min(1, keepdim=True).values
     logit = torch.where(dup, torch.full_like(Qp, -float('inf')), -(Qp - q0m) / (2 * modes['temp']))
-    w = torch.softmax(logit, 1)
-    r_pm = (w[..., None] * R).sum(1)
-    s2 = (w[..., None] * S ** 2).sum(1)
-    sp2 = (w[..., None] * (R - r_pm[:, None]) ** 2).sum(1)
+    w = torch.softmax(torch.where(valid[:, None], logit, 0.), 1).masked_fill(dup, 0.)
+    positions = torch.where(dup[..., None], torch.zeros_like(R), R)
+    sigmas = torch.where(dup[..., None], torch.zeros_like(S), S)
+    r_pm = (w[..., None] * positions).sum(1)
+    s2 = (w[..., None] * sigmas ** 2).sum(1)
+    sp2 = (w[..., None] * (positions - r_pm[:, None]) ** 2).sum(1)
     s_cal = (s2 + sp2).clamp(min=1e-20).sqrt()
     bm = Qp.detach().masked_fill(dup, float('inf')).argmin(1)
-    return dict(r=r_pm, s_cal=s_cal, s_pm=s2.sqrt(), spread_pm=sp2.clamp(min=0).sqrt(), R=R, S=S, w=w, Q=Q, ill=(~ok).view(n, M),
+    return dict(valid=valid, r=r_pm, s_cal=s_cal, s_pm=s2.sqrt(), spread_pm=sp2.clamp(min=0).sqrt(), R=R, S=S, w=w, Q=Q, ill=(~ok).view(n, M),
                 unconv=unconv.view(n, M), step=step.view(n, M), q=q_out.view(n, M, NQ), r_map=R[torch.arange(n, device=R.device), bm], dup=dup)
 
 
