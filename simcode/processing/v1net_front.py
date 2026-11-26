@@ -5,7 +5,7 @@ pattern modulation) with their sigmas. They are stored in the pass-1 chunk-file 
 noise estimate, the explicit pattern solve (position + modulation-enhanced precision) and the tables run unchanged:
   I = N_i, L = diag(sigma N_i) (the intensity covariance given the position prior: the network's marginals, no correlation), C = 0 (no
   joint position / intensity covariance), x, y, sx, sy = the network's position (prior; the solve's prior centre), z, sz in px of the
-  lateral pixel (the network's um / pixel size), bz = 0, p = the DECODE spatial-integration probability (v1net.infer.aggregate_p),
+  lateral pixel (z = (the network's height - the calibration's focus) / pixel size, relative to the focal plane as the other models), bz = 0, p = the DECODE spatial-integration probability (v1net.infer.aggregate_p),
   bg = the network's window-sum background / 6 (per frame), phot = sum(N_i); extra: N_net, sN_net (the network's own window total).
 Photon convention: a V1NetI trained with photon_label 'detected' gives DETECTED photons (photoelectrons in the image), not the PSF-model
 total of the detector / emitter models (~V1_PHOT_RATIO x); the pattern estimation scales its photon constants accordingly.
@@ -56,7 +56,7 @@ class V1Front:
         assert self.pass2 == (pattern is not None)
         dev = self.dev
         timing = timing if timing is not None else {}
-        sync = lambda: torch.cuda.synchronize()
+        sync = (lambda: torch.cuda.synchronize()) if str(dev).startswith('cuda') else (lambda: None)
         X0, Y0, S = region(movie, crop, margin)
         own0, own1 = f0, min(f1, movie.n)
         l0 = max(f0 - pad, 0) // 6 * 6; l1 = min(own1 + pad, movie.n)
@@ -70,6 +70,10 @@ class V1Front:
         x0c, y0c, szc = crop
         PF = pattern_frames(pattern, np.arange(l0, l1), X0, Y0, dev) if self.pass2 else None
         zpx = 1e3 / cal.get('px_nm', self.px_nm)             # um -> px of the lateral pixel
+        # the network's z is the emitter HEIGHT (um, the simulator's physical z); the rows' z is relative to the calibration's focal plane
+        # (px), the contract of the other models' pass-1 rows (solve/z_conditioning, simulate/batches.z_px). Fix 2026-11-26 (review #1):
+        # before, the height itself was exported (wrong by focus_um / px whenever the focus is not 0)
+        zfocus = float(cal['focus'])
         rows = []
         ctx = dict(rn2=torch.tensor(cal['rn2'][Y0:Y0 + S, X0:X0 + S], device=dev), X0=X0, Y0=Y0)
         for bi in range(0, len(starts), batch):
@@ -102,7 +106,7 @@ class V1Front:
             n = len(b); z0 = torch.zeros(n, device=dev)
             L = d['L'] if d.get('L') is not None else torch.diag_embed(d['sNi'])
             bgf = d['bg_t'].mean(1) if d.get('bg_t') is not None else d['bg'] / T
-            r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=d['z'] * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
+            r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=(d['z'] - zfocus) * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
                      phot=I.sum(1), phot_t=I, I=I, sI=d['sNi'].pow(2).sum(1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
                      out=out, tc=tc, frame=fabs, x_det=gx, y_det=gy, N_net=d['N'], sN_net=d['sN'])
             rows.append({k_: v.float().cpu().numpy() if v.is_floating_point() else v.cpu().numpy() for k_, v in r.items()})
