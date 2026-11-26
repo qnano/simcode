@@ -54,10 +54,20 @@ def a_maps(A, frames):
     return out, head, feat
 
 
-def a_rows(out, p_min=0.3, rule=None):
+def a_rows(out, p_min=0.3, rule=None, model=None):
     """A's detections (simcode.v1net.infer.window_rows: the pipeline's default rule) -> dict b, x, y, z, bg (window sum), N, p, sx, sy, sz."""
     from .infer import window_rows
-    return window_rows(out.detach().float(), p_min=p_min, rule=rule)
+    return window_rows(out.detach().float(), p_min=p_min, rule=rule, model=model)
+
+
+def calibrated_rows(out, model, p_min, calibration):
+    if calibration is None:
+        return a_rows(out, p_min, model=model)
+    from simcode.processing.v1net_front import V1_CAND_PMIN
+    from .sigma_scale import apply
+    rows = apply(calibration, a_rows(out, min(p_min, V1_CAND_PMIN), model=model))
+    keep = rows['p'] >= p_min
+    return {k: v[keep] if v is not None else None for k, v in rows.items()}
 
 
 def match_rows(r, lab, dxy=1., dz=0.5):
@@ -270,6 +280,6 @@ def apply(A, B, tmpl, frames, p_min=0.3, rule=None, illum=None, angle=None):
     """A + B on windows frames [B, 6, H, W] (photons) -> (A's detection rows r, B's outputs on them, A's out). angle [B, 6]: the pattern
     angle of every frame of every window ('per_angle' templates)."""
     out, head, feat = a_maps(A, frames)
-    r = a_rows(out, p_min, rule)
+    r = a_rows(out, p_min, rule, model=A)
     d = B.gather(B.maps(frames, head, feat), r['b'], r['x'], r['y'], r['z'], r['bg'], tmpl, illum, None if angle is None else angle[r['b']])
     return r, B(d), out

@@ -56,6 +56,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
+from .covariance import correlations
 from . import patch_int as PI
 from . import joint_intensity as JI
 
@@ -73,6 +74,19 @@ def spd_solve(A, r, ridge=1e-6):
         A2 = A2 + (bad*d.mean(-1)*1e-3)[..., None, None]*torch.eye(A.shape[-1], device=A.device, dtype=A.dtype)
         L, info = torch.linalg.cholesky_ex(A2)
     return torch.cholesky_solve(r[..., None], L)[..., 0], L
+
+
+def propagate_position(L, response, cov_xyz):
+    """Return marginal I Cholesky, conditional I|xy Cholesky and standardized xy coupling."""
+    K = response @ torch.linalg.cholesky(cov_xyz)
+
+    def factor(extra):
+        # QR of [L, extra]^T retains the noise floor even for nearly collinear,
+        # high-amplitude coupling columns in an ill-conditioned crowded fit.
+        _, R = torch.linalg.qr(torch.cat((L, extra), -1).mT, mode='reduced')
+        return R.mT * R.diagonal(dim1=-2, dim2=-1).sign().unsqueeze(-2)
+
+    return factor(K), factor(K[:, :, 2:]), K[:, :, :2]
 
 
 def chol_cov(D, r, I, v, jitter=1e-4):
@@ -113,7 +127,7 @@ class JointLearnedNet(nn.Module):
 
     def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
-                 bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1):
+                 bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
@@ -140,7 +154,8 @@ class JointLearnedNet(nn.Module):
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
         # per-emitter head: patches of the A maps + model of the others + weighted residual + g, dx, dy, valid
         cin_e = nA + 2*T + 4
-        self.nsc = 6*T + 2 + 1 + 3 + 1 + 1 + 1
+        self.position_cov = position_cov
+        self.nsc = (3 if position_cov else 0) + 6*T + 2 + 1 + 3 + 1 + 1 + 1
         self.head = PatchTrunk(cin_e, self.nsc, 1 + T + T + 1 + T, ch, nblk, hidden)
         if self.refine:
             self.rhead = PatchTrunk(cin_e, 2*T + 2 + 1 + 3 + 1 + 1, 3, ch, max(2, nblk//2), hidden//2)
@@ -195,6 +210,26 @@ class JointLearnedNet(nn.Module):
                 gs.append(g[:, None] if g.dim() == 3 else g)
             out.append((gs[0] - gs[1])/(2*h[k]))
         return torch.stack(out)
+
+    @torch.no_grad()
+    def _position_response(self, jf, xyz, angle, b, cx, cy, shape, Ainv, Gw, residual, weights, u, slot):
+        """Own dI/d(position estimate) for the local linear fit at fixed W, penalties and learned corrections.
+
+        Differentiate the normal equations: du = A^-1 (dG W residual - G W dG^T u).
+        Only one emitter moves at once. Clip derivative stamps exactly like the fit stamps.
+        """
+        B, H, W = shape
+        deriv = self._template_grads(jf.tmpl, *xyz.T, angle, cx, cy)
+        influence = Ainv @ Gw
+        result = []
+        for dg in deriv:
+            grid, _, _ = JI.design(dg, b, cx, cy, B, H, W)
+            n = grid.shape[2]
+            residual_term = (grid * (weights*residual)[:, :, None]).sum(-1)
+            template_term = (grid * influence[:, :, :n]).sum(-1)
+            response = Ainv.diagonal(dim1=-2, dim2=-1)[:, :, :n]*residual_term - u[:, :, :n]*template_term
+            result.append(response[b, :, slot])
+        return torch.stack(result, -1)
 
     # -------------------------------------------------------------- forward
     def forward(self, frames, head, feat, bgA, det, jf, rn2=0., angle=None, solve='soft', extra=False, bg_t0=None):
@@ -276,7 +311,7 @@ class JointLearnedNet(nn.Module):
         if solve == 'nnls':
             with torch.no_grad():
                 cons = torch.cat([torch.ones(N, dtype=torch.bool, device=dev), torch.zeros(K, dtype=torch.bool, device=dev)])
-                u, _, converged = JI.nnls(A.reshape(Bn*Tf, N + K, N + K), r.reshape(Bn*Tf, -1), cons, ridge=self.ridge)
+                u, free, converged = JI.nnls(A.reshape(Bn*Tf, N + K, N + K), r.reshape(Bn*Tf, -1), cons, ridge=self.ridge)
                 n_unconverged += int((~converged).sum())
                 u = u.reshape(Bn, Tf, N + K)
                 Afin = A
@@ -321,6 +356,8 @@ class JointLearnedNet(nn.Module):
                             torch.stack([x - cx.float(), y - cy.float()], 1), z[:, None],
                             torch.stack([det['sx'], det['sy'], det['sz']], 1).float().clamp(min=1e-4).log(), det['p'].float()[:, None],
                             norm_photons(det['N'].float())[:, None], norm_photons(Id.sum(1))[:, None]], 1)
+            if self.position_cov:
+                sc = torch.cat((sc, correlations(det['cov_xyz'])), 1)
             q = self.head(pin, sc, self.bf16)
         else:
             q = torch.zeros(0, 1 + 3*Tn + 1, device=dev)
@@ -338,18 +375,36 @@ class JointLearnedNet(nn.Module):
         sig = (L*L).sum(-1).sqrt()
         out = dict(n_unconverged=n_unconverged, I=I, L=L, sig=sig, I_solve=I1, var_solve=var, vif=vif, overlap=ovl, scale=scale, rel_common=rr, bg_t=bg_t,
                    bgmap=rs(bl), xyz=xyz, I0=I0, logw=rs(m))
+        if self.position_cov:
+            # Linearization of the template fit. The MLP scale is held fixed.
+            response_inv = Ainv
+            if solve == 'nnls':
+                free = free.reshape_as(u)
+                # Differentiate the final free system with constrained fluxes fixed at zero.
+                active = free[..., :, None] & free[..., None, :]
+                subset = torch.where(active, A, 0.) + torch.diag_embed((~free).float())
+                _, factor = spd_solve(subset, r, self.ridge)
+                response_inv = torch.where(active, torch.cholesky_inverse(factor), 0.)
+            response = self._position_response(jf, torch.stack((x, y, z), 1), angle, b, cx, cy, (Bn, H, W),
+                                               response_inv, Gw.detach(), yv - mu1, Wd, ud, slot)
+            response = scale.detach()[:, None, None] * response
+            marginal, conditional, coupling = propagate_position(L, response, det['cov_xyz'])
+            out.update(C=coupling, L_cond=conditional, L=marginal, sig=marginal.norm(dim=-1))
         if extra:
             out.update(Wt=Wt.detach(), fitted_bg=rs(fitted_bg), mu=mu1, V=V, N=N, slot=slot)
         return out
 
     # -------------------------------------------------------------- read-out of detections outside the joint set
     @torch.no_grad()
-    def own_readout(self, o, frames, b, x, y, z, jf, angle=None):
+    def own_readout(self, o, frames, b, x, y, z, jf, angle=None, cov_xyz=None):
         """own per-frame intensity of extra detections (e.g. p below the joint set's threshold) with ALL joint-set emitters fixed at the
-        solve (o = forward(..., extra=True)): I = <W g, y - mu> / <W g, g>, var = <W^2 V g^2> / <W g, g>^2 (sandwich) -> I, var [n, T]."""
+        solve (o = forward(..., extra=True)): I = <W g, y - mu> / <W g, g>, var = <W^2 V g^2> / <W g, g>^2 (sandwich) -> I, var [n, T].
+        With cov_xyz, return I, conditional Cholesky and standardized xy coupling."""
         Bn, Tf, H, W = frames.shape
         if len(b) == 0:
             z0 = frames.new_zeros(0, Tf)
+            if cov_xyz is not None:
+                return z0, frames.new_empty(0, Tf, Tf), frames.new_empty(0, Tf, 2)
             return z0, z0
         g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle, (H, W))
         G, slot, mask = JI.design(g, b.long(), cx, cy, Bn, H, W)
@@ -360,7 +415,19 @@ class JointLearnedNet(nn.Module):
         den = torch.einsum('btjq,btq->btj', G*G, Wt).clamp(min=1e-30)
         vv = torch.einsum('btjq,btq->btj', G*G, Wt*Wt*V)
         bl = b.long()
-        return (num/den)[bl, :, slot], (vv/den**2)[bl, :, slot]
+        I, var = (num/den)[bl, :, slot], (vv/den**2)[bl, :, slot]
+        if cov_xyz is None:
+            return I, var
+        # Differentiate the scalar matched-filter quotient with the neighbours fixed.
+        derivatives = []
+        for dg in self._template_grads(jf.tmpl, x, y, z, angle, cx, cy):
+            dG, _, _ = JI.design(dg, bl, cx, cy, Bn, H, W)
+            dnum = (dG * (Wt*res)[:, :, None]).sum(-1)
+            dden = 2*(dG * G * Wt[:, :, None]).sum(-1)
+            derivatives.append(((dnum - (num/den)*dden)/den)[bl, :, slot])
+        _, conditional, coupling = propagate_position(torch.diag_embed(var.clamp_min(1e-6).sqrt()),
+                                                      torch.stack(derivatives, -1), cov_xyz)
+        return I, conditional, coupling
 
 
 # ------------------------------------------------------------------------------------------------ loss
@@ -406,12 +473,13 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
 def a_bg_frames(A, out):
     """A's per-frame background maps [B, T, H, W] of a bg_frames = T > 1 base (out = patch_int.a_maps' A output; decode_rules.layout:
     the T maps follow p, mu, sigma), None for a window-bg base (bg_frames 1)."""
-    from .decode_rules import layout
-    n, Tb = layout(out.shape[2])
+    n, Tb = A.gmm_params, A.bg_frames if A.bg_frames > 1 else 0
     return out[:, 0, 1 + 2*n:1 + 2*n + Tb] if Tb else None
 
 
 def det_dict(r, sel=None):
     """A's rows (patch_int.a_rows) -> the det dict of the joint set (optionally the subset sel)."""
     keys = ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz', 'bg')
+    if 'cov_xyz' in r:
+        keys += ('cov_xyz',)
     return {k: (r[k] if sel is None else r[k][sel]) for k in keys}

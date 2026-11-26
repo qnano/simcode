@@ -86,6 +86,8 @@ class V1AltFront(V1Front):
             if os.path.abspath(M['base']) != os.path.abspath(C['base']):
                 raise ValueError(f"v1net_int 'jsolve': the model's base {M['base']} is not {C['base']}")
             self.C = JL.JointLearnedNet(**M['model']).to(dev)
+            if self.C.position_cov and self.sscale is None:
+                self.sscale = M.get('sigma_scale')
             self.C.load_state_dict(torch.load(C['jsolve'], map_location=dev)); self.C.eval()
             self.JFc = self.C.make_fitter(M['calib'], S=self.C.S, bg_poly=self.C.K, n_irls0=self.C.n_irls0, device=dev)
             self.p_joint = float(C.get('p_joint', M['p_joint'])); self.jsolve_mode = C.get('solve', 'soft')
@@ -138,14 +140,24 @@ class V1AltFront(V1Front):
         ih = torch.nonzero(hi)[:, 0]; il = torch.nonzero(~hi)[:, 0]
         I = torch.zeros(n, T, device=dev); L = torch.zeros(n, T, T, device=dev); bg_t = torch.zeros(n, T, device=dev)
         rn2b = rn2[None].expand(frames.shape[0], *rn2.shape)
-        # A's raw rows (no sigma rescale) are the model's inputs, as in training
+        # Legacy C uses raw SDs. Covariance-aware C sees the same prior as the downstream solve.
         det = {k: d_raw[k][ih] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
+        if getattr(self.C, 'position_cov', False):
+            det.update({k: d[k][ih] for k in ('cov_xyz', 'sx', 'sy', 'sz')})
         o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, solve=self.jsolve_mode, extra=True, bg_t0=self._bg_t0)
         self.stats['n_unconverged'] += o['n_unconverged']
         I[ih] = o['I'].float(); L[ih] = o['L'].float(); bg_t[ih] = o['bg_t'].float()
+        if 'C' in o:
+            d['C'] = L.new_zeros(n, T, 2)
+            d['C'][ih] = o['C']
+            L[ih] = o['L_cond']
         if len(il):
-            Io, vo = self.C.own_readout(o, frames, d['b'][il], d['x'][il], d['y'][il], d['z'][il], self.JFc)
-            I[il] = Io; L[il] = torch.diag_embed(vo.clamp(min=1e-6).sqrt())
+            args = (o, frames, d['b'][il], d['x'][il], d['y'][il], d['z'][il], self.JFc)
+            if 'C' in o:
+                I[il], L[il], d['C'][il] = self.C.own_readout(*args, cov_xyz=d['cov_xyz'][il])
+            else:
+                Io, vo = self.C.own_readout(*args)
+                I[il] = Io; L[il] = torch.diag_embed(vo.clamp(min=1e-6).sqrt())
             Bn, _, H, W = frames.shape
             cx = torch.round(d['x'][il].float()).long().clamp(0, W - 1); cy = torch.round(d['y'][il].float()).long().clamp(0, H - 1)
             bg_t[il] = o['fitted_bg'][d['b'][il], :, cy, cx].float()
@@ -157,7 +169,7 @@ class V1AltFront(V1Front):
         PI = self.PI
         out, head, feat = PI.a_maps(self.A, frames)
         if self.stats['n_checked'] < 4:          # A's detections = the V1NetI's rows (same rule, p_min)
-            rA = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw)
+            rA = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
             if len(rA['b']) != len(d['b']) or float((rA['x'] - d['x']).abs().max()) > 1e-3:
                 raise RuntimeError('v1net_int: A\'s detections differ from the V1NetI rows')
             self.stats['n_checked'] += 1

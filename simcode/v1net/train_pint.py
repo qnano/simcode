@@ -52,7 +52,7 @@ def prepare(S, A, sc, p_min):
     lab = S.labels(sc)
     frames = sc['frames'][:, S.mid*6:(S.mid + 1)*6].float()
     out, head, feat = PI.a_maps(A, frames)
-    r = PI.a_rows(out, p_min)
+    r = PI.a_rows(out, p_min, model=A)
     ie, ig = PI.match_rows(r, lab)
     ie = torch.as_tensor(ie, device=frames.device, dtype=torch.long); ig = torch.as_tensor(ig, device=frames.device, dtype=torch.long)
     sel = {k: r[k][ie] for k in ('b', 'x', 'y', 'z', 'bg', 'N', 'p')}

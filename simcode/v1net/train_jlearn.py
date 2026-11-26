@@ -35,13 +35,13 @@ from . import joint_learned as JL
 EST_BINS = ((30, 100), (100, 300), (300, 1000))
 
 
-def prepare(S, A, sc, p_joint):
+def prepare(S, A, sc, p_joint, calibration=None):
     """scene -> dict: frames, A's head / feat / bg map, det (joint set), ie (matched index into det), tgt Ni, ig, labels, rn2, bg_true, angle."""
     lab = S.labels(sc)
     sl = slice(S.mid*6, (S.mid + 1)*6)
     frames = sc['frames'][:, sl].float()
     out, head, feat = PI.a_maps(A, frames)
-    r = PI.a_rows(out, p_joint)
+    r = PI.calibrated_rows(out, A, p_joint, calibration)
     det = JL.det_dict(r)
     ie, ig = PI.match_rows(r, lab)
     dev = frames.device
@@ -85,12 +85,16 @@ def main(argv=None):
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         C = JL.JointLearnedNet(**mk).to(dev)
+    if C.position_cov and A.cov != 'full_xyz':
+        raise ValueError('position_cov requires a frozen A trained with full_xyz')
     jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=cfg['psf_template'], device=dev)
     per_angle = cfg['psf_template'] == 'per_angle'
     kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
     S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], **kw)
     Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
-    V = [prepare(Sv, A, sc, cfg['p_joint']) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+    from .sigma_scale import load as load_scale
+    calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
+    V = [prepare(Sv, A, sc, cfg['p_joint'], calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
     tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v['lab'] for v in V])
     opt = torch.optim.AdamW([p for p in C.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
@@ -103,6 +107,8 @@ def main(argv=None):
     (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
     meta = dict(model=mk, base=cfg['base'], calib=cfg['calib'], psf_template=cfg['psf_template'], p_joint=cfg['p_joint'],
                 photon_label=cfg['photon_label'], units='I_t photoelectrons per frame (detected photons), bg_t per frame per pixel')
+    if C.position_cov:
+        meta['sigma_scale'] = calibration
     log = open(out/'train.log', 'a')
 
     def emit(d):
@@ -114,12 +120,15 @@ def main(argv=None):
     def validate(step):
         C.eval()
         D, Z, Tt, E, CR, NL, SCL, D0 = [], [], [], [], [], [], [], []
+        mahalanobis = []
         nm = ng = 0
         with torch.no_grad():
             for bi, v in enumerate(V):
                 o = run(v)
                 ie = v['ie']
-                nll, _ = PI.nll_full(v['Ni'], o['I'][ie], o['L'][ie])
+                nll, white = PI.nll_full(v['Ni'], o['I'][ie], o['L'][ie])
+                if C.position_cov:
+                    mahalanobis.append(white.square().sum(1).cpu().numpy())
                 e, t = o['I'][ie].cpu().numpy(), v['Ni'].cpu().numpy()
                 D.append(e - t); Z.append((e - t)/o['sig'][ie].cpu().numpy()); Tt.append(t); E.append(e); NL.append(nll.cpu().numpy())
                 D0.append(o['I0'][ie].cpu().numpy() - t); SCL.append(o['scale'][ie].cpu().numpy())
@@ -129,6 +138,10 @@ def main(argv=None):
         c = np.concatenate
         d, z, t, e, cr = c(D), c(Z), c(Tt), c(E), c(CR)
         res = tb.int_crlb(step, d, z, t, cr)
+        if C.position_cov and len(z):
+            from scipy.special import chdtr, ndtr
+            tb.w.add_histogram('jsolve/intensity_pit', ndtr(z).ravel(), step)
+            tb.w.add_histogram('jsolve/intensity_joint_pit', chdtr(C.T, c(mahalanobis)), step)
         res.update(est_binned(d.ravel(), e.ravel(), cr.ravel()))
         d0 = c(D0)
         for lo, hi in ((100, 300), (300, 1000)):
@@ -157,7 +170,7 @@ def main(argv=None):
     t0, runl, nem, nall = time.time(), [], [], []
     for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
-        v = prepare(S, A, sc, cfg['p_joint'])
+        v = prepare(S, A, sc, cfg['p_joint'], calibration)
         if len(v['ie']) < 2:
             continue
         o = run(v)

@@ -56,7 +56,7 @@ def export_metadata(cfg, model):
     keys = ('base', 'calib', 'psf_template', 'p_joint', 'photon_label', 'steps', 'init')
     photons = 'detected photoelectrons' if cfg['photon_label'] == 'detected' else 'PSF-model photons'
     return dict(model=model, units=f'I_t {photons} per frame, bg_t photoelectrons per pixel per frame',
-                **{k: cfg[k] for k in keys},
+                **{k: cfg[k] for k in keys}, **({'sigma_scale': cfg.get('sigma_scale')} if model.get('position_cov') else {}),
                 note='solve-train fine-tune (train_solvetrain)')
 
 
@@ -76,12 +76,12 @@ def load_c(init, cfg, dev):
     return A, C, jf, mk
 
 
-def prepare(S, A, sc, p_joint, pert_model, pert_scale, gen=None):
+def prepare(S, A, sc, p_joint, pert_model, pert_scale, gen=None, calibration=None):
     lab = S.labels(sc)
     sl = slice(S.mid*6, (S.mid + 1)*6)
     frames = sc['frames'][:, sl].float()
     out, head, feat = PI.a_maps(A, frames)
-    r = PI.a_rows(out, p_joint)
+    r = PI.calibrated_rows(out, A, p_joint, calibration)
     h, w = frames.shape[-2:]
     det = JL.det_dict(r)
     ie, ig = PI.match_rows(r, lab)
@@ -102,6 +102,10 @@ def solve_inputs(v, o):
     r0 = torch.stack([d['x'][ie], d['y'][ie]], 1).float()
     sp = torch.stack([d['sx'][ie], d['sy'][ie]], 1).float().clamp(min=1e-3)
     Cj = torch.zeros(len(ie), I.shape[1], 2, device=I.device)
+    if 'cov_xyz' in d:
+        sp = torch.linalg.cholesky(d['cov_xyz'][ie, :2, :2])
+    if 'C' in o:
+        Cj, L = o['C'][ie], o['L_cond'][ie]
     rt = torch.stack([v['lab']['x'][ig], v['lab']['y'][ig]], 1).float()
     return I, L, r0, sp, Cj, v['pest'][b], rt, b
 
@@ -201,6 +205,9 @@ def main(argv=None):
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
     cfg = effective_recipe(json.loads(Path(cfg['init_config']).read_text()), cfg)
+    if cfg.get('sigma_scale'):
+        from .sigma_scale import load
+        cfg['sigma_scale'] = load(cfg['sigma_scale'])
     A, C, jf, mk = load_c(cfg['init'], cfg, dev)
     sc = dict(cfg['solve_cal']); sc.update(cmult=cfg['cmult'], cov_scale=cfg['cov_scale'], value=cfg['value'], max_step=cfg['max_step'], newton=cfg['newton'], exact_step=cfg['exact_step'])
     if any(sc['prior_off']): raise ValueError('prior_off != 0 not supported in the pilot')
@@ -208,7 +215,7 @@ def main(argv=None):
     S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], **kw)
     Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
     torch.manual_seed(cfg['seed'] + 99)
-    V = [prepare(Sv, A, s_, cfg['p_joint'], cfg['pert_model'], cfg['pert_scale']) for s_ in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+    V = [prepare(Sv, A, s_, cfg['p_joint'], cfg['pert_model'], cfg['pert_scale'], calibration=cfg.get('sigma_scale')) for s_ in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
     from simcode import psf as spsf
     psf = spsf.calib_psf(cfg.get('psf_crlb') or cfg['calib'], 41, device=dev, z_range=(0., 0.7))
     for v in V:
@@ -235,7 +242,7 @@ def main(argv=None):
             I, L, r0, sp, Cj, pt, rt, b = solve_inputs(v, o)
             so, md = run_solve(I, L, r0, sp, Cj, pt, sc)
             _, pp = pos_loss(so, rt, cfg['err_cut'])
-            inll, _ = PI.nll_full(v['Ni'], I, L)
+            inll, _ = PI.nll_full(v['Ni'], I, o['L'][v['ie']])
             il, _, _ = PT.illum_at(v['patt'][b], rt[:, 0], rt[:, 1])
             acc['err'].append(so['r'].detach() - rt); acc['z'].append(pp['z']); acc['keep'].append(pp['keep']); acc['nll'].append(pp['nll'])
             acc['s'].append(so['s_cal'].detach()); acc['N'].append(v['Ni'].sum(1)); acc['crlb'].append(v['crlb']); acc['err0'].append(r0 - rt)
@@ -313,7 +320,7 @@ def main(argv=None):
     for step, s_ in enumerate(S.scenes(cfg['steps'], seed=cfg['seed']), 0):
         lr = cfg['lr']*min(1., (step + 1)/max(cfg['warmup'], 1))
         for gr in opt.param_groups: gr['lr'] = lr
-        v = prepare(S, A, s_, cfg['p_joint'], cfg['pert_model'], cfg['pert_scale'])
+        v = prepare(S, A, s_, cfg['p_joint'], cfg['pert_model'], cfg['pert_scale'], calibration=cfg.get('sigma_scale'))
         reason = update(v)
         if reason:
             skipped[reason] += 1
