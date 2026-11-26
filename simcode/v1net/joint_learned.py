@@ -272,10 +272,12 @@ class JointLearnedNet(nn.Module):
         r = r*keep
         dA = A.diagonal(dim1=-2, dim2=-1)
         emit = torch.cat([mask, torch.zeros(Bn, K, device=dev)], 1)[:, None].expand(Bn, Tf, N + K) > 0
+        n_unconverged = o0['n_unconverged']
         if solve == 'nnls':
             with torch.no_grad():
                 cons = torch.cat([torch.ones(N, dtype=torch.bool, device=dev), torch.zeros(K, dtype=torch.bool, device=dev)])
-                u, _ = JI.nnls(A.reshape(Bn*Tf, N + K, N + K), r.reshape(Bn*Tf, -1), cons, ridge=self.ridge)
+                u, _, converged = JI.nnls(A.reshape(Bn*Tf, N + K, N + K), r.reshape(Bn*Tf, -1), cons, ridge=self.ridge)
+                n_unconverged += int((~converged).sum())
                 u = u.reshape(Bn, Tf, N + K)
                 Afin = A
                 _, Lf = spd_solve(Afin, r, self.ridge)
@@ -333,7 +335,7 @@ class JointLearnedNet(nn.Module):
         v = csc[:, None]*q[:, 2 + 2*Tn:2 + 3*Tn]
         L = chol_cov(D, rr, I.detach(), v)
         sig = (L*L).sum(-1).sqrt()
-        out = dict(I=I, L=L, sig=sig, I_solve=I1, var_solve=var, vif=vif, overlap=ovl, scale=scale, rel_common=rr, bg_t=bg_t,
+        out = dict(n_unconverged=n_unconverged, I=I, L=L, sig=sig, I_solve=I1, var_solve=var, vif=vif, overlap=ovl, scale=scale, rel_common=rr, bg_t=bg_t,
                    bgmap=rs(bl), xyz=xyz, I0=I0, logw=rs(m))
         if extra:
             out.update(Wt=Wt.detach(), mu=mu1, V=V, N=N, slot=slot)

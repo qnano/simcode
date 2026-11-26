@@ -32,6 +32,7 @@ over delta ~ N(0, diag(s^2)), s = A's sx, sy, sz x pos_scale, by the unscented t
 the corrected estimate I / kappa, and var_pos = I^2 Var_delta[ratio] / kappa^2 added to the Fisher variance.
 """
 import math
+import warnings
 import torch
 
 from .patch_int import PSFTemplate, frame_fractions, patch_centres, RENDER
@@ -117,7 +118,7 @@ def nnls(A, r, cons, ridge=1e-6, iters=50, tol=1e-9):
     """batched min 0.5 u^T A u - r^T u s.t. u_i >= 0 where cons_i (bool [M, n] or [n]); unconstrained elsewhere. A [M, n, n] SPD,
     padded unknowns must have A_ii = 1, r_i = 0. Active set: free = all at start; per iteration solve on the free set, drop free
     constrained variables that went negative (all at once), else release the fixed one with the largest positive gradient (per system)
-    until KKT holds. -> u [M, n], free mask."""
+    until KKT holds. Returns the iterate, its free mask and a per-system convergence flag."""
     M, n, _ = A.shape
     eye = torch.eye(n, device=A.device, dtype=A.dtype)
     d = A.diagonal(dim1=-2, dim2=-1).clamp(min=1e-30)
@@ -125,24 +126,37 @@ def nnls(A, r, cons, ridge=1e-6, iters=50, tol=1e-9):
     cons = cons.expand(M, n) if cons.dim() == 1 else cons
     free = torch.ones(M, n, dtype=torch.bool, device=A.device)
     u = torch.zeros(M, n, device=A.device, dtype=A.dtype)
+    converged = torch.zeros(M, dtype=torch.bool, device=A.device)
     for _ in range(iters):
         fm = free.to(A.dtype)
         Af = A*fm[:, :, None]*fm[:, None, :] + eye*(1 - fm)[:, :, None]
         uf = _chol_solve(Af, r*fm)
         neg = (uf < 0) & cons & free
-        if neg.any():
-            free = free & ~neg
-            u = uf.clamp(min=0)*free
-            continue
-        u = uf
+        u = torch.where(neg, 0., uf)
         grad = r - (A*u[:, None, :]).sum(-1)                 # -dL/du: > 0 means increasing u would lower the objective
         gfix = torch.where(~free, grad/d.sqrt(), torch.full_like(grad, -1.))
         best, k = gfix.max(1)
         rel = best > tol*(r.abs()/d.sqrt()).amax(1).clamp(min=1e-30)
-        if not rel.any():
+        dropped = neg.any(1)
+        rel = rel & ~dropped
+        converged = ~(dropped | rel)
+        if converged.all():
             break
+        free = free & ~neg
         free[rel.nonzero()[:, 0], k[rel]] = True
-    return u, free
+    if not converged.all():
+        # A drop on the last iteration can already be optimal (e.g. disjoint stamps).
+        # Check the KKT residual of the returned iterate, including free-sign terms.
+        free = torch.where(converged[:, None], free, ~cons | (u > 0))
+        grad = r - (A @ u[..., None]).squeeze(-1)
+        residual = torch.where(free, grad.abs(), grad.clamp(min=0))
+        scale = (r.abs() / d.sqrt()).amax(1, keepdim=True)
+        roundoff = 8 * torch.finfo(A.dtype).eps * (r.abs() + (A.abs() @ u.abs()[..., None]).squeeze(-1))
+        converged |= (residual <= tol * scale * d.sqrt() + roundoff).all(1)
+    if not converged.all():
+        warnings.warn(f'NNLS iteration cap: {int((~converged).sum())} of {M} systems did not converge',
+                      RuntimeWarning, stacklevel=2)
+    return u, free, converged
 
 
 class JointIntensityFit:
@@ -190,6 +204,8 @@ class JointIntensityFit:
             fixed_model[b, :, slot] = neighbour_fixed.to(dt)
         if fixed_model is not None:              # weights from the fixed neighbour model (+ the bg coefficients)
             u[..., :N] = fixed_model
+        n_unconverged = 0
+        converged = torch.ones(B * Tf, dtype=torch.bool, device=dev)
         for it in range(self.n_irls):
             mu = b0 + torch.einsum('btj,btjq->btq', u, Gf)
             w = 1./(mu.clamp(min=self.eps) + rn2m)                          # [B, T, HW]
@@ -215,11 +231,12 @@ class JointIntensityFit:
                 continue
             A = A*(1 - pad)[..., :, None]*(1 - pad)[..., None, :] + torch.diag_embed(pad)
             r = r*(1 - pad)
-            sol, free = nnls(A.reshape(B*Tf, N + self.K, N + self.K), r.reshape(B*Tf, -1), cons, ridge=self.ridge)
+            sol, free, converged = nnls(A.reshape(B*Tf, N + self.K, N + self.K), r.reshape(B*Tf, -1), cons, ridge=self.ridge)
+            n_unconverged += int((~converged).sum())
             u = sol.reshape(B, Tf, N + self.K)
         if fixed_model is not None:
             u_model, u = u, own
-        out = dict(I=u[b, :, slot], bg_coef=u[..., N:], free=free.reshape(B, Tf, -1)[b, :, slot])
+        out = dict(converged=converged.view(B, Tf), n_unconverged=n_unconverged, I=u[b, :, slot], bg_coef=u[..., N:], free=free.reshape(B, Tf, -1)[b, :, slot])
         mu = b0 + torch.einsum('btj,btjq->btq', u if fixed_model is None else u_model, Gf)
         out['mu'] = mu.reshape(B, Tf, H, W)
         if cov:

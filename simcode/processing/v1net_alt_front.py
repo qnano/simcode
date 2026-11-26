@@ -71,7 +71,7 @@ class V1AltFront(V1Front):
             self.JFc = self.C.make_fitter(M['calib'], S=self.C.S, bg_poly=self.C.K, n_irls0=self.C.n_irls0, device=dev)
             self.p_joint = float(C.get('p_joint', M['p_joint'])); self.jsolve_mode = C.get('solve', 'soft')
             self.JL = JL
-        self.stats = dict(n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
+        self.stats = dict(n_unconverged=0, n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
 
     # ------------------------------------------------------------------------------------------------ read-outs
     def _pint(self, frames, head, feat, d):
@@ -91,6 +91,7 @@ class V1AltFront(V1Front):
             sxyz = torch.stack([d_raw['sx'], d_raw['sy'], d_raw['sz']], 1)[ih].float()
             o = JF.fit(frames, bgA, d['b'][ih], d['x'][ih], d['y'][ih], d['z'][ih], rn2=rn2b, N_init=d_raw['N'][ih], sxyz=sxyz,
                        pos_scale=torch.tensor(J['pos_scale'], device=dev, dtype=torch.float32), cond=False)
+            self.stats['n_unconverged'] += o['n_unconverged']
             I[ih] = o['I_pc']; var[ih] = o['sig_pc']**2; coef = o['bg_coef']
             self.stats['kappa_sum'] += float(o['kappa'].sum()); self.stats['kappa_n'] += int(o['kappa'].numel())
         if len(il):          # low-p detections: own intensity, all others fixed (the jointly fitted high-p ones, the low-p ones at 0)
@@ -118,6 +119,7 @@ class V1AltFront(V1Front):
         # A's raw rows (no sigma rescale) are the model's inputs, as in training
         det = {k: d_raw[k][ih] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
         o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, solve=self.jsolve_mode, extra=True, bg_t0=self._bg_t0)
+        self.stats['n_unconverged'] += o['n_unconverged']
         I[ih] = o['I'].float(); L[ih] = o['L'].float(); bg_t[ih] = o['bg_t'].float()
         if len(il):
             Io, vo = self.C.own_readout(o, frames, d['b'][il], d['x'][il], d['y'][il], d['z'][il], self.JFc)
