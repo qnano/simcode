@@ -42,15 +42,38 @@ PX_NM = 108.33
 NBINS = (150, 400, 700, 1000, 1500, float('inf'))
 
 
-def load_c(init, init_config, dev):
-    cfg = json.loads(Path(init_config).read_text())
+def effective_recipe(initial, fine):
+    cfg = dict(initial, **fine)
+    cfg.setdefault('psf_template', 'mean')
+    if cfg['psf_template'] not in ('mean', 'per_angle'):
+        raise ValueError(f"unknown psf_template {cfg['psf_template']!r}")
+    if cfg['photon_label'] not in ('detected', 'model') or not 0 <= cfg['p_joint'] <= 1:
+        raise ValueError('invalid photon_label or p_joint for C')
+    return cfg
+
+
+def export_metadata(cfg, model):
+    keys = ('base', 'calib', 'psf_template', 'p_joint', 'photon_label', 'steps', 'init')
+    photons = 'detected photoelectrons' if cfg['photon_label'] == 'detected' else 'PSF-model photons'
+    return dict(model=model, units=f'I_t {photons} per frame, bg_t photoelectrons per pixel per frame',
+                **{k: cfg[k] for k in keys},
+                note='solve-train fine-tune (train_solvetrain)')
+
+
+def run_readout(C, fitter, v, cfg):
+    angle = v['angle'] if cfg['psf_template'] == 'per_angle' else None
+    return C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], fitter, v['rn2'], angle, bg_t0=v['bg_t0'])
+
+
+def load_c(init, cfg, dev):
     A, MA = load_base(cfg['base'], dev)
-    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
+    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.))
+    mk.update(cfg['model'])
     C = JL.JointLearnedNet(**mk).to(dev)
     s = torch.load(init, map_location=dev)
     C.load_state_dict(s.get('net', s) if isinstance(s, dict) and 'net' in s else s)
     jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=cfg.get('psf_template', 'mean'), device=dev)
-    return A, C, jf, mk, cfg
+    return A, C, jf, mk
 
 
 def prepare(S, A, sc, p_joint, pert_model, pert_scale, gen=None):
@@ -68,7 +91,7 @@ def prepare(S, A, sc, p_joint, pert_model, pert_scale, gen=None):
     ie = torch.as_tensor(ie, device=dev, dtype=torch.long); ig = torch.as_tensor(ig, device=dev, dtype=torch.long)
     return dict(frames=frames, head=head, feat=feat, bgA=out[:, 0, 4], det=det, ie=ie, ig=ig, lab=lab,
                 Ni=lab['Ni'][ig].float(), rn2=(sc['rn'][:, 0].float()**2) if sc.get('rn') is not None else torch.tensor(0., device=dev),
-                bg_true=sc['bg'][:, sl].float(), bg_t0=JL.a_bg_frames(A, out), patt=patt, pest=pest, n_det=len(r['p']), n_gt=len(lab['x']))
+                angle=S.angles(sc)[det['b'].long()], bg_true=sc['bg'][:, sl].float(), bg_t0=JL.a_bg_frames(A, out), patt=patt, pest=pest, n_det=len(r['p']), n_gt=len(lab['x']))
 
 
 def solve_inputs(v, o):
@@ -177,7 +200,8 @@ def main(argv=None):
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
-    A, C, jf, mk, icfg = load_c(cfg['init'], cfg['init_config'], dev)
+    cfg = effective_recipe(json.loads(Path(cfg['init_config']).read_text()), cfg)
+    A, C, jf, mk = load_c(cfg['init'], cfg, dev)
     sc = dict(cfg['solve_cal']); sc.update(cmult=cfg['cmult'], cov_scale=cfg['cov_scale'], value=cfg['value'], max_step=cfg['max_step'], newton=cfg['newton'], exact_step=cfg['exact_step'])
     if any(sc['prior_off']): raise ValueError('prior_off != 0 not supported in the pilot')
     kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], illum=True, pert_model=cfg['pert_model'])
@@ -186,7 +210,7 @@ def main(argv=None):
     torch.manual_seed(cfg['seed'] + 99)
     V = [prepare(Sv, A, s_, cfg['p_joint'], cfg['pert_model'], cfg['pert_scale']) for s_ in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
     from simcode import psf as spsf
-    psf = spsf.calib_psf(cfg.get('psf_crlb') or icfg['calib'], 41, device=dev, z_range=(0., 0.7))
+    psf = spsf.calib_psf(cfg.get('psf_crlb') or cfg['calib'], 41, device=dev, z_range=(0., 0.7))
     for v in V:
         v['crlb'] = sim_crlb(psf, v['lab'], v['ig'], v['patt'][v['det']['b'][v['ie']].long()])
     opt = torch.optim.AdamW([p for p in C.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
@@ -197,7 +221,7 @@ def main(argv=None):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
 
     def runC(v):
-        return C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], None, bg_t0=v['bg_t0'])
+        return run_readout(C, jf, v, cfg)
 
     def validate(step):
         C.eval()
@@ -304,8 +328,7 @@ def main(argv=None):
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=C.state_dict(), opt=opt.state_dict(), step=step + 1), out/'last.ckpt')
     torch.save(C.state_dict(), out/'jsolve.pt')
-    meta = dict(model=mk, base=icfg['base'], calib=icfg['calib'], psf_template=icfg.get('psf_template', 'mean'), p_joint=icfg['p_joint'],
-                photon_label='detected', steps=cfg['steps'], init=cfg['init'], note='solve-train fine-tune (train_solvetrain)')
+    meta = export_metadata(cfg, mk)
     (out/'jsolve.json').write_text(json.dumps(meta, indent=1))
 
 
