@@ -50,6 +50,12 @@ window at their sub-pixel positions, a bilinear splat (4 pixels, weights summing
 the window's merged detection list (the pipeline's rows, p >= V1_CAND_PMIN; training: A's rows at the same p_min) carrying
 (a) its p, (b) log1p(N) / NB_LOGN (N = A's window photons), (c) z / NB_Z, the detection itself excluded (its own splat subtracted
 from its patch: nb_inputs). Not a PSF image: the network sees where the neighbours are and how bright, not a rendered model.
+
+Shared per-frame features (2026-11-26; PatchIntNet(shared_proj=k), default 0 = off): A's shared per-frame U-Net output (n_shared = 48
+channels per frame, a_maps(..., shared=True)), standardised per channel (buffers sh_mu / sh_sd, the same constants for every frame) and
+reduced by ONE 1 x 1 conv (n_shared -> k) shared across the frames, on the full map before cropping -> T x k frame-resolved channels
+(frame t's features at frame t's pixels), placed after the combiner projections. maps(..., sh=[B, T, n_shared, H, W]) is then required.
+(The combiner projection width is the existing n_proj, default 16.)
 """
 import torch
 import torch.nn as nn
@@ -65,17 +71,21 @@ T = 6
 
 # ------------------------------------------------------------------------------------------------ A's maps
 @torch.no_grad()
-def a_maps(A, frames):
+def a_maps(A, frames, shared=False):
     """frozen V1Net A on frames [B, 6, H, W] -> (out [B, 1, 11, H, W] = A(frames) exactly, head [B, 11, H, W] (activated, unit scale),
-    feat [B, 256, H, W] (combiner output = the input of A's head)). A must be in eval mode."""
+    feat [B, 256, H, W] (combiner output = the input of A's head)) [, shared: A's shared per-frame U-Net output [B, 6, C, H, W]].
+    A must be in eval mode."""
     b, f, h, w = frames.shape
     x = A.prepare_input(frames).reshape(b*f, 1, h, w)
-    feat = A.unet_combiner(A.unet_shared(x).reshape(b, -1, h, w))
+    shf = A.unet_shared(x)
+    feat = A.unet_combiner(shf.reshape(b, -1, h, w))
     raw = A.head(feat)
     act = A.apply_output_scaling(raw)                       # activations x output_scale
     out = A.to_global_coords(act)
     nh = 1 + 2*A.gmm_params                                 # the 11 p / mu / sigma channels (a bg_frames > 1 A: bg mu = window sum, sigma 0)
     head = (act[:, :, :nh]/A.output_scale[None, None, :nh, None, None])[:, 0]
+    if shared:
+        return out, head, feat, shf.reshape(b, f, -1, h, w)
     return out, head, feat
 
 
@@ -235,7 +245,8 @@ class PatchIntNet(nn.Module):
     NHEAD = 11
 
     def __init__(self, T=T, P=PP, ch=64, nblk=4, n_proj=16, n_feat=256, hidden=192, bf16=True, illum=False,
-                 input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0, bg_frames=1, nb_map=False):
+                 input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0, bg_frames=1, nb_map=False,
+                 shared_proj=0, n_shared=48):
         super().__init__()
         if pos_refine and not joint:
             raise ValueError('PatchIntNet: pos_refine needs joint=True (the refined prior is the mean of the joint Gaussian)')
@@ -247,13 +258,18 @@ class PatchIntNet(nn.Module):
             raise ValueError(f'PatchIntNet: bg_frames {bg_frames}: 1 (window bg of A) or T = {T} (A\'s per-frame bg maps)')
         self.nbg = T if self.bg_frames > 1 else 0                    # A's per-frame bg channels (standardised) in the patch
         self.nb_map = bool(nb_map); self.nnb = NB_CH if self.nb_map else 0      # neighbour-location channels
+        self.shared_proj = int(shared_proj); self.nsh = T*self.shared_proj             # frame-resolved shared-feature channels
         self.register_buffer('head_mu', torch.zeros(self.NHEAD)); self.register_buffer('head_sd', torch.ones(self.NHEAD))
         self.register_buffer('feat_mu', torch.zeros(n_feat)); self.register_buffer('feat_sd', torch.ones(n_feat))
         self.register_buffer('stats_set', torch.zeros(()))
+        if self.nsh:
+            self.register_buffer('sh_mu', torch.zeros(n_shared)); self.register_buffer('sh_sd', torch.ones(n_shared))
         if self.nbg:
             self.register_buffer('bgt_mu', torch.zeros(self.nbg)); self.register_buffer('bgt_sd', torch.ones(self.nbg))
         self.proj = nn.Conv2d(n_feat, n_proj, 1)
-        self.n_map = T + self.NHEAD + n_proj + self.nbg + self.nnb   # channels gathered from the full maps (besides the raw frames)
+        if self.nsh:     # only with shared_proj > 0: a default net consumes the RNG exactly as before
+            self.proj_sh = nn.Conv2d(n_shared, self.shared_proj, 1)
+        self.n_map = T + self.NHEAD + n_proj + self.nsh + self.nbg + self.nnb   # channels gathered from the full maps (besides the raw frames)
         cin = self.n_map + 4                                         # + g, cx, cy, valid
         self.cin = nn.Conv2d(cin, ch, 3, padding=1)
         self.blk = nn.Sequential(*[ResBlock(ch, 1 + (i % 2)) for i in range(nblk)])
@@ -285,7 +301,7 @@ class PatchIntNet(nn.Module):
 
     # -------------------------------------------------------------- inputs
     @torch.no_grad()
-    def set_input_stats(self, head, feat, bgt=None):
+    def set_input_stats(self, head, feat, bgt=None, sh=None):
         """per-channel mean / sd of A's head and feature maps (and per-frame bg maps bgt of a bg_frames > 1 net; all pixels of a batch)
         -> the standardisation buffers (once)."""
         self.head_mu.copy_(head.mean((0, 2, 3))); self.head_sd.copy_(head.std((0, 2, 3)).clamp(min=1e-4))
@@ -293,21 +309,35 @@ class PatchIntNet(nn.Module):
         if self.nbg:
             self._need_bgt(bgt)
             self.bgt_mu.copy_(bgt.float().mean((0, 2, 3))); self.bgt_sd.copy_(bgt.float().std((0, 2, 3)).clamp(min=1e-4))
+        if self.nsh:
+            self._need_sh(sh)
+            self.sh_mu.copy_(sh.float().mean((0, 1, 3, 4))); self.sh_sd.copy_(sh.float().std((0, 1, 3, 4)).clamp(min=1e-4))
         self.stats_set.fill_(1.)
+
+    def _need_sh(self, sh):
+        if sh is None or sh.dim() != 5 or sh.shape[1] != self.T or sh.shape[2] != self.sh_mu.numel():
+            raise ValueError(f'PatchIntNet(shared_proj={self.shared_proj}) needs A\'s shared per-frame features sh [B, {self.T}, '
+                             f'{self.sh_mu.numel()}, H, W] (a_maps(..., shared=True))')
 
     def _need_bgt(self, bgt):
         if bgt is None or bgt.shape[1] != self.nbg:
             raise ValueError(f'PatchIntNet(bg_frames={self.bg_frames}) needs A\'s {self.nbg} per-frame bg maps bgt [B, {self.nbg}, H, W] '
                              '(joint_learned.a_bg_frames)')
 
-    def maps(self, frames, head, feat, bgt=None, nbm=None):
+    def maps(self, frames, head, feat, bgt=None, nbm=None, sh=None):
         """full-resolution map [B, 6 + 6 + 11 + n_proj, H, W]: raw frames (photons, for the read-out), normalised frames, standardised head,
         projected standardised features (gradient flows into proj). bg_frames > 1: + A's T per-frame bg maps bgt, standardised (patch
         channels) and raw (photons / px / frame, for the background start): [B, 6 + 6 + 11 + n_proj + T + T, H, W]. nb_map: + the
-        neighbour maps nbm [B, NB_CH, H, W] (nb_inputs; all detections, the own one is subtracted per patch in gather) before the raw bg."""
+        neighbour maps nbm [B, NB_CH, H, W] (nb_inputs; all detections, the own one is subtracted per patch in gather) before the raw bg.
+        shared_proj > 0: + the T x shared_proj frame-resolved shared-feature projections (sh [B, T, n_shared, H, W]) after nf."""
         nh = (head - self.head_mu[None, :, None, None])/self.head_sd[None, :, None, None]
         nf = self.proj((feat - self.feat_mu[None, :, None, None])/self.feat_sd[None, :, None, None])
         parts = [frames.float(), (frames.float() - self.input_offset)*self.input_scale, nh, nf]
+        if self.nsh:
+            self._need_sh(sh)
+            b_, t_, c_, h_, w_ = sh.shape
+            z = (sh.float() - self.sh_mu[None, None, :, None, None])/self.sh_sd[None, None, :, None, None]
+            parts.append(self.proj_sh(z.reshape(b_*t_, c_, h_, w_)).reshape(b_, t_*self.shared_proj, h_, w_))
         if self.nbg:
             self._need_bgt(bgt)
             parts.append((bgt.float() - self.bgt_mu[None, :, None, None])/self.bgt_sd[None, :, None, None])
@@ -330,7 +360,7 @@ class PatchIntNet(nn.Module):
         if self.nnb:
             if nb_own is None:
                 raise ValueError('PatchIntNet(nb_map=True).gather needs nb_own (patch_int.nb_inputs)')
-            j = 2*self.T + self.NHEAD + self.proj.out_channels + self.nbg                 # the neighbour channels in q
+            j = 2*self.T + self.NHEAD + self.proj.out_channels + self.nsh + self.nbg      # the neighbour channels in q
             q = torch.cat([q[:, :j], q[:, j:j + self.nnb] - own_splat(*nb_own, cx, cy, H, W, self.P), q[:, j + self.nnb:]], 1)
         o = torch.arange(self.P, device=M.device) - self.P//2
         vy = ((cy[:, None] + o[None]) >= 0) & ((cy[:, None] + o[None]) < H)
@@ -504,8 +534,11 @@ def a_bg_frames(A, out):
 def apply(A, B, tmpl, frames, p_min=0.3, rule=None, illum=None, angle=None):
     """A + B on windows frames [B, 6, H, W] (photons) -> (A's detection rows r, B's outputs on them, A's out). angle [B, 6]: the pattern
     angle of every frame of every window ('per_angle' templates)."""
-    out, head, feat = a_maps(A, frames)
+    out, head, feat, sh = a_maps(A, frames, shared=True)
     r = a_rows(out, p_min, rule, model=A)
     jk = dict(sxy=torch.stack([r['sx'], r['sy']], 1), p=r['p']) if B.joint else {}
-    d = B.gather(B.maps(frames, head, feat, a_bg_frames(A, out) if B.nbg else None), r['b'], r['x'], r['y'], r['z'], r['bg'], tmpl, illum, None if angle is None else angle[r['b']], **jk)
+    nbm = None
+    if B.nnb:
+        nbm, jk['nb_own'] = nb_inputs(r, r, frames.shape[0], *frames.shape[-2:], self_idx=torch.arange(len(r['b']), device=frames.device))
+    d = B.gather(B.maps(frames, head, feat, a_bg_frames(A, out) if B.nbg else None, nbm, sh if B.nsh else None), r['b'], r['x'], r['y'], r['z'], r['bg'], tmpl, illum, None if angle is None else angle[r['b']], **jk)
     return r, B(d), out

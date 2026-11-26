@@ -24,6 +24,7 @@ Validation logs the per-frame bg error of B (bg_t) and of its start (bg0_t) agai
 Modulation-slope term (2026-11-26, off by default): w_slope, slope_bins, slope_min as the joint intensity solve (joint_learned.slope_term).
 Neighbour locations (model {"nb_map": true}, off by default): the neighbour list = A's rows at p >= nb_pmin (default 0.2 = the pipeline's
 V1_CAND_PMIN, its candidate list), splatted into 3 channels, each detection's own entry excluded (patch_int.nb_inputs).
+Shared per-frame features (model {"shared_proj": k}, off by default; with n_proj, the combiner projection width): patch_int module doc.
 Outputs: out/pint.pt (state dict), out/pint.json (model kwargs, base, calib), last.ckpt, train.log, tb/.
 """
 import argparse
@@ -54,20 +55,24 @@ def calibrate_inputs(readout, base, sim):
     """Standardize frozen features on a calibration batch disjoint from training and validation."""
     scene, = sim.scenes(1, seed=sim.seed + 19)
     frames = scene['frames'][:, sim.mid*6:(sim.mid + 1)*6].float()
-    out, head, feat = PI.a_maps(base, frames)
-    readout.set_input_stats(head, feat, PI.a_bg_frames(base, out) if readout.nbg else None)
+    out, head, feat, sh = PI.a_maps(base, frames, shared=True)
+    readout.set_input_stats(head, feat, PI.a_bg_frames(base, out) if readout.nbg else None, sh if readout.nsh else None)
 
 
-def prepare(S, A, sc, p_min, illum=False, nb_pmin=None):
+def prepare(S, A, sc, p_min, illum=False, nb_pmin=None, shared=False):
     """scene -> (frames, A's head / feature maps, matched rows of A's detections, matched labels Ni [n, 6], bgi [n, 6], z, ...)."""
     lab = S.labels(sc)
     frames = sc['frames'][:, S.mid*6:(S.mid + 1)*6].float()
-    out, head, feat = PI.a_maps(A, frames)
+    if shared:      # A's shared per-frame features (shared_proj nets) in sel['sh']
+        out, head, feat, sh = PI.a_maps(A, frames, shared=True)
+    else:
+        (out, head, feat), sh = PI.a_maps(A, frames), None
     r = PI.a_rows(out, p_min, model=A)
     ie, ig = PI.match_rows(r, lab)
     ie = torch.as_tensor(ie, device=frames.device, dtype=torch.long); ig = torch.as_tensor(ig, device=frames.device, dtype=torch.long)
     sel = {k: r[k][ie] for k in ('b', 'x', 'y', 'z', 'bg', 'N', 'p', 'sx', 'sy')}
     sel['illum'] = S.illumination(sc) if illum else None
+    sel['sh'] = sh
     sel['bgt'] = PI.a_bg_frames(A, out)                                              # A's per-frame bg maps (bg_frames 6 base) or None
     if nb_pmin is not None:      # neighbour list (nb_map nets): A's rows at the pipeline's candidate p, each selected row's own entry
         rn = PI.a_rows(out, nb_pmin, model=A)
@@ -90,7 +95,9 @@ def run_B(B, frames, head, feat, sel, tmpl):
         jk['nb_own'] = own
     else:
         nbm = None
-    d = B.gather(B.maps(frames, head, feat, sel.get('bgt') if B.nbg else None, nbm), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl,
+    if B.nsh and sel.get('sh') is None:
+        raise ValueError('run_B: a shared_proj net needs prepare(..., shared=True)')
+    d = B.gather(B.maps(frames, head, feat, sel.get('bgt') if B.nbg else None, nbm, sel.get('sh') if B.nsh else None), sel['b'], sel['x'], sel['y'], sel['z'], sel['bg'], tmpl,
                  illum=sel.get('illum'), angle=sel['angle'], **jk)
     o = B(d)
     o['bg0'] = B.bg_start(d)
@@ -129,6 +136,8 @@ def main(argv=None):
     A, MA = load_base(cfg['base'], dev)
     mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
     mk.setdefault('bg_frames', A.bg_frames)            # a bg_frames = 6 base: B reads A's per-frame bg maps (module doc)
+    if mk.get('shared_proj'):
+        mk.setdefault('n_shared', list(MA['model'].get('unet_shared_features', [48]))[0])      # A's shared per-frame channels
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         B = PI.PatchIntNet(**mk).to(dev)
@@ -141,7 +150,7 @@ def main(argv=None):
     Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
     # validation: fixed batches, A's maps / matched detections at p >= 0.5 precomputed (A frozen)
     nbp = cfg['nb_pmin'] if B.nnb else None
-    V = [prepare(Sv, A, sc, 0.5, p2, nbp) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+    V = [prepare(Sv, A, sc, 0.5, p2, nbp, bool(B.nsh)) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
     tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v[5] for v in V])
     opt = torch.optim.AdamW([p for p in B.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
@@ -203,7 +212,7 @@ def main(argv=None):
     t0, run, nem = time.time(), [], []
     for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
-        frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'], p2, nbp)
+        frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'], p2, nbp, bool(B.nsh))
         if len(tgt['Ni']) < 2:
             continue
         o = run_B(B, frames, head, feat, sel, tmpl)

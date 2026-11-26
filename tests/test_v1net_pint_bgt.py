@@ -218,8 +218,8 @@ def test_front_passes_A_maps(tmp_path, monkeypatch):
     seen = {}
     maps = front.B.maps
 
-    def spy(frames, head, feat, bgt=None, nbm=None):
-        seen['bgt'] = bgt; seen['frames'] = frames; return maps(frames, head, feat, bgt, nbm)
+    def spy(frames, head, feat, bgt=None, *a):
+        seen['bgt'] = bgt; seen['frames'] = frames; return maps(frames, head, feat, bgt, *a)
     monkeypatch.setattr(front.B, 'maps', spy)
     mv = Movie(n=6, H=16, W=16)
     mv.a = np.random.default_rng(7).uniform(1, 30, size=mv.a.shape).astype(np.float32)

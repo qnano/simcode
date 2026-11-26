@@ -34,6 +34,7 @@ pattern estimated from the pass-1 run): its per-frame illumination maps (process
 pass-2 network) are B's extra input. The chain pass 1 -> pattern -> pass 2 -> re-estimated pattern -> solve is two runs: the pass-1 run,
 then a run with this config whose own pattern stage re-estimates the pattern from the pass-2 intensities.
 A B on a bg_frames = 6 base (PatchIntNet bg_frames 6) gets A's per-frame bg maps of the window (patch_int.a_bg_frames), as the jsolve start.
+A shared_proj B gets A's shared per-frame U-Net features of the window (a_maps(..., shared=True)).
 A nb_map B gets the neighbour-location channels of the rows it reads out (all candidates of the window, p >= V1_CAND_PMIN; patch_int.nb_inputs).
 """
 import json, os
@@ -133,7 +134,7 @@ class V1AltFront(V1Front):
         nbm = None
         if B.nnb:      # neighbour locations: the window's own candidate list (these rows, p >= V1_CAND_PMIN), each row itself excluded
             nbm, jk['nb_own'] = self.PI.nb_inputs(d, d, frames.shape[0], *frames.shape[-2:], self_idx=torch.arange(len(d['b']), device=d['x'].device))
-        o = B(B.gather(B.maps(frames, head, feat, self._bg_t0 if B.nbg else None, nbm), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB, illum=il, **jk))
+        o = B(B.gather(B.maps(frames, head, feat, self._bg_t0 if B.nbg else None, nbm, self._sh if B.nsh else None), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB, illum=il, **jk))
         if full:
             return o
         return o['I'].float(), o['L'].float(), o['bg'].float()
@@ -205,7 +206,9 @@ class V1AltFront(V1Front):
     @torch.no_grad()
     def intensities(self, frames, d, d_raw, ctx):
         PI = self.PI
-        out, head, feat = PI.a_maps(self.A, frames)
+        shared = self.mode in ('pint', 'jfit_pint') and self.B.nsh > 0
+        out, head, feat, *sh = PI.a_maps(self.A, frames, shared=shared)
+        self._sh = sh[0] if shared else None     # A's shared per-frame features (shared_proj B)
         if self.stats['n_checked'] < 4:          # A's detections = the V1NetI's rows (same rule, p_min)
             rA = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
             if len(rA['b']) != len(d['b']) or float((rA['x'] - d['x']).abs().max()) > 1e-3:
