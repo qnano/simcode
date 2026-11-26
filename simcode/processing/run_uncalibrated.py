@@ -144,14 +144,15 @@ def photon_scale(a):
     from simcode.v1net.infer import metadata_path
     from simcode.processing.v1net_front import V1_PHOT_RATIO
     if a.v1net_int:
-        alt = json.loads(Path(a.v1net_int).read_text())
+        from simcode.processing.v1net_alt_front import alt_config
+        alt = alt_config(config.resolve(a.v1net_int))
         if alt['mode'] == 'jfit':
             return V1_PHOT_RATIO
         net = 'jsolve' if alt['mode'] == 'jsolve' else 'pint'
         meta = Path(alt[net]).with_name(net + '.json')
         default = 'detected'
     else:
-        meta = Path(metadata_path(a.v1net, a.v1net_meta))
+        meta = Path(metadata_path(config.resolve(a.v1net), config.resolve(a.v1net_meta)))
         default = 'model'
     label = json.loads(meta.read_text()).get('photon_label', default)
     return {'model': 1., 'detected': V1_PHOT_RATIO}[label]

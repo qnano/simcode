@@ -186,6 +186,31 @@ def _from_config(path, rest):
     return RC.rerun_argv(REC) + rest, REC, W
 
 
+def v1_files(settings):
+    """Metadata, weights and template calibrations opened indirectly by V1 fronts."""
+    from pathlib import Path
+    from simcode.v1net.infer import metadata_path
+    from simcode.processing.v1net_alt_front import alt_config, read_paths
+    files = {}
+    for key in ('v1net', 'v1net_pass2'):
+        if settings.get(key):
+            files[key + '_meta'] = metadata_path(settings[key], settings.get(key + '_meta'))
+    if settings.get('v1net_int'):
+        alt = alt_config(settings['v1net_int'])
+        files.update(base=alt['base'], base_meta=str(Path(alt['base']).with_name('v1net.json')))
+        mode = alt['mode']
+        if mode in ('jfit', 'pint', 'jfit_pint'):
+            files['template_psf'] = alt['psf']
+        if mode != 'jfit':
+            key = 'jsolve' if mode == 'jsolve' else 'pint'
+            files[key] = alt[key]
+            meta = Path(alt[key]).with_name(key + '.json')
+            files[key + '_meta'] = str(meta)
+            if key == 'jsolve':
+                files['template_psf'] = read_paths(meta, ('calib',))['calib']
+    return files
+
+
 def main(argv=None):
     from simcode.util import runconfig as RC
     argv = list(sys.argv[1:] if argv is None else argv); argv0 = list(argv)
@@ -212,6 +237,8 @@ def main(argv=None):
     files = dict(detector=S['detector'], emitter=S['emitter'], cal=S['cal'], detector_pass2=S['detector_pass2'], emitter_pass2=S['emitter_pass2'],
                  cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'], v1net_sigma_scale=S['v1net_sigma_scale'],
                  v1net_int=S['v1net_int'])
+    if S['v1net']:
+        files.update(v1_files(S))
     rerun_of = None
     if REC is not None:
         warn = RC.verify(REC, fixed=FX)

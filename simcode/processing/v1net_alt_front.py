@@ -33,12 +33,29 @@ from simcode.processing.v1net_front import V1Front, T, V1_CAND_PMIN
 JFIT_DEFAULT = dict(p_min=0.5, bg_poly=3, n_irls=4, S=41, pos_scale=[0.92, 0.95, 2.12], s_min=5.0)
 
 
+def read_paths(filename, keys):
+    """Preserve existing cwd-relative paths and resolve other paths beside the declaring JSON."""
+    from pathlib import Path
+    source = Path(filename)
+    cfg = json.loads(source.read_text())
+    for key in keys:
+        if cfg.get(key):
+            path = Path(cfg[key])
+            local = source.parent / path
+            cfg[key] = str((path if path.exists() else local).resolve())
+    return cfg
+
+
+def alt_config(filename):
+    return read_paths(filename, ('base', 'pint', 'jsolve', 'psf'))
+
+
 class V1AltFront(V1Front):
     def __init__(self, weights, int_cfg, meta=None, dev='cuda', **kw):
         super().__init__(weights, meta, dev=dev, **kw)
         from simcode.v1net import patch_int as PI
         from simcode.v1net.train_pint import load_base
-        C = json.load(open(int_cfg)) if isinstance(int_cfg, str) else dict(int_cfg)
+        C = alt_config(int_cfg) if isinstance(int_cfg, (str, os.PathLike)) else dict(int_cfg)
         self.cfg = C; self.mode = C['mode']; self.PI = PI
         if self.mode not in ('pint', 'jfit', 'jfit_pint', 'jsolve'):
             raise ValueError(f"v1net_int mode {self.mode!r}: 'pint', 'jfit', 'jfit_pint' or 'jsolve'")
@@ -61,7 +78,7 @@ class V1AltFront(V1Front):
             self.JI = JI
         if self.mode == 'jsolve':
             from simcode.v1net import joint_learned as JL
-            M = json.load(open(os.path.join(os.path.dirname(C['jsolve']), 'jsolve.json')))
+            M = read_paths(os.path.join(os.path.dirname(C['jsolve']), 'jsolve.json'), ('base', 'calib'))
             if M.get('psf_template', 'mean') != 'mean':
                 raise ValueError("v1net_int 'jsolve': only 'mean' PSF templates in pass 1")
             if os.path.abspath(M['base']) != os.path.abspath(C['base']):
