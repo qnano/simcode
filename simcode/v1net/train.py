@@ -5,6 +5,8 @@ python -m simcode.v1net.train --config RUN/run.json
 Config keys (json): live (args.json of the SIMCODE stage), steps, seed, batch, size, halo, out (dir), model {V1Net kwargs},
 lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, label_min, val_batches, save_every, log_every, resume.
 Optimizer and loop follow the preprint trainer (Lion, StepLR) with the step budget scaled: see RESULT.md of the run.
+Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train --config RUN/run.json
+(simcode.v1net.ddp, as simcode.v1net.train6: per-rank stream seed + rank x 1000003, ddp_batch, SyncBatchNorm + DDP, rank 0 I/O).
 """
 import argparse
 import json
@@ -75,30 +77,42 @@ def main(argv=None):
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
+    from . import ddp
+    ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
-    set_title('v1-plain', run_tag(cfg['out']))
+    if ctx.main:
+        set_title('v1-plain', run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     from examples.baselines.decode_replay import Live, packet
-    live = Live(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'])
-    valid = Live(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+    seed = ctx.seed(cfg['seed'])                              # DDP: the rank's stream (rank 0 / single process: the config seed)
+    live = Live(cfg['live'], seed, ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'])
     dev = 'cuda'
-    vb = [packet_to_batch(packet(v, cfg['label_min']), cfg['label_min'], dev)
-          for v in valid.packets(cfg['val_batches'], seed=valid.generator_seed)]
+    if ctx.main:
+        valid = Live(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+        vb = [packet_to_batch(packet(v, cfg['label_min']), cfg['label_min'], dev)
+              for v in valid.packets(cfg['val_batches'], seed=valid.generator_seed)]
     net = V1Net(**cfg['model']).to(dev)
+    start = 0
+    ck = out/'last.ckpt'
+    s = torch.load(ck, map_location=dev) if cfg['resume'] and ck.exists() else None
+    if s is not None:
+        net.load_state_dict(s['net'])
+    dnet = net
+    if ctx.on:          # SyncBatchNorm + DDP (rank 0's init broadcast); net = the bare module
+        net, dnet = ddp.wrap_detection(net, ctx, cfg.get('ddp_find_unused', False))
     loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight']).to(dev)
     from lion_pytorch import Lion
     opt = Lion(net.parameters(), lr=cfg['lr'], weight_decay=cfg['weight_decay'])
-    start = 0
-    ck = out/'last.ckpt'
-    if cfg['resume'] and ck.exists():
-        s = torch.load(ck, map_location=dev)
-        net.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
-        print('resumed at step', start, flush=True)
-    torch.manual_seed(cfg['seed'] + 1000*start)               # the stream starts at its own seed (and a fresh one after a resume)
-    (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
+    if s is not None:
+        opt.load_state_dict(s['opt']); start = s['step']
+        if ctx.main: print('resumed at step', start, flush=True)
+    del s
+    torch.manual_seed(seed + 1000*start)                      # the stream starts at its own seed (and a fresh one after a resume)
+    if ctx.main:
+        (out/'config.resolved.json').write_text(json.dumps(dict(cfg, ddp=ctx.info(cfg)) if ctx.on else cfg, indent=1))
 
     tb = None
-    if net.cov:
+    if net.cov and ctx.main:
         from .tb import TB
         tb = TB(out, start, model=net, rule="v1")
         val_labels = [plain_labels(t, net.param_names) for _, t in vb]
@@ -115,23 +129,27 @@ def main(argv=None):
         net.train()
         return v
 
-    log = open(out/'train.log', 'a')
+    log = open(out/'train.log', 'a') if ctx.main else None
     def emit(d):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
-    emit(dict(step=start, validation_loss=validate(start), params=sum(p.numel() for p in net.parameters()), config=cfg))
+    if ctx.main:
+        emit(dict(step=start, validation_loss=validate(start), params=sum(p.numel() for p in net.parameters()), config=cfg))
     net.train()
     t0, run = time.time(), []
-    stream = live.packets(cfg['steps'] - start, seed=cfg['seed'] + 1000*start)
+    stream = live.packets(cfg['steps'] - start, seed=seed + 1000*start)
     for step, q in enumerate(stream, start):
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)
         f, t = packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], dev)
-        loss = loss_fn(net(f), t)
-        if not torch.isfinite(loss):
+        loss = loss_fn(dnet(f), t)
+        lv = ctx.mean_scalar(loss.detach()) if ctx.on else loss      # DDP: the global-batch loss
+        if not torch.isfinite(torch.as_tensor(lv)):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-        run.append(float(loss))
+        run.append(float(lv))
+        if not ctx.main:
+            continue
         if (step + 1) % cfg['log_every'] == 0:
             emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(step + 1), lr=opt.param_groups[0]['lr'],
                       s_per_step=(time.time() - t0)/len(run)))
@@ -140,9 +158,11 @@ def main(argv=None):
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
             torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
-    torch.save(net.state_dict(), out/'v1net.pt')
-    (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame',
-                                                  **(dict(stage='base', scene='plain') if net.cov else {}))))
+    if ctx.main:
+        torch.save(net.state_dict(), out/'v1net.pt')
+        (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame',
+                                                      **(dict(stage='base', scene='plain') if net.cov else {}))))
+    ctx.close()
 
 
 if __name__ == '__main__':

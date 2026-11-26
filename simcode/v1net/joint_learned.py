@@ -431,17 +431,26 @@ class JointLearnedNet(nn.Module):
 
 
 # ------------------------------------------------------------------------------------------------ loss
-def fraction_slope_t(I, Ig, min_frac=0.1):
-    """differentiable OLS slope of the estimated per-frame fractions on the true ones (emitters with est. window sum > min_frac x true)."""
+def fraction_slope_t(I, Ig, min_frac=0.1, red=None):
+    """differentiable OLS slope of the estimated per-frame fractions on the true ones (emitters with est. window sum > min_frac x true).
+    red (ddp.Reducer): the slope over the emitters of all ranks, from the global sums n, sum fe, sum ft, sum fe ft, sum ft^2 (float64)."""
     Se, St = I.sum(1, keepdim=True), Ig.sum(1, keepdim=True)
     k = (Se[:, 0] > min_frac*St[:, 0]) & (St[:, 0] > 0)
     fe, ft = (I[k]/Se[k]).ravel(), (Ig[k]/St[k]).ravel()
+    if red is not None:
+        fe, ft = fe.double(), ft.double()
+        n = max(red.count(fe.numel()), 1.)
+        sx, sy, sxy, syy = red.sum(fe), red.sum(ft), red.sum(fe*ft), red.sum(ft*ft)
+        return ((sxy - sx*sy/n)/(syy - sy*sy/n).clamp(min=1e-12)).float()
     ftc = ft - ft.mean()
     return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
 
 
-def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, slope_min=20):
-    """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error) -> loss, parts."""
+def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, slope_min=20, red=None):
+    """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error) -> loss, parts.
+    red (simcode.v1net.ddp.Reducer, data-parallel training; default None = unchanged): every mean (emitters, bg pixels) over all ranks."""
+    if red is not None:
+        return _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, red)
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     loss = nll.mean()/6
     parts = dict(nll=float(nll.mean().detach()))
@@ -461,21 +470,44 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
     return loss, parts
 
 
-def slope_term(I, Ig, w_slope, slope_bins=None, slope_min=20):
+def _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, red):
+    """jsolve_loss of the global batch (red = ddp.Reducer)."""
+    nll, _ = PI.nll_full(Ig, o['I'], o['L'])
+    m = red.mean(nll)
+    loss, parts = m/6, dict(nll=float(m.detach()))
+    if bg_true is not None and w_bg > 0:
+        l_bg = red.mean(((o['bgmap'] - bg_true)**2)/(bg_true + 1.))
+        loss = loss + w_bg*l_bg; parts['bg'] = float(l_bg.detach())
+    if w_frac > 0:
+        Se = o['I'].sum(1, keepdim=True); St = Ig.sum(1, keepdim=True)
+        k = (Se[:, 0] > 0.1*St[:, 0]) & (St[:, 0] > 0)
+        if red.count(int(k.sum())) > 0:
+            l_f = red.mean(((o['I'][k]/Se[k] - Ig[k]/St[k])**2).sum(1))
+            loss = loss + w_frac*l_f; parts['frac'] = float(l_f.detach())
+    st, sp = slope_term(o['I'], Ig, w_slope, slope_bins, slope_min, red=red)
+    parts.update(sp)
+    if st is not None:
+        loss = loss + st
+    return loss, parts
+
+
+def slope_term(I, Ig, w_slope, slope_bins=None, slope_min=20, red=None):
     """the modulation-slope term (conditional unbiasedness of the fractions: OLS slope est on true = 1) -> (term or None, parts):
     w_slope (slope - 1)^2 over all emitters, or with slope_bins the mean over the bins of the TRUE window photons (edges slope_bins,
-    last bin open; bins with >= slope_min emitters) of (slope - 1)^2, x w_slope. Used by jsolve_loss and patch_int.pint_loss."""
+    last bin open; bins with >= slope_min emitters) of (slope - 1)^2, x w_slope. Used by jsolve_loss and patch_int.pint_loss.
+    red (ddp.Reducer): the emitter counts and the slopes over the emitters of all ranks."""
     parts = {}
-    if not (w_slope > 0 and len(Ig) > 10):
+    cnt = (lambda n: n) if red is None else red.count
+    if not (w_slope > 0 and cnt(len(Ig)) > 10):
         return None, parts
     if not slope_bins:
-        sl = fraction_slope_t(I, Ig); parts['slope'] = float(sl.detach())
+        sl = fraction_slope_t(I, Ig, red=red); parts['slope'] = float(sl.detach())
         return w_slope*(sl - 1)**2, parts
     Nt = Ig.sum(1); e = list(slope_bins) + [float('inf')]; ls, n = 0., 0
     for lo, hi in zip(e[:-1], e[1:]):
         k = (Nt >= lo) & (Nt < hi)
-        if int(k.sum()) >= slope_min:
-            sl = fraction_slope_t(I[k], Ig[k]); ls = ls + (sl - 1)**2; n += 1
+        if cnt(int(k.sum())) >= slope_min:
+            sl = fraction_slope_t(I[k], Ig[k], red=red); ls = ls + (sl - 1)**2; n += 1
             parts[f'slope_{lo:g}'] = float(sl.detach())
     return (w_slope*ls/n if n else None), parts
 

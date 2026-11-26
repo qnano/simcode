@@ -538,13 +538,17 @@ def marginal_chol(o):
     return torch.linalg.cholesky(S + 1e-6*torch.eye(S.shape[-1], device=S.device))
 
 
-def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None, w_slope=0., slope_bins=None, slope_min=20):
+def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None, w_slope=0., slope_bins=None, slope_min=20, red=None):
     """nll_full / 6 + w_bg x mean (bg_t - bg_true,t)^2 / (bg_true,t + 1) (the emitter trainer's terms) -> loss, parts.
     Joint nets (o has 'C'): pos = (txy [n, 2] true positions, xy [n, 2] A's positions); the intensity term is the conditional NLL given
     the prior error (nll_joint), plus the prior's 2-D NLL (constant in B without pos_refine): the joint NLL of (x, y, I_1..I_T), as
     simcode.training.losses.loss_terms (nll_I / T + nll_p).
     w_slope > 0 (default 0: the loss above exactly): + the modulation-slope term of the joint intensity solve (joint_learned.slope_term:
-    w_slope x (OLS slope of the estimated on the true per-frame fractions - 1)^2, per bin of the true window photons slope_bins)."""
+    w_slope x (OLS slope of the estimated on the true per-frame fractions - 1)^2, per bin of the true window photons slope_bins).
+    red (simcode.v1net.ddp.Reducer, data-parallel training; default None = the code below unchanged): every emitter mean is the mean
+    over the emitters of all ranks (the loss of the global batch), the slope term from global sums."""
+    if red is not None:
+        return _pint_loss_global(o, Ig, bgt, w_bg, pos, w_slope, slope_bins, slope_min, red)
     if w_slope > 0:
         from .joint_learned import slope_term
         loss, parts = pint_loss(o, Ig, bgt, w_bg, pos)
@@ -564,6 +568,31 @@ def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None, w_slope=0., slope_bins=None, slope
     return (nll.mean()/6 + nlp.mean() + t_bg,
             dict(nll=float(nll.mean().detach()), nll_p=float(nlp.mean().detach()), bg=float(l_bg.detach()),
                  C_rms=float(o['C'].detach().pow(2).mean().sqrt()), zp_rms=float(zp.detach().pow(2).mean().sqrt())))
+
+
+def _pint_loss_global(o, Ig, bgt, w_bg, pos, w_slope, slope_bins, slope_min, red):
+    """pint_loss over the emitters of all ranks (red = ddp.Reducer): the same terms, means = global sums / global counts."""
+    l_bg = red.mean(((o['bg'] - bgt)**2)/(bgt + 1.))
+    t_bg = w_bg*l_bg if w_bg else 0.
+    if 'C' not in o:
+        nll, _ = nll_full(Ig, o['I'], o['L'])
+        m = red.mean(nll)
+        loss, parts = m/6 + t_bg, dict(nll=float(m.detach()), bg=float(l_bg.detach()))
+    else:
+        if pos is None:
+            raise ValueError('pint_loss: a joint net needs pos = (true xy, A xy)')
+        zp = prior_z(o, *pos)
+        nll, _ = nll_joint(Ig, o['I'], o['L'], o['C'], zp)
+        nlp = nll_prior(o, zp)
+        m, mp = red.mean(nll), red.mean(nlp)
+        loss, parts = m/6 + mp + t_bg, dict(nll=float(m.detach()), nll_p=float(mp.detach()), bg=float(l_bg.detach()))
+    if w_slope > 0:
+        from .joint_learned import slope_term
+        st, sp = slope_term(o['I'], Ig, w_slope, slope_bins, slope_min, red=red)
+        parts.update(sp)
+        if st is not None:
+            loss = loss + st
+    return loss, parts
 
 
 # ------------------------------------------------------------------------------------------------ pipeline helper

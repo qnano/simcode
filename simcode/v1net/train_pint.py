@@ -30,6 +30,10 @@ loss term is left out (w_bg -> 0; the bg errors are still logged).
 Full-covariance base (A cov='full_xyz', 2026-11-26): a joint B defaults to model prior_cov = true, the joint NLL around A's correlated
 xy prior (the Cholesky of the xy block of A's raw position covariance; patch_int module doc); prior_cov false keeps the per-axis prior.
 Outputs: out/pint.pt (state dict), out/pint.json (model kwargs, base, calib), last.ckpt, train.log, tb/.
+Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_pint --config RUN/run.json
+(simcode.v1net.ddp: per-rank scenes seed + rank x 1000003, ddp_batch 'split' (batch / world size, default) | 'per_rank', every rank
+its own frozen A; the loss = pint_loss of the global batch (means over the matched emitters of all ranks, ddp.Reducer), gradients
+summed over the ranks; rank 0 calibrates the input statistics (broadcast), validates, logs and saves).
 """
 import argparse
 import json
@@ -44,6 +48,7 @@ from .sim6 import Sim6
 from .train import lr_at, run_tag, torch_backend
 from .tb import TB
 from . import patch_int as PI
+from . import ddp
 
 
 def load_base(path, dev='cuda'):
@@ -151,9 +156,11 @@ def main(argv=None):
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
+    ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
     p2 = bool(cfg['model'].get('illum', False))
-    set_title('v1-pint2' if cfg['model'].get('joint') else 'v1-pint', run_tag(cfg['out']))
+    if ctx.main:
+        set_title('v1-pint2' if cfg['model'].get('joint') else 'v1-pint', run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
     A, MA = load_base(cfg['base'], dev)
@@ -167,24 +174,29 @@ def main(argv=None):
     tmpl = PI.PSFTemplate(cfg['calib'], B.P, mode=cfg['psf_template'])
     w_bg = cfg['w_bg'] if B.learn_bg else 0.          # learn_bg false: no bg loss term (bg_t = the start, nothing to learn)
     sk = dict(illum=True, pert_model=cfg['pert_model']) if p2 else {}
-    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
-    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
-    # validation: fixed batches, A's maps / matched detections at p >= 0.5 precomputed (A frozen)
+    S = Sim6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
     nbp = cfg['nb_pmin'] if B.nnb else None
-    V = [prepare(Sv, A, sc, 0.5, p2, nbp, bool(B.nsh)) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
-    tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v[5] for v in V])
+    if ctx.main:
+        Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
+        # validation: fixed batches, A's maps / matched detections at p >= 0.5 precomputed (A frozen)
+        V = [prepare(Sv, A, sc, 0.5, p2, nbp, bool(B.nsh)) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+        tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v[5] for v in V])
     opt = torch.optim.AdamW([p for p in B.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
     if cfg['resume'] and ck.exists():
         s = torch.load(ck, map_location=dev)
         B.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
-        print('resumed at step', start, flush=True)
+        if ctx.main: print('resumed at step', start, flush=True)
     if not bool(B.stats_set):         # (an init state dict carries its stats)
-        calibrate_inputs(B, A, S)
-    (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
+        calibrate_inputs(B, A, S)     # (DDP: rank 0's statistics are broadcast below)
+    if ctx.on:
+        ddp.broadcast_module(B)
+    red = ddp.Reducer() if ctx.on else None
+    if ctx.main:
+        (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend(), **({'ddp': ctx.info(cfg)} if ctx.on else {})), indent=1))
     meta = dict(model=mk, nb_pmin=cfg['nb_pmin'] if B.nnb else None, base=cfg['base'], calib=cfg['calib'], init=cfg['init'], pert_model=cfg['pert_model'] if p2 else None, psf_template=cfg['psf_template'], patch=B.P, render=PI.RENDER, photon_label=cfg['photon_label'],
                 units='I_t photoelectrons per frame (detected photons), bg_t per frame per pixel')
-    log = open(out/'train.log', 'a')
+    log = open(out/'train.log', 'a') if ctx.main else None
 
     def emit(d):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
@@ -229,23 +241,29 @@ def main(argv=None):
 
     B.train()
     nparam = sum(p.numel() for p in B.parameters())
-    emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
+    if ctx.main:
+        emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
     t0, run, nem = time.time(), [], []
     for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
         frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'], p2, nbp, bool(B.nsh))
-        if len(tgt['Ni']) < 2:
+        n_em, n_min = ctx.counts(len(tgt['Ni']))          # DDP: the global matched count (and the smallest rank's)
+        if n_em < 2 or n_min < 1:
             continue
         o = run_B(B, frames, head, feat, sel, tmpl)
         loss, parts = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], w_bg, pos_of(sel, tgt) if B.joint else None,
-                                   cfg['w_slope'], cfg['slope_bins'], cfg['slope_min'])
+                                   cfg['w_slope'], cfg['slope_bins'], cfg['slope_min'], **({'red': red} if red else {}))
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if ctx.on:
+            ddp.allreduce_grads(B.parameters())       # the global-batch gradient (sum of the ranks' shares)
         gn = torch.nn.utils.clip_grad_norm_(B.parameters(), cfg['grad_clip'])
         opt.step()
-        run.append(float(loss.detach())); nem.append(len(tgt['Ni']))
+        run.append(float(loss.detach())); nem.append(n_em)
+        if not ctx.main:
+            continue
         if (step + 1) % 100 == 0:
             tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
         if (step + 1) % cfg['log_every'] == 0:
@@ -255,8 +273,10 @@ def main(argv=None):
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=B.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
-    torch.save(B.state_dict(), out/'pint.pt')
-    (out/'pint.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+    if ctx.main:
+        torch.save(B.state_dict(), out/'pint.pt')
+        (out/'pint.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+    ctx.close()
 
 
 def load_pint(weights, dev='cuda'):

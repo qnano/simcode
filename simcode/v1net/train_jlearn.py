@@ -16,6 +16,9 @@ Config keys: live, seed, batch, size, halo, label_min, photon_label, calib, base
 warmup, decay_every, decay_gamma, grad_clip, w_bg, w_frac, w_slope, slope_bins, p_joint, val_batches, log_every, save_every, out, resume, psf_template
 ('mean' | 'per_angle').
 Outputs: out/jsolve.pt (state dict), out/jsolve.json (model kwargs, base, calib, psf_template, p_joint), last.ckpt, train.log, tb/.
+Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jlearn --config RUN/run.json
+(simcode.v1net.ddp, as train_pint: per-rank scenes, ddp_batch, the jsolve_loss of the global batch (means over the matched emitters
+and the bg pixels of all ranks), gradients summed over the ranks, rank 0 calibration (broadcast) / validation / I/O).
 """
 import argparse
 import json
@@ -31,6 +34,7 @@ from .tb import TB
 from .train_pint import calibrate_inputs, load_base, fraction_slope
 from . import patch_int as PI
 from . import joint_learned as JL
+from . import ddp
 
 EST_BINS = ((30, 100), (100, 300), (300, 1000))
 
@@ -75,8 +79,10 @@ def main(argv=None):
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
+    ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
-    set_title('v1-jsolve', run_tag(cfg['out']))
+    if ctx.main:
+        set_title('v1-jsolve', run_tag(cfg['out']))
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
@@ -90,26 +96,31 @@ def main(argv=None):
     jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=cfg['psf_template'], device=dev)
     per_angle = cfg['psf_template'] == 'per_angle'
     kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
-    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], **kw)
-    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
+    S = Sim6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), **kw)
     from .sigma_scale import load as load_scale
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
-    V = [prepare(Sv, A, sc, cfg['p_joint'], calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
-    tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v['lab'] for v in V])
+    if ctx.main:
+        Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
+        V = [prepare(Sv, A, sc, cfg['p_joint'], calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+        tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v['lab'] for v in V])
     opt = torch.optim.AdamW([p for p in C.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
     if cfg['resume'] and ck.exists():
         s = torch.load(ck, map_location=dev)
         C.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
-        print('resumed at step', start, flush=True)
+        if ctx.main: print('resumed at step', start, flush=True)
     if not bool(C.stats_set):
-        calibrate_inputs(C, A, S)
-    (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
+        calibrate_inputs(C, A, S)     # (DDP: rank 0's statistics are broadcast below)
+    if ctx.on:
+        ddp.broadcast_module(C)
+    red = ddp.Reducer() if ctx.on else None
+    if ctx.main:
+        (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend(), **({'ddp': ctx.info(cfg)} if ctx.on else {})), indent=1))
     meta = dict(model=mk, base=cfg['base'], calib=cfg['calib'], psf_template=cfg['psf_template'], p_joint=cfg['p_joint'],
                 photon_label=cfg['photon_label'], units='I_t photoelectrons per frame (detected photons), bg_t per frame per pixel')
     if C.position_cov:
         meta['sigma_scale'] = calibration
-    log = open(out/'train.log', 'a')
+    log = open(out/'train.log', 'a') if ctx.main else None
 
     def emit(d):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
@@ -166,24 +177,31 @@ def main(argv=None):
 
     C.train()
     nparam = sum(p.numel() for p in C.parameters())
-    emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
+    if ctx.main:
+        emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
     t0, runl, nem, nall = time.time(), [], [], []
     for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
         v = prepare(S, A, sc, cfg['p_joint'], calibration)
-        if len(v['ie']) < 2:
+        n_em, n_min = ctx.counts(len(v['ie']))          # DDP: the global matched count (and the smallest rank's)
+        if n_em < 2 or n_min < 1:
             continue
         o = run(v)
         ie = v['ie']
         oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'])
-        loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'], cfg['w_frac'], cfg['w_slope'], cfg['slope_bins'])
+        loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'], cfg['w_frac'], cfg['w_slope'], cfg['slope_bins'],
+                                     **({'red': red} if red else {}))
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if ctx.on:
+            ddp.allreduce_grads(C.parameters())       # the global-batch gradient (sum of the ranks' shares)
         gn = torch.nn.utils.clip_grad_norm_(C.parameters(), cfg['grad_clip'])
         opt.step()
-        runl.append(float(loss.detach())); nem.append(len(ie)); nall.append(v['n_det'])
+        runl.append(float(loss.detach())); nem.append(n_em); nall.append(ctx.counts(v['n_det'])[0] if ctx.on else v['n_det'])
+        if not ctx.main:
+            continue
         if (step + 1) % 100 == 0:
             tb.train(step + 1, float(np.mean(runl[-100:])), opt.param_groups[0]['lr'])
         if (step + 1) % cfg['log_every'] == 0:
@@ -194,8 +212,10 @@ def main(argv=None):
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=C.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
-    torch.save(C.state_dict(), out/'jsolve.pt')
-    (out/'jsolve.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+    if ctx.main:
+        torch.save(C.state_dict(), out/'jsolve.pt')
+        (out/'jsolve.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+    ctx.close()
 
 
 def load_jsolve(weights, dev='cuda', bf16=None):

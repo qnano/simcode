@@ -19,6 +19,10 @@ photon metrics compare with detected photons; the CRLB uses the model photons),
 model.bg_frames (V1Net / V1NetI kwarg, default 1 = one window bg in the GMM; 6 = six per-frame background maps, a separate least-squares
 head, not in the GMM: simcode.v1net.model; targets = the simulator's per-frame bg maps, Sim6.bg_frames), bg_loss_weight (weight of that
 per-frame bg term, default 1; ignored with bg_frames 1); TensorBoard panel bg_frames/ (per-frame bg errors) every log interval.
+Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train6 --config RUN/run.json
+(simcode.v1net.ddp: per-rank scenes seed + rank x 1000003, per-rank batch = batch / world size (ddp_batch 'split', default) or batch
+('per_rank'), SyncBatchNorm + DistributedDataParallel; rank 0 validates, logs and saves the bare state dict; ddp_find_unused: DDP's
+find_unused_parameters, default false).
 """
 import argparse
 import json
@@ -33,6 +37,7 @@ from .model_i import V1NetI, V1NetP2
 from .sim6 import Sim6
 from .train import lr_at, run_tag, torch_backend
 from .tb import TB
+from . import ddp
 
 
 def build(cfg, dev='cuda'):
@@ -54,25 +59,28 @@ def main(argv=None):
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
+    ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
     bgT = int(cfg['model'].get('bg_frames', 1))
-    set_title(f"v1-{cfg['stage']}" + (str(bgT) if bgT > 1 else ''), run_tag(cfg['out']))
+    if ctx.main:
+        set_title(f"v1-{cfg['stage']}" + (str(bgT) if bgT > 1 else ''), run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     if cfg['mix_presets'] != 1 and cfg['stage'] != 'base':
         raise ValueError('mix_presets is supported for base training')
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')
-    S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
+    S = Sim6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
              photon_label=cfg['photon_label'])
-    Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
-              photon_label=cfg['photon_label'])
     call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
     dev = 'cuda'
-    vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
-    vb = [Sv.make(sc, inten, bgT) for sc in vsc]
-    vl = [Sv.labels(sc) for sc in vsc]
-    vang = [Sv.angles(sc) for sc in vsc] if bgT > 1 else None
-    del vsc
+    if ctx.main:        # validation batches: rank 0 only (the config batch)
+        Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
+                  photon_label=cfg['photon_label'])
+        vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
+        vb = [Sv.make(sc, inten, bgT) for sc in vsc]
+        vl = [Sv.labels(sc) for sc in vsc]
+        vang = [Sv.angles(sc) for sc in vsc] if bgT > 1 else None
+        del vsc
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         net = build(cfg, dev)
@@ -87,6 +95,14 @@ def main(argv=None):
             net.load_state_dict(sd)
     if inten and cfg['freeze_base']:
         net.freeze_base(True)
+    start = 0
+    ck = out/'last.ckpt'
+    s = torch.load(ck, map_location=dev) if cfg['resume'] and ck.exists() else None
+    if s is not None:
+        net.load_state_dict(s['net'])
+    dnet = net
+    if ctx.on:          # SyncBatchNorm + DDP; net stays the bare module (validation, checkpoints)
+        net, dnet = ddp.wrap_detection(net, ctx, cfg.get('ddp_find_unused', False))
     loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight'], bg_loss_weight=cfg['bg_loss_weight']).to(dev)
     from lion_pytorch import Lion
     if inten and cfg['base_lr'] is not None:
@@ -98,15 +114,13 @@ def main(argv=None):
     else:
         groups = [dict(params=[p for p in net.parameters() if p.requires_grad], lr_scale=1.)]
     opt = Lion(groups, lr=cfg['lr'], weight_decay=cfg['weight_decay'])
-    start = 0
-    ck = out/'last.ckpt'
-    if cfg['resume'] and ck.exists():
-        s = torch.load(ck, map_location=dev)
-        net.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
-        print('resumed at step', start, flush=True)
-    (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
-
-    tb = TB(out, start, n_base=5, n_int=6 if inten else 0, calib=cfg.get('calib'), labs=vl, model=net)
+    if s is not None:
+        opt.load_state_dict(s['opt']); start = s['step']
+        if ctx.main: print('resumed at step', start, flush=True)
+    del s
+    if ctx.main:
+        (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend(), **({'ddp': ctx.info(cfg)} if ctx.on else {})), indent=1))
+        tb = TB(out, start, n_base=5, n_int=6 if inten else 0, calib=cfg.get('calib'), labs=vl, model=net)
 
     def validate(step=None, images=False, crlb_ratio=False):
         net.eval()
@@ -126,25 +140,29 @@ def main(argv=None):
         net.train()
         return (v, ic) if step is not None else v
 
-    log = open(out/'train.log', 'a')
+    log = open(out/'train.log', 'a') if ctx.main else None
     def emit(d):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
     net.train()
-    emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
-              trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
+    if ctx.main:
+        emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
+                  trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
     t0, run, run_bg = time.time(), [], []
     for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start, mix=cfg['mix_presets']), start):
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)*g.get('lr_scale', 1.)
         f, t = S.make(sc, inten, bgT)
-        loss = loss_fn(S.supervised_grid(call(net, f)), t)
-        if not torch.isfinite(loss):
+        loss = loss_fn(S.supervised_grid(call(dnet, f)), t)
+        lv = ctx.mean_scalar(loss.detach()) if ctx.on else loss      # DDP: the global-batch loss (mean over the ranks' equal batches)
+        if not torch.isfinite(torch.as_tensor(lv)):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-        run.append(float(loss.detach()))
+        run.append(float(lv.detach()) if torch.is_tensor(lv) else lv)
         if bgT > 1:
-            run_bg.append(loss_fn.last['bg'])
+            run_bg.append(ctx.mean_scalar(loss_fn.last['bg']) if ctx.on else loss_fn.last['bg'])
+        if not ctx.main:
+            continue
         if (step + 1) % 100 == 0:
             tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
             if bgT > 1:
@@ -160,11 +178,13 @@ def main(argv=None):
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
             torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
-    torch.save(net.state_dict(), out/'v1net.pt')
-    (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], stage=cfg['stage'], steps=cfg['steps'],
-              units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum'
-                    + (', bg_t per frame (photoelectrons / px / frame)' if bgT > 1 else ''),
-              photon_label=cfg['photon_label'])))
+    if ctx.main:
+        torch.save(net.state_dict(), out/'v1net.pt')
+        (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], stage=cfg['stage'], steps=cfg['steps'],
+                  units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum'
+                        + (', bg_t per frame (photoelectrons / px / frame)' if bgT > 1 else ''),
+                  photon_label=cfg['photon_label'])))
+    ctx.close()
 
 
 if __name__ == '__main__':
