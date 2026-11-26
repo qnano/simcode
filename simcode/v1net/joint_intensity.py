@@ -34,16 +34,19 @@ the corrected estimate I / kappa, and var_pos = I^2 Var_delta[ratio] / kappa^2 a
 import math
 import torch
 
-from .patch_int import PSFTemplate, frame_fractions, RENDER
+from .patch_int import PSFTemplate, frame_fractions, patch_centres, RENDER
 
 T = 6
 
 
 # ------------------------------------------------------------------------------------------------ design
-def stamps(tmpl, x, y, z, angle=None):
+def stamps(tmpl, x, y, z, angle=None, shape=None):
     """templates g [n, 1 or T, S, S] (S = tmpl.P) at A's positions, centre pixels cx, cy (round of x, y)."""
-    cx, cy = torch.round(x.float()).long(), torch.round(y.float()).long()
-    off = torch.stack([x.float() - cx.float(), y.float() - cy.float()], 1)
+    if shape is None:
+        cx, cy = x.float().round().long(), y.float().round().long()
+        off = torch.stack([x.float() - cx, y.float() - cy], 1)
+    else:
+        cx, cy, off = patch_centres(x.float(), y.float(), *shape)
     g = tmpl(off, z, angle)
     g = torch.where(g > 1e-12, g, torch.zeros_like(g))       # far tails: no float32 denormals (very slow CPU LAPACK / matmul)
     return (g[:, None] if g.dim() == 3 else g), cx, cy
@@ -165,7 +168,7 @@ class JointIntensityFit:
         B, Tf, H, W = frames.shape
         y_ = frames.to(dt).reshape(B, Tf, H*W)
         b = b.long()
-        g, cx, cy = stamps(self.tmpl, x, y, z, angle)
+        g, cx, cy = stamps(self.tmpl, x, y, z, angle, (H, W))
         G, slot, mask = design(g.to(dt), b, cx, cy, B, H, W)              # [B, Tg, N, HW]
         N = G.shape[2]
         Pk = poly_basis(H, W, self.K, dev, dt)

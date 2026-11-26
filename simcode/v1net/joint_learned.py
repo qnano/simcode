@@ -183,9 +183,8 @@ class JointLearnedNet(nn.Module):
                           (of[None, None, :].expand(len(b), P, P))[:, None]/(P//2), (of[None, :, None].expand(len(b), P, P))[:, None]/(P//2),
                           valid[:, None]], 1), valid
 
-    def _template_grads(self, tmpl, x, y, z, angle, h=(0.05, 0.05, 0.02)):
+    def _template_grads(self, tmpl, x, y, z, angle, cx, cy, h=(0.05, 0.05, 0.02)):
         """central-difference derivatives of the stamps w.r.t. x, y (px), z (um) at fixed centre pixels -> [3, n, Tg, S, S]."""
-        cx, cy = torch.round(x.float()), torch.round(y.float())
         out = []
         for k in range(3):
             gs = []
@@ -225,7 +224,7 @@ class JointLearnedNet(nn.Module):
             poly0 = torch.einsum('btk,kq->btq', o0['bg_coef'], Pk) if K else torch.zeros_like(mu0)
             model0 = mu0 - b0 - poly0
             wres0 = ((yv - mu0)/(mu0.clamp(min=eps) + rn2v).sqrt()).clamp(-8, 8)/2
-            g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle)                       # [n, Tg, S, S]
+            g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle, (H, W))                       # [n, Tg, S, S]
             I0 = o0['I']
         aI = self.a_inputs(frames, head, feat)
         rs = lambda v: v.reshape(Bn, Tf, H, W)
@@ -257,7 +256,7 @@ class JointLearnedNet(nn.Module):
                             norm_photons(det['N'].float())[:, None]], 1)
             dlt = torch.tanh(self.rhead(pin, sc, self.bf16))*self.refine_max
             with torch.no_grad():
-                dg = self._template_grads(jf.tmpl, x, y, z, angle)               # [3, n, Tg, S, S]
+                dg = self._template_grads(jf.tmpl, x, y, z, angle, cx, cy)               # [3, n, Tg, S, S]
             g = g + (dlt.T[:, :, None, None, None]*dg).sum(0)
             xyz = xyz + dlt
         # ---- learned solve
@@ -349,7 +348,7 @@ class JointLearnedNet(nn.Module):
         if len(b) == 0:
             z0 = frames.new_zeros(0, Tf)
             return z0, z0
-        g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle)
+        g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle, (H, W))
         G, slot, mask = JI.design(g, b.long(), cx, cy, Bn, H, W)
         G = G.expand(Bn, Tf, G.shape[2], H*W)
         res = frames.float().reshape(Bn, Tf, -1) - o['mu']

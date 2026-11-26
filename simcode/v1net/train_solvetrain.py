@@ -60,8 +60,6 @@ def prepare(S, A, sc, p_joint, pert_model, pert_scale, gen=None):
     out, head, feat = PI.a_maps(A, frames)
     r = PI.a_rows(out, p_joint)
     h, w = frames.shape[-2:]
-    # A's positions can lie just beyond the image edge (round -> -1 / W): C's patch extraction needs the centre pixel inside
-    r = dict(r); r['x'] = r['x'].clamp(-0.49, w - 0.51); r['y'] = r['y'].clamp(-0.49, h - 0.51)
     det = JL.det_dict(r)
     ie, ig = PI.match_rows(r, lab)
     dev = frames.device
