@@ -94,6 +94,7 @@ class V1Front:
             d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d
             if self.sscale is not None: d = self.SS.apply(self.sscale, d)
+            ctx['wstart'] = torch.tensor(st, device=dev) + l0      # absolute first frame of every window (pass-2 read-outs)
             if len(d['b']): d = self.intensities(x, d, d_raw, ctx)
             sync(); timing['net'] = timing.get('net', 0) + time.time() - t_
             b = d['b']

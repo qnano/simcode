@@ -26,6 +26,17 @@ Read-out (as simcode.emitter.model.EmitterNet; g masked to the valid pixels):
   learned per-frame correction q_bg,t (from the patch: frames, A's channels) on top. (A per-frame bg output of A is a possible later option.)
   I_t = sum_q w_t,q (y_t,q - bg_t) + c dI_t,   full 6 x 6 covariance L L^T (Cholesky, scale c as EmitterNet).
 Loss (pint_loss): nll_full / 6 + 0.1 x the bg term of the emitter trainer ((bg_t - bg_true,t)^2 / (bg_true,t + 1)).
+
+B v2 options (2026-11-26, both off by default; an old checkpoint builds and runs exactly as before):
+  joint=True       the joint covariance of A's position error and the per-frame intensities, as EmitterNet (simcode.emitter.model):
+                   an extra zero-initialised linear output (out_j) gives the coupling block C [n, T, 2] (scale c as L), A's log sx, sy and p
+                   are extra scalar inputs. Joint Gaussian of (x, y, I_1..I_T) around (prior position, I):
+                   L_J = [[diag(sx, sy), 0], [C, L]], i.e. I_true = I + C z_p + L e, z_p = (xy_true - xy_prior) / (sx, sy) per axis;
+                   L = the Cholesky of the intensity covariance GIVEN the position error (the solve's Sig), the marginal one is
+                   L L^T + C C^T (output 'sig' = its marginal sds). Loss: the joint NLL (pint_loss with pos=...).
+                   The prior is A's position and A's RAW sigmas (sxy), or with
+  pos_refine=True  a bounded position refinement as the old prior: xy_prior = xy_A + dxy_max tanh(.), log s = log s_A + ls_max tanh(.)
+                   (zero init: exactly A's prior); its 2-D Gaussian NLL is part of the joint loss.
 """
 import torch
 import torch.nn as nn
@@ -135,9 +146,12 @@ class PatchIntNet(nn.Module):
     NHEAD = 11
 
     def __init__(self, T=T, P=PP, ch=64, nblk=4, n_proj=16, n_feat=256, hidden=192, bf16=True, illum=False,
-                 input_scale=0.01, input_offset=3.):
+                 input_scale=0.01, input_offset=3., joint=False, pos_refine=False, dxy_max=0.5, ls_max=1.0):
         super().__init__()
+        if pos_refine and not joint:
+            raise ValueError('PatchIntNet: pos_refine needs joint=True (the refined prior is the mean of the joint Gaussian)')
         self.T, self.P, self.ch, self.bf16, self.illum = T, P, ch, bf16, bool(illum)
+        self.joint, self.pos_refine, self.dxy_max, self.ls_max = bool(joint), bool(pos_refine), float(dxy_max), float(ls_max)
         self.input_scale, self.input_offset = input_scale, input_offset
         self.register_buffer('head_mu', torch.zeros(self.NHEAD)); self.register_buffer('head_sd', torch.ones(self.NHEAD))
         self.register_buffer('feat_mu', torch.zeros(n_feat)); self.register_buffer('feat_sd', torch.ones(n_feat))
@@ -153,7 +167,7 @@ class PatchIntNet(nn.Module):
             nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
         self.down = nn.Sequential(nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(), nn.Conv2d(ch, ch, 3, stride=2, padding=1), nn.GELU(),
                                   nn.AdaptiveAvgPool2d(4))
-        nsc = 2*T + 3                                                # norm bg0_t, norm I_lin0_t, offset x / y, z
+        nsc = 2*T + 3 + (3 if self.joint else 0)                     # norm bg0_t, norm I_lin0_t, offset x / y, z (+ log sx, sy, p of A)
         self.mlp = nn.Sequential(nn.Linear(ch*16 + nsc, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU())
         self.nt = T*(T + 1)//2
         self.out = nn.Linear(hidden, T + self.nt + T)                # dI | log diag L, off-diag L | dbg
@@ -162,6 +176,16 @@ class PatchIntNet(nn.Module):
         if illum:      # pass 2: illumination patches, zero-initialised (a pass-2 net starts exactly at its pass-1 net)
             self.cin_il = nn.Conv2d(2*T, ch, 3, padding=1, bias=False)
             nn.init.zeros_(self.cin_il.weight)
+        if self.joint:  # B v2: coupling block C (T x 2) | dxy, d log s (pos_refine)
+            self.out_j = nn.Linear(hidden, 2*T + (4 if self.pos_refine else 0))
+            nn.init.zeros_(self.out_j.weight); nn.init.zeros_(self.out_j.bias)
+
+    def load_pass1(self, sd):
+        """pass-2 net (illum=True) from a pass-1 state dict: all weights copied, cin_il stays zero (step-0 output = the pass-1 net's)."""
+        r = self.load_state_dict(sd, strict=False)
+        if r.unexpected_keys or set(r.missing_keys) - {'cin_il.weight'}:
+            raise ValueError(f'load_pass1: unexpected {r.unexpected_keys}, missing {r.missing_keys}')
+        return r
 
     # -------------------------------------------------------------- inputs
     @torch.no_grad()
@@ -178,9 +202,10 @@ class PatchIntNet(nn.Module):
         nf = self.proj((feat - self.feat_mu[None, :, None, None])/self.feat_sd[None, :, None, None])
         return torch.cat([frames.float(), (frames.float() - self.input_offset)*self.input_scale, nh, nf], 1)
 
-    def gather(self, M, b, x, y, z, bgA, tmpl, illum=None, angle=None):
+    def gather(self, M, b, x, y, z, bgA, tmpl, illum=None, angle=None, sxy=None, p=None):
         """patches of the map M (maps()) at A's detections (b, x, y, z, window bg bgA) -> batch dict for forward. tmpl: PSFTemplate
-        (angle [n, T]: the pattern angle of every frame, for a 'per_angle' template; ignored by 'mean')."""
+        (angle [n, T]: the pattern angle of every frame, for a 'per_angle' template; ignored by 'mean'). joint nets: sxy [n, 2] = A's raw
+        lateral sigmas (px), p [n] = A's p."""
         H, W = M.shape[-2:]
         cx, cy, off = patch_centres(x.float(), y.float(), H, W)
         q = extract_patches(M, b, cy, cx, self.P)
@@ -194,6 +219,10 @@ class PatchIntNet(nn.Module):
                  g=g*(valid if g.dim() == 3 else valid[:, None]), cx=cx, cy=cy)
         if self.illum and illum is not None:
             d['illp'] = extract_patches(illum.float(), b, cy, cx, self.P)
+        if self.joint:
+            if sxy is None or p is None:
+                raise ValueError('PatchIntNet(joint=True).gather needs sxy (A\'s raw sx, sy) and p')
+            d['sxy'] = sxy.float(); d['p'] = p.float()
         return d
 
     # -------------------------------------------------------------- forward
@@ -220,6 +249,8 @@ class PatchIntNet(nn.Module):
         gn = gm/gm.amax((1, 2), keepdim=True).clamp(min=1e-12)                 # template channel (mean over the frames)
         x = torch.cat([feat, gn[:, None], dx[:, None]/(P//2), dy[:, None]/(P//2), valid[:, None]], 1)
         sc = torch.cat([norm_photons(bg0), norm_photons(I0), off, d['z'][:, None]], 1)
+        if self.joint:
+            sc = torch.cat([sc, d['sxy'].clamp(min=1e-4).log(), d['p'][:, None]], 1)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16):
             h0 = self.cin(x)
             if self.illum and d.get('illp') is not None:
@@ -244,7 +275,19 @@ class PatchIntNet(nn.Module):
         L[:, self.tril[0], self.tril[1]] = c*q[:, 2*T:T + nt]
         I = Ilin + c*q[:, :T]
         sig = torch.sqrt((L*L).sum(-1))                                        # marginal sd of I_t = sqrt(diag L L^T)
-        return dict(I=I, L=L, sig=sig, bg=bg, I_lin=Ilin, I0=I0, w=w, wt=wt)
+        o = dict(I=I, L=L, sig=sig, bg=bg, I_lin=Ilin, I0=I0, w=w, wt=wt)
+        if self.joint:
+            qj = self.out_j(hm.float())
+            C = c[:, :, None]*qj[:, :2*T].reshape(n, T, 2)
+            o.update(C=C, sig=torch.sqrt((L*L).sum(-1) + (C*C).sum(-1)))        # marginal sd: diag(L L^T + C C^T)
+            ls = d['sxy'].clamp(min=1e-4).log()
+            if self.pos_refine:
+                o['dxy'] = self.dxy_max*torch.tanh(qj[:, 2*T:2*T + 2])
+                ls = ls + self.ls_max*torch.tanh(qj[:, 2*T + 2:2*T + 4])
+            else:
+                o['dxy'] = torch.zeros_like(ls)
+            o['lsxy'] = ls                                                       # log prior sd (px): A's, or refined
+        return o
 
 
 def forward_subst(L, e):
@@ -267,11 +310,50 @@ def nll_full(Ig, I, L):
     return nll, z
 
 
-def pint_loss(o, Ig, bgt, w_bg=0.1):
-    """nll_full / 6 + w_bg x mean (bg_t - bg_true,t)^2 / (bg_true,t + 1) (the emitter trainer's terms) -> loss, parts."""
-    nll, _ = nll_full(Ig, o['I'], o['L'])
+def prior_z(o, txy, xy):
+    """standardised prior error z_p = (xy_true - xy_prior) / s [n, 2] of a joint net's output o (xy [n, 2] = A's position)."""
+    return (txy - (xy + o['dxy']))/o['lsxy'].exp()
+
+
+def nll_joint(Ig, I, L, C, zp):
+    """conditional part of the joint (x, y, I) NLL (= simcode.emitter.model.nll_joint): the intensity NLL given the standardised prior
+    error zp [n, 2]; the same constant term as nll_full -> per target [n], whitened residual [n, T]."""
+    z = forward_subst(L, Ig - I - (C*zp[:, None, :]).sum(-1))
+    nll = (0.5*(z**2).sum(1) + torch.log(L.diagonal(dim1=1, dim2=2).abs().clamp(min=1e-6)).sum(1)
+           - torch.log((Ig.clamp(min=0).sum(1)/6 + 30).sqrt())*6)
+    return nll, z
+
+
+def nll_prior(o, zp):
+    """2-D Gaussian NLL of the true position under the prior (constant 0.5 log 2 pi left out, as the emitter trainer) [n]."""
+    return (0.5*zp**2 + o['lsxy']).sum(1)
+
+
+def marginal_chol(o):
+    """Cholesky of the marginal intensity covariance L L^T + C C^T of a joint net's output (= L for a plain one)."""
+    if 'C' not in o:
+        return o['L']
+    S = o['L'] @ o['L'].transpose(1, 2) + o['C'] @ o['C'].transpose(1, 2)
+    return torch.linalg.cholesky(S + 1e-6*torch.eye(S.shape[-1], device=S.device))
+
+
+def pint_loss(o, Ig, bgt, w_bg=0.1, pos=None):
+    """nll_full / 6 + w_bg x mean (bg_t - bg_true,t)^2 / (bg_true,t + 1) (the emitter trainer's terms) -> loss, parts.
+    Joint nets (o has 'C'): pos = (txy [n, 2] true positions, xy [n, 2] A's positions); the intensity term is the conditional NLL given
+    the prior error (nll_joint), plus the prior's 2-D NLL (constant in B without pos_refine): the joint NLL of (x, y, I_1..I_T), as
+    simcode.training.losses.loss_terms (nll_I / T + nll_p)."""
     l_bg = (((o['bg'] - bgt)**2)/(bgt + 1.)).mean()
-    return nll.mean()/6 + w_bg*l_bg, dict(nll=float(nll.mean().detach()), bg=float(l_bg.detach()))
+    if 'C' not in o:
+        nll, _ = nll_full(Ig, o['I'], o['L'])
+        return nll.mean()/6 + w_bg*l_bg, dict(nll=float(nll.mean().detach()), bg=float(l_bg.detach()))
+    if pos is None:
+        raise ValueError('pint_loss: a joint net needs pos = (true xy, A xy)')
+    zp = prior_z(o, *pos)
+    nll, _ = nll_joint(Ig, o['I'], o['L'], o['C'], zp)
+    nlp = nll_prior(o, zp)
+    return (nll.mean()/6 + nlp.mean() + w_bg*l_bg,
+            dict(nll=float(nll.mean().detach()), nll_p=float(nlp.mean().detach()), bg=float(l_bg.detach()),
+                 C_rms=float(o['C'].detach().pow(2).mean().sqrt()), zp_rms=float(zp.detach().pow(2).mean().sqrt())))
 
 
 # ------------------------------------------------------------------------------------------------ pipeline helper
@@ -281,5 +363,6 @@ def apply(A, B, tmpl, frames, p_min=0.3, rule=None, illum=None, angle=None):
     angle of every frame of every window ('per_angle' templates)."""
     out, head, feat = a_maps(A, frames)
     r = a_rows(out, p_min, rule, model=A)
-    d = B.gather(B.maps(frames, head, feat), r['b'], r['x'], r['y'], r['z'], r['bg'], tmpl, illum, None if angle is None else angle[r['b']])
+    jk = dict(sxy=torch.stack([r['sx'], r['sy']], 1), p=r['p']) if B.joint else {}
+    d = B.gather(B.maps(frames, head, feat), r['b'], r['x'], r['y'], r['z'], r['bg'], tmpl, illum, None if angle is None else angle[r['b']], **jk)
     return r, B(d), out

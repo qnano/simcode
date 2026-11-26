@@ -24,6 +24,15 @@ the per-frame intensities I_t, their covariance L and the per-frame bg of the pa
 
 Config (run_uncalibrated --v1net_int <json>, model.json key v1net_int): {"mode", "base" (A's v1net.pt, = the V1NetI's frozen base: checked),
 "pint" (B's pint.pt, pint.json next to it), "psf" (the calibration of the PSF templates), "jfit": {p_min, bg_poly, n_irls, S, pos_scale, s_min}}.
+
+B v2 (2026-11-26; a plain B is unchanged): a joint B (PatchIntNet joint=True) also gives the coupling block C [n, 6, 2] of the intensities
+with the prior position error (the rows' C, consumed by the pattern solve as the joint prior / intensity covariance, Cj) and L = the
+covariance GIVEN the position error; C is in units of B's training prior sd (A's raw sigmas) and is rescaled to the rows' (sigma_scale-
+calibrated) sx, sy (C k, k = s_calibrated / s_raw per axis: the same I = I + C (xy - xy0) / s). With pos_refine, the rows' prior x, y,
+sx, sy become B's refined ones (sigmas x the same factor k). A pass-2 B (illum=True) needs "illum_pattern": a pattern_est.pt (the
+pattern estimated from the pass-1 run): its per-frame illumination maps (processing.common.pattern_frames + illum_maps, as the v1
+pass-2 network) are B's extra input. The chain pass 1 -> pattern -> pass 2 -> re-estimated pattern -> solve is two runs: the pass-1 run,
+then a run with this config whose own pattern stage re-estimates the pattern from the pass-2 intensities.
 """
 import json, os
 import numpy as np, torch
@@ -47,7 +56,7 @@ def read_paths(filename, keys):
 
 
 def alt_config(filename):
-    return read_paths(filename, ('base', 'pint', 'jsolve', 'psf'))
+    return read_paths(filename, ('base', 'pint', 'jsolve', 'psf', 'illum_pattern'))
 
 
 class V1AltFront(V1Front):
@@ -73,6 +82,13 @@ class V1AltFront(V1Front):
             self.B = PI.PatchIntNet(**M['model'], bf16=False).to(dev)
             self.B.load_state_dict(torch.load(C['pint'], map_location=dev)); self.B.eval()
             self.tmplB = PI.PSFTemplate(C['psf'], self.B.P, device=dev, mode=M.get('psf_template', 'mean'))
+            self.illum_P = None
+            if self.B.illum:
+                if not C.get('illum_pattern'):
+                    raise ValueError("v1net_int: a pass-2 B (illum) needs 'illum_pattern' (the pass-1 run's pattern_est.pt)")
+                self.illum_P = torch.load(C['illum_pattern'], weights_only=False)      # the pipeline's own pattern_est.pt
+            if self.B.pos_refine and self.mode != 'pint':
+                raise ValueError("v1net_int: a pos_refine B only in mode 'pint'")
         if self.mode in ('jfit', 'jfit_pint'):
             from simcode.v1net import joint_intensity as JI
             self.J = {**JFIT_DEFAULT, **C.get('jfit', {})}
@@ -95,9 +111,24 @@ class V1AltFront(V1Front):
         self.stats = dict(n_unconverged=0, n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
 
     # ------------------------------------------------------------------------------------------------ read-outs
-    def _pint(self, frames, head, feat, d):
+    def _illum(self, frames, ctx):
+        """illumination maps [B, 12, S, S] of the batch's windows from the pattern of 'illum_pattern' (as V1Front.run_chunk's pass 2)."""
+        from simcode.processing.common import pattern_frames
+        from simcode.pattern import illumination as IL
+        nb, Tf, H, W = frames.shape
+        fa = (ctx['wstart'][:, None] + torch.arange(Tf, device=frames.device)[None]).reshape(-1)
+        PF = pattern_frames(self.illum_P, fa.cpu().numpy(), ctx['X0'], ctx['Y0'], frames.device).reshape(nb, Tf, -1)
+        return IL.illum_maps(PF, H, W)
+
+    def _pint(self, frames, head, feat, d, d_raw=None, ctx=None, full=False):
         B = self.B
-        o = B(B.gather(B.maps(frames, head, feat), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB))
+        jk = {}
+        if B.joint:
+            jk = dict(sxy=torch.stack([d_raw['sx'], d_raw['sy']], 1), p=d_raw['p'])
+        il = self._illum(frames, ctx) if B.illum else None
+        o = B(B.gather(B.maps(frames, head, feat), d['b'], d['x'], d['y'], d['z'], d['bg'], self.tmplB, illum=il, **jk))
+        if full:
+            return o
         return o['I'].float(), o['L'].float(), o['bg'].float()
 
     def _jfit(self, frames, bgA, d, d_raw, rn2):
@@ -177,7 +208,18 @@ class V1AltFront(V1Front):
         n = len(d['b']); self.stats['n'] += n
         d = dict(d)
         if self.mode == 'pint':
-            I, L, bg_t = self._pint(frames, head, feat, d)
+            o = self._pint(frames, head, feat, d, d_raw, ctx, full=True)
+            I, L, bg_t = o['I'].float(), o['L'].float(), o['bg'].float()
+            if 'C' in o:
+                if 'cov_xyz' in d:
+                    raise NotImplementedError('v1net_int: a joint B with a full-covariance (cov_xyz) A')
+                # k = calibrated / raw sigma per axis: C in units of the rows' sigmas (module doc)
+                k = torch.stack([d['sx']/d_raw['sx'].clamp(min=1e-6), d['sy']/d_raw['sy'].clamp(min=1e-6)], 1).float()
+                d['C'] = o['C'].float()*k[:, None, :]
+                if self.B.pos_refine:
+                    s = o['lsxy'].exp()*k
+                    d['x'] = d['x'] + o['dxy'][:, 0]; d['y'] = d['y'] + o['dxy'][:, 1]
+                    d['sx'] = s[:, 0]; d['sy'] = s[:, 1]
         elif self.mode == 'jsolve':
             self._bg_t0 = self.JL.a_bg_frames(self.A, out)     # A's per-frame bg maps (bg_frames 6 base) or None
             I, L, bg_t = self._jsolve(frames, head, feat, bgA, d, d_raw, ctx['rn2'])
