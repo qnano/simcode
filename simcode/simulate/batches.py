@@ -165,12 +165,12 @@ class TrainingBatches:
         return rs.scene(nb, em=em, **background)
 
     def emitter_batch(self, nb, dens=(0.0005, 0.06), photons=(40.0, 6000.0), pair_frac=0.25, bgr=None, pair_curr=False,
-              med_photons=None, em_photons=None, paper=False, tau_r=(2.0, 80.0), bright_tail=None):
+              med_photons=None, em_photons=None, paper=False, tau_r=(2.0, 80.0), bright_tail=None, preset=None):
         # bright_tail (iteration 31, critic 30 #5): (frac, lo, hi) -> that fraction of the emitters gets log-uniform lo-hi
         # fully-on window photons (x the TIRF factor) after the paper draw
         # med_photons: per-FOV median range (default = photons); em_photons: per-emitter draw range (default = photons)
         # (the defaults reproduce the earlier fixed-range batches exactly)
-        pre = '0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM'
+        pre = preset if preset is not None else ('0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM')
         rs = self.pick(pre)
         g = lambda *s: torch.rand(*s, device=dev)
         d = lu(*dens, nb); tau = lu(*tau_r, nb)

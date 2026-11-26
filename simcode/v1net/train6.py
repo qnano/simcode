@@ -3,6 +3,8 @@
 python -m simcode.v1net.train6 --config RUN/run.json
 
 Config keys (json): live (args.json of the SIMCODE stage), steps, seed, batch, size, halo, out, model {kwargs},
+mix_presets (base only, default 1): subgroups per training batch. Use 4 for future A runs to mix presets, backgrounds
+and modulation draws in each BatchNorm update while keeping the configured total batch size.
 stage: 'base' (V1Net, window 6: p, x, y, z, bg, total N) | 'int' (V1NetI: + the preprint intensity U-Net, N_0..N_5 per frame) | 'p2' (stage 3, pass 2: V1NetP2 = V1NetI whose intensity U-Net also gets
 the per-frame illumination pattern (true pattern + estimation error, generic patterns, as the pass-2 training of the SIMCODE emitters; pert_model),
 zero-initialised from the stage-2 V1NetI 'init', base frozen),
@@ -48,7 +50,7 @@ def main(argv=None):
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
                init=None, freeze_base=False, base_lr=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model',
-               bg_loss_weight=1.)
+               bg_loss_weight=1., mix_presets=1)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -56,6 +58,8 @@ def main(argv=None):
     bgT = int(cfg['model'].get('bg_frames', 1))
     set_title(f"v1-{cfg['stage']}" + (str(bgT) if bgT > 1 else ''), run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
+    if cfg['mix_presets'] != 1 and cfg['stage'] != 'base':
+        raise ValueError('mix_presets is supported for base training')
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')
     S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
@@ -129,7 +133,7 @@ def main(argv=None):
     emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
               trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
     t0, run, run_bg = time.time(), [], []
-    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
+    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start, mix=cfg['mix_presets']), start):
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)*g.get('lr_scale', 1.)
         f, t = S.make(sc, inten, bgT)
         loss = loss_fn(S.supervised_grid(call(net, f)), t)

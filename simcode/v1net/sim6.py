@@ -73,7 +73,30 @@ class Sim6:
                     sc = self.live.source.batch(self.batch)
                 yield sc
 
-    def training_scenes(self, n, start=0):
+    def mixed_scene(self, groups):
+        """Draw independent background and modulation settings for each preset subgroup."""
+        if type(groups) is not int or not 2 <= groups <= self.batch:
+            raise ValueError('mix_presets must be an integer between 2 and batch, or 1 to disable')
+        scenes = []
+        first = torch.randint(2, ()).item()
+        presets = ('0.5nM', '2.5nM')
+        for i in range(groups):
+            n = self.batch // groups + int(i < self.batch % groups)
+            scenes.append(self.live.source.batch(n, preset=presets[(first + i) % 2]))
+        offset = 0
+        gt = []
+        for sc in scenes:
+            gt.append(dict(sc['gt'], fov=sc['gt']['fov'] + offset))
+            offset += sc['nb']
+        combined = dict(nb=offset, gt={k: torch.cat([g[k] for g in gt]) for k in gt[0]})
+        for k, v in scenes[0].items():
+            if torch.is_tensor(v):
+                combined[k] = torch.cat([s[k] for s in scenes])
+            elif k not in ('gt', 'nb'):
+                combined[k] = [s[k] for s in scenes for _ in range(s['nb'])]
+        return combined
+
+    def training_scenes(self, n, start=0, mix=1):
         """Each absolute update owns its CPU/CUDA stream, including stochastic target construction.
         A saved step is sufficient to resume. Validation length and logging cannot advance the next step.
         """
@@ -82,7 +105,7 @@ class Sim6:
                 # Odd stride permutes 64-bit seeds. The low 32 bits also vary for CUDA.
                 torch.manual_seed((self.seed + 0x517cc1b7 + step * 0x9e3779b1) % (1 << 63))
                 with torch.no_grad():
-                    scene = self.live.source.batch(self.batch)
+                    scene = self.live.source.batch(self.batch) if mix == 1 else self.mixed_scene(mix)
                 yield scene
 
     def labels(self, scene):

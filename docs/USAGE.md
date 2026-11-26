@@ -137,3 +137,15 @@ with `numpy.load(path, allow_pickle=False)`. Each packet contains `frames` and `
 the original `gt_*` arrays (including `gt_fov`, `gt_phot` and `gt_z` in µm), the supervised
 `gt_label` mask, `gt_z_px` in network pixels, zero-based `target_frames`, and the illumination input
 when used. A baseline can consume these packets without importing SIMCODE or recreating its RNG state.
+
+
+### V1 base training configuration
+
+For future A runs, set `"mix_presets": 4` in the JSON passed to
+`python -m simcode.v1net.train6 --config`. Each optimizer update still uses
+`batch` windows. Four roughly equal subgroups alternate the two presets,
+with a random starting preset and independent background and modulation draws.
+This gives BatchNorm examples from both presets in the same update. On base_v5,
+recalibrating the stored BatchNorm moments on fresh scenes reduced angle-ratio
+RMS from 0.098 to 0.028 at correlation 0.90. The default of 1 keeps single-preset
+batches. Choose a group count no larger than the batch size.

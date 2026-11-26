@@ -49,7 +49,7 @@ def scene_source(a, gen, emitter=False):
     if cols and not gen.calibs: cols = cols[0]
     index = 0
 
-    def batch(n):
+    def batch(n, preset=None):
         nonlocal index
         if a.illum:
             options = dict(pair_curr=True, pert_model=a.pert_model) if emitter else dict(pair_sep=(0.3, 3.0))
@@ -59,7 +59,8 @@ def scene_source(a, gen, emitter=False):
             if a.no_illum: o = dict(o, illum_input=torch.zeros_like(o['illum_input']))
             return o
         if emitter:
-            return gen.emitter_batch(n, med_photons=tuple(map(float, a.med.split(','))), pair_frac=a.pair_frac,
+            options = {} if preset is None else {'preset': preset}
+            return gen.emitter_batch(n, **options, med_photons=tuple(map(float, a.med.split(','))), pair_frac=a.pair_frac,
                                      pair_curr=True, paper=True, bright_tail=BRIGHT_TAIL, **ranges)
         return gen.detector_batch(n, em_photons=EM_PHOTONS, **{k:v for k,v in ranges.items() if k == 'dens'})
 
