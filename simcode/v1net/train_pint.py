@@ -25,7 +25,7 @@ import torch
 
 from .model import V1Net
 from .sim6 import Sim6
-from .train import lr_at, run_tag
+from .train import lr_at, run_tag, torch_backend
 from .tb import TB
 from . import patch_int as PI
 
@@ -37,6 +37,14 @@ def load_base(path, dev='cuda'):
     for p in A.parameters():
         p.requires_grad_(False)
     return A, M
+
+
+def calibrate_inputs(readout, base, sim):
+    """Standardize frozen features on a calibration batch disjoint from training and validation."""
+    scene, = sim.scenes(1, seed=sim.seed + 19)
+    frames = scene['frames'][:, sim.mid*6:(sim.mid + 1)*6].float()
+    _, head, feat = PI.a_maps(base, frames)
+    readout.set_input_stats(head, feat)
 
 
 def prepare(S, A, sc, p_min):
@@ -79,7 +87,9 @@ def main(argv=None):
     dev = 'cuda'
     A, MA = load_base(cfg['base'], dev)
     mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
-    B = PI.PatchIntNet(**mk).to(dev)
+    with torch.random.fork_rng():
+        torch.manual_seed(cfg['seed'] + 1)
+        B = PI.PatchIntNet(**mk).to(dev)
     tmpl = PI.PSFTemplate(cfg['calib'], B.P, mode=cfg['psf_template'])
     S = Sim6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
     Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
@@ -93,8 +103,8 @@ def main(argv=None):
         B.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
         print('resumed at step', start, flush=True)
     if not bool(B.stats_set):
-        B.set_input_stats(V[0][1], V[0][2])
-    (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
+        calibrate_inputs(B, A, S)
+    (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
     meta = dict(model=mk, base=cfg['base'], calib=cfg['calib'], psf_template=cfg['psf_template'], patch=B.P, render=PI.RENDER, photon_label=cfg['photon_label'],
                 units='I_t photoelectrons per frame (detected photons), bg_t per frame per pixel')
     log = open(out/'train.log', 'a')
@@ -130,8 +140,7 @@ def main(argv=None):
     nparam = sum(p.numel() for p in B.parameters())
     emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
     t0, run, nem = time.time(), [], []
-    torch.manual_seed(cfg['seed'] + 1000*start)
-    for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
+    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
         frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'])
         if len(tgt['Ni']) < 2:
@@ -162,6 +171,7 @@ def load_pint(weights, dev='cuda'):
     """pint.pt (+ pint.json next to it) -> (A in eval mode, B in eval mode, PSFTemplate, meta)."""
     M = json.loads((Path(weights).parent/'pint.json').read_text())
     A, _ = load_base(M['base'], dev)
+    torch.manual_seed(cfg['seed'] + 1)
     B = PI.PatchIntNet(**M['model']).to(dev)
     B.load_state_dict(torch.load(weights, map_location=dev)); B.eval()
     return A, B, PI.PSFTemplate(M['calib'], B.P, mode=M.get('psf_template', 'mean')), M

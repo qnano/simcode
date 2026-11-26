@@ -29,7 +29,7 @@ import torch
 from .model import V1Net
 from .model_i import V1NetI, V1NetP2
 from .sim6 import Sim6
-from .train import lr_at, run_tag
+from .train import lr_at, run_tag, torch_backend
 from .tb import TB
 
 
@@ -69,7 +69,9 @@ def main(argv=None):
     vl = [Sv.labels(sc) for sc in vsc]
     vang = [Sv.angles(sc) for sc in vsc] if bgT > 1 else None
     del vsc
-    net = build(cfg, dev)
+    with torch.random.fork_rng():
+        torch.manual_seed(cfg['seed'] + 1)
+        net = build(cfg, dev)
     if cfg['init'] and not (cfg['resume'] and (out/'last.ckpt').exists()):
         sd = torch.load(cfg['init'], map_location=dev)
         sd = sd.get('net', sd)
@@ -98,8 +100,7 @@ def main(argv=None):
         s = torch.load(ck, map_location=dev)
         net.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
         print('resumed at step', start, flush=True)
-    torch.manual_seed(cfg['seed'] + 1000*start)
-    (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
+    (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
 
     tb = TB(out, start, n_base=5, n_int=6 if inten else 0, calib=cfg.get('calib'), labs=vl)
 
@@ -128,7 +129,7 @@ def main(argv=None):
     emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
               trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
     t0, run, run_bg = time.time(), [], []
-    for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
+    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)*g.get('lr_scale', 1.)
         f, t = S.make(sc, inten, bgT)
         loss = loss_fn(S.supervised_grid(call(net, f)), t)

@@ -26,9 +26,9 @@ import numpy as np
 import torch
 
 from .sim6 import Sim6
-from .train import lr_at, run_tag
+from .train import lr_at, run_tag, torch_backend
 from .tb import TB
-from .train_pint import load_base, fraction_slope
+from .train_pint import calibrate_inputs, load_base, fraction_slope
 from . import patch_int as PI
 from . import joint_learned as JL
 
@@ -82,7 +82,9 @@ def main(argv=None):
     dev = 'cuda'
     A, MA = load_base(cfg['base'], dev)
     mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
-    C = JL.JointLearnedNet(**mk).to(dev)
+    with torch.random.fork_rng():
+        torch.manual_seed(cfg['seed'] + 1)
+        C = JL.JointLearnedNet(**mk).to(dev)
     jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=cfg['psf_template'], device=dev)
     per_angle = cfg['psf_template'] == 'per_angle'
     kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
@@ -97,8 +99,8 @@ def main(argv=None):
         C.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
         print('resumed at step', start, flush=True)
     if not bool(C.stats_set):
-        C.set_input_stats(V[0]['head'], V[0]['feat'])
-    (out/'config.resolved.json').write_text(json.dumps(cfg, indent=1))
+        calibrate_inputs(C, A, S)
+    (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
     meta = dict(model=mk, base=cfg['base'], calib=cfg['calib'], psf_template=cfg['psf_template'], p_joint=cfg['p_joint'],
                 photon_label=cfg['photon_label'], units='I_t photoelectrons per frame (detected photons), bg_t per frame per pixel')
     log = open(out/'train.log', 'a')
@@ -153,8 +155,7 @@ def main(argv=None):
     nparam = sum(p.numel() for p in C.parameters())
     emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
     t0, runl, nem, nall = time.time(), [], [], []
-    torch.manual_seed(cfg['seed'] + 1000*start)
-    for step, sc in enumerate(S.scenes(cfg['steps'] - start, seed=cfg['seed'] + 1000*start), start):
+    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
         v = prepare(S, A, sc, cfg['p_joint'])
         if len(v['ie']) < 2:
@@ -190,7 +191,9 @@ def load_jsolve(weights, dev='cuda', bf16=None):
     A, _ = load_base(M['base'], dev)
     mk = dict(M['model'])
     if bf16 is not None: mk['bf16'] = bf16
-    C = JL.JointLearnedNet(**mk).to(dev)
+    with torch.random.fork_rng():
+        torch.manual_seed(cfg['seed'] + 1)
+        C = JL.JointLearnedNet(**mk).to(dev)
     C.load_state_dict(torch.load(weights, map_location=dev)); C.eval()
     jf = C.make_fitter(M['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=M.get('psf_template', 'mean'), device=dev)
     return A, C, jf, M

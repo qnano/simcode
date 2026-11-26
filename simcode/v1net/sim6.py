@@ -66,11 +66,24 @@ class Sim6:
         torch.manual_seed(L.generator_seed)
 
     def scenes(self, n, seed=None):
-        torch.manual_seed(self.seed if seed is None else seed)
-        for _ in range(n):
-            with torch.no_grad():                      # leave no_grad before yielding: the consumer trains
-                sc = self.live.source.batch(self.batch)
-            yield sc
+        with torch.random.fork_rng():
+            torch.manual_seed(self.seed if seed is None else seed)
+            for _ in range(n):
+                with torch.no_grad():
+                    sc = self.live.source.batch(self.batch)
+                yield sc
+
+    def training_scenes(self, n, start=0):
+        """Each absolute update owns its CPU/CUDA stream, including stochastic target construction.
+        A saved step is sufficient to resume. Validation length and logging cannot advance the next step.
+        """
+        with torch.random.fork_rng():
+            for step in range(start, start + n):
+                # Odd stride permutes 64-bit seeds. The low 32 bits also vary for CUDA.
+                torch.manual_seed((self.seed + 0x517cc1b7 + step * 0x9e3779b1) % (1 << 63))
+                with torch.no_grad():
+                    scene = self.live.source.batch(self.batch)
+                yield scene
 
     def labels(self, scene):
         """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, 6], bg, onf, bgi [n, 6] (per-frame bg at the pixel),

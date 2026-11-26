@@ -39,6 +39,14 @@ def packet_to_batch(q, threshold, device):
             build_targets(a[..., 0], a[..., 1:4], a[..., 4], a[..., 5]))
 
 
+def torch_backend():
+    """Numerical settings used for this run, alongside the seed in the resolved config."""
+    return dict(torch_version=str(torch.__version__), deterministic=torch.are_deterministic_algorithms_enabled(),
+                deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+                cudnn_deterministic=torch.backends.cudnn.deterministic, cudnn_benchmark=torch.backends.cudnn.benchmark,
+                cudnn_tf32=torch.backends.cudnn.allow_tf32, matmul_tf32=torch.backends.cuda.matmul.allow_tf32)
+
+
 def lr_at(step, cfg):
     base = cfg['lr']*cfg['decay_gamma']**(step//cfg['decay_every'])
     w = cfg['warmup']
