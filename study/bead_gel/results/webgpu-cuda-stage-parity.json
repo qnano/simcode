@@ -1,0 +1,604 @@
+{
+  "control_before": {
+    "error": 0.31657857358457264,
+    "limit": 0.001,
+    "passed": false
+  },
+  "cases": [
+    {
+      "seed": 19,
+      "movie_sha256": "a02bbd32b4c067ad5ef4b2a1976553bf2a33e104461cc3922c4d9beb437afdca",
+      "bursts": [
+        34,
+        65,
+        96
+      ],
+      "candidate_count": 1848,
+      "cuda": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "webgpu": {
+        "vendor": "amd",
+        "architecture": "rdna-3",
+        "device": "",
+        "description": "",
+        "isFallback": false,
+        "maxStorageBufferBindingSize": 2147483644,
+        "maxBufferSize": 2147483648,
+        "maxComputeWorkgroupStorageSize": 32768
+      },
+      "tests": {
+        "scan_schedule_indices": {
+          "error": 0.0,
+          "limit": 0,
+          "passed": true
+        },
+        "scan_focus_coordinates_um": {
+          "error": 0.0,
+          "limit": 1e-06,
+          "passed": true
+        },
+        "tiff_decoding_max_count_error": {
+          "error": 0.0,
+          "limit": 0,
+          "passed": true
+        },
+        "burst_means_relative_l2": {
+          "error": 4.7653391948604015e-08,
+          "limit": 1e-06,
+          "passed": true
+        },
+        "point_psf_relative_l2": {
+          "error": 1.2026288219828227e-06,
+          "limit": 0.0001,
+          "passed": true
+        },
+        "six_node_bead_psf_relative_l2": {
+          "error": 1.1930310872775581e-06,
+          "limit": 0.0001,
+          "passed": true
+        },
+        "shared_bank_camera_relative_l2": {
+          "error": 4.422845866782281e-07,
+          "limit": 1e-05,
+          "passed": true
+        },
+        "gradient_x_interior": {
+          "error": 2.3112479221857704e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_x_including_knots": {
+          "error": 0.0003408293699553062,
+          "limit": 0.003,
+          "passed": true
+        },
+        "fisher_x": {
+          "error": 1.075903852898956e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_y_interior": {
+          "error": 1.7496687917311558e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_y_including_knots": {
+          "error": 1.7497430171189052e-06,
+          "limit": 0.003,
+          "passed": true
+        },
+        "fisher_y": {
+          "error": 2.2679016895250186e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_z_interior": {
+          "error": 1.0405822717238358e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_z_including_knots": {
+          "error": 1.0405822717238358e-06,
+          "limit": 0.003,
+          "passed": true
+        },
+        "fisher_z": {
+          "error": 8.805226036892735e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_photons": {
+          "error": 2.6164519004619097e-07,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "fisher_photons": {
+          "error": 5.742787118829096e-07,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "pupil_derivative_noll_5": {
+          "error": 1.748455249522488e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_6": {
+          "error": 1.41119063412068e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_7": {
+          "error": 1.1288005304244209e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_8": {
+          "error": 1.1299804678202515e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_9": {
+          "error": 1.616959778491812e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_10": {
+          "error": 1.5995515820805094e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_11": {
+          "error": 1.2898111691667445e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "unclipped_damped_pupil_step_relative_l2": {
+          "error": 2.032085032309947e-05,
+          "limit": 0.002,
+          "passed": true
+        },
+        "dog_candidate_symmetric_difference": {
+          "error": 0.0,
+          "limit": 0,
+          "passed": true
+        },
+        "carrier_0_max_cycles_um": {
+          "error": 7.136357719872422e-05,
+          "limit": 0.015,
+          "passed": true
+        },
+        "phase_0_rad": {
+          "error": 0.0009677738550896153,
+          "limit": 0.15,
+          "passed": true
+        },
+        "bead_depth_0": {
+          "error": 1.6086846208462902e-06,
+          "limit": 0.002,
+          "passed": true
+        },
+        "image_depth_0": {
+          "error": 4.440892098500626e-16,
+          "limit": 1e-07,
+          "passed": true
+        },
+        "carrier_1_max_cycles_um": {
+          "error": 1.592524994131761e-05,
+          "limit": 0.015,
+          "passed": true
+        },
+        "phase_1_rad": {
+          "error": 0.00029942509517078,
+          "limit": 0.15,
+          "passed": true
+        },
+        "bead_depth_1": {
+          "error": 7.901769142337756e-07,
+          "limit": 0.002,
+          "passed": true
+        },
+        "image_depth_1": {
+          "error": 7.771561172376096e-16,
+          "limit": 1e-07,
+          "passed": true
+        },
+        "intensity_ratio": {
+          "error": 2.071045512863634e-08,
+          "limit": 0.0001,
+          "passed": true
+        },
+        "photometry_same_system_near_focus_relative_l2": {
+          "error": 5.615942388358953e-05,
+          "limit": 0.001,
+          "passed": true
+        }
+      },
+      "algorithm_differences": {
+        "midpoint_vs_exact_pixel_integration_relative_l2": 0.005872457922481176,
+        "six_nodes_vs_analytic_sphere_relative_l2": 0.00968396206117454,
+        "native_fft_vs_native_direct_at_same_drift": 0.0017092790132785494,
+        "native_crop_only_vs_full_relative_l2": 0.18661789678794896,
+        "native_crop_after_fitting_scalar_background_relative_l2": 0.017134398357608344,
+        "shared_bank_vs_cropped_native_relative_l2": 0.007536807854453517,
+        "production_direct_camera_render_relative_l2": 0.18120598897884505,
+        "active_window_vs_all_beads_photometry_relative_l2": 0.037227428075112715,
+        "production_photometry_near_focus_relative_l2": 0.17118954183163063,
+        "sideband_proposals_given_shared_geometry": 1445,
+        "prominent_seeds": 386,
+        "dog_seeds": 642,
+        "initial_pupil_web_waves": [
+          0.03933054556477367,
+          0.08843279760095593,
+          -0.004490665008022953,
+          -0.09522900935004673,
+          0.011383529035090382,
+          -0.027557078325601406,
+          -0.05817971136798331
+        ],
+        "initial_pupil_python_waves": [
+          0.017872733995318413,
+          0.06772637367248535,
+          0.004661622457206249,
+          -0.037887249141931534,
+          0.004941417835652828,
+          -0.028059987351298332,
+          -0.012576171196997166
+        ],
+        "initial_pupil_rms_difference_waves": 0.030195723654630666,
+        "web_reference_drift_rms_nm": [
+          6.078858821020645,
+          3.4261313239858944,
+          23.93384095721851
+        ],
+        "python_zero_initial_drift_rms_nm": [
+          170.04251393711527,
+          119.80105020077485,
+          350.58949218142243
+        ]
+      }
+    },
+    {
+      "seed": 42,
+      "movie_sha256": "e772edf2c2ffa142c23f28987f6a2d6abadc585407a026b8dfc5c5a5f7e0edb6",
+      "bursts": [
+        34,
+        65,
+        96
+      ],
+      "candidate_count": 1742,
+      "cuda": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "webgpu": {
+        "vendor": "amd",
+        "architecture": "rdna-3",
+        "device": "",
+        "description": "",
+        "isFallback": false,
+        "maxStorageBufferBindingSize": 2147483644,
+        "maxBufferSize": 2147483648,
+        "maxComputeWorkgroupStorageSize": 32768
+      },
+      "tests": {
+        "scan_schedule_indices": {
+          "error": 0.0,
+          "limit": 0,
+          "passed": true
+        },
+        "scan_focus_coordinates_um": {
+          "error": 0.0,
+          "limit": 1e-06,
+          "passed": true
+        },
+        "tiff_decoding_max_count_error": {
+          "error": 0.0,
+          "limit": 0,
+          "passed": true
+        },
+        "burst_means_relative_l2": {
+          "error": 4.779364346870348e-08,
+          "limit": 1e-06,
+          "passed": true
+        },
+        "point_psf_relative_l2": {
+          "error": 1.1679572933954071e-06,
+          "limit": 0.0001,
+          "passed": true
+        },
+        "six_node_bead_psf_relative_l2": {
+          "error": 1.1593041595416723e-06,
+          "limit": 0.0001,
+          "passed": true
+        },
+        "shared_bank_camera_relative_l2": {
+          "error": 4.130432227367324e-07,
+          "limit": 1e-05,
+          "passed": true
+        },
+        "gradient_x_interior": {
+          "error": 2.049037898571902e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_x_including_knots": {
+          "error": 5.451988924853151e-05,
+          "limit": 0.003,
+          "passed": true
+        },
+        "fisher_x": {
+          "error": 2.284829404820871e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_y_interior": {
+          "error": 2.460788534225414e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_y_including_knots": {
+          "error": 2.460788534225414e-06,
+          "limit": 0.003,
+          "passed": true
+        },
+        "fisher_y": {
+          "error": 9.436270781271538e-07,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_z_interior": {
+          "error": 1.1703833524789476e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_z_including_knots": {
+          "error": 1.1703833524789478e-06,
+          "limit": 0.003,
+          "passed": true
+        },
+        "fisher_z": {
+          "error": 8.743777118483102e-06,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "gradient_photons": {
+          "error": 2.4826777829786536e-07,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "fisher_photons": {
+          "error": 5.571961101522699e-07,
+          "limit": 0.0002,
+          "passed": true
+        },
+        "pupil_derivative_noll_5": {
+          "error": 1.8729219650440014e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_6": {
+          "error": 1.516681198955255e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_7": {
+          "error": 1.1740456232442028e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_8": {
+          "error": 1.2194958816196692e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_9": {
+          "error": 1.7582931262309463e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_10": {
+          "error": 1.7888223218518016e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "pupil_derivative_noll_11": {
+          "error": 1.2920900710627326e-05,
+          "limit": 0.001,
+          "passed": true
+        },
+        "unclipped_damped_pupil_step_relative_l2": {
+          "error": 2.590439272409734e-05,
+          "limit": 0.002,
+          "passed": true
+        },
+        "dog_candidate_symmetric_difference": {
+          "error": 0.0,
+          "limit": 0,
+          "passed": true
+        },
+        "carrier_0_max_cycles_um": {
+          "error": 4.60542880174053e-05,
+          "limit": 0.015,
+          "passed": true
+        },
+        "phase_0_rad": {
+          "error": 0.00019625548623114497,
+          "limit": 0.15,
+          "passed": true
+        },
+        "bead_depth_0": {
+          "error": 1.1031106224024256e-06,
+          "limit": 0.002,
+          "passed": true
+        },
+        "image_depth_0": {
+          "error": 1.7763568394002505e-15,
+          "limit": 1e-07,
+          "passed": true
+        },
+        "carrier_1_max_cycles_um": {
+          "error": 2.8753763244959707e-05,
+          "limit": 0.015,
+          "passed": true
+        },
+        "phase_1_rad": {
+          "error": 0.0007769668073031033,
+          "limit": 0.15,
+          "passed": true
+        },
+        "bead_depth_1": {
+          "error": 8.946015067623492e-07,
+          "limit": 0.002,
+          "passed": true
+        },
+        "image_depth_1": {
+          "error": 5.551115123125783e-16,
+          "limit": 1e-07,
+          "passed": true
+        },
+        "intensity_ratio": {
+          "error": 7.323357431587851e-08,
+          "limit": 0.0001,
+          "passed": true
+        },
+        "photometry_same_system_near_focus_relative_l2": {
+          "error": 5.379147288889563e-05,
+          "limit": 0.001,
+          "passed": true
+        }
+      },
+      "algorithm_differences": {
+        "midpoint_vs_exact_pixel_integration_relative_l2": 0.006112438605424529,
+        "six_nodes_vs_analytic_sphere_relative_l2": 0.009714000290643586,
+        "native_fft_vs_native_direct_at_same_drift": 0.0017051281509595931,
+        "native_crop_only_vs_full_relative_l2": 0.1834722622209712,
+        "native_crop_after_fitting_scalar_background_relative_l2": 0.01813605071068598,
+        "shared_bank_vs_cropped_native_relative_l2": 0.008541759625178629,
+        "production_direct_camera_render_relative_l2": 0.17772646828479421,
+        "active_window_vs_all_beads_photometry_relative_l2": 0.048928670307615794,
+        "production_photometry_near_focus_relative_l2": 0.15947397485999443,
+        "sideband_proposals_given_shared_geometry": 1477,
+        "prominent_seeds": 379,
+        "dog_seeds": 623,
+        "initial_pupil_web_waves": [
+          0.007566955418209249,
+          -0.07669431067805942,
+          0.09923535453835462,
+          -0.009067835043103652,
+          -0.01408735329379666,
+          0.04495007829861678,
+          -0.027661209471105026
+        ],
+        "initial_pupil_python_waves": [
+          -0.022639373317360878,
+          -0.04423372074961662,
+          0.03239291161298752,
+          -0.0025257267989218235,
+          -0.010453973896801472,
+          0.0334799662232399,
+          0.0009577819146215916
+        ],
+        "initial_pupil_rms_difference_waves": 0.032602881414058024,
+        "web_reference_drift_rms_nm": [
+          3.9762757757885043,
+          2.0540517735681267,
+          20.507223960434196
+        ],
+        "python_zero_initial_drift_rms_nm": [
+          170.04251393711527,
+          119.80105020077485,
+          350.58949218142243
+        ]
+      }
+    }
+  ],
+  "end_to_end_seed19": {
+    "browser": {
+      "candidates": 1728,
+      "matched": 1254,
+      "recall": 0.78375,
+      "precision": 0.7256944444444444,
+      "rms_xyz_nm": [
+        68.81038131233773,
+        54.49254747943262,
+        91.50478355594356
+      ],
+      "drift_rms_nm": [
+        45.06303351401684,
+        20.0134963031886,
+        26.12578226150597
+      ],
+      "psf_error": 0.14978128671646118,
+      "modulation": {
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.4454687499999994,
+              0.564375,
+              0.70046875
+            ],
+            "phase_rad": 0.3402147733093551,
+            "coherence": 0.5558889845540451,
+            "lateral_pitch_nm": 398.4463296704217,
+            "depth": 0.7897717494812126,
+            "bead_depth": 0.8021680629830024,
+            "image_power_depth": 0.7897717494812126,
+            "depth_method": "random-gel image power",
+            "beads": 1728
+          },
+          {
+            "k_cycles_um": [
+              -0.5373437500000001,
+              2.1640625,
+              -0.8998437499999999
+            ],
+            "phase_rad": -0.8301555260091101,
+            "coherence": 0.5213557246900554,
+            "lateral_pitch_nm": 448.4753705814117,
+            "depth": 0.8442775182391855,
+            "bead_depth": 0.8822688247519637,
+            "image_power_depth": 0.8442775182391855,
+            "depth_method": "random-gel image power",
+            "beads": 1728
+          }
+        ],
+        "intensity_ratio": 1.1447307789120678,
+        "overlapping_fraction": 0.9039351851851852
+      }
+    },
+    "python": {
+      "recall": 0.861875,
+      "candidates": 1848,
+      "matched": 1379,
+      "precision": 0.7462121212121212,
+      "psf_error": 0.16355544328689575,
+      "modulation": {
+        "sample": "gel",
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.4356963635771987,
+              0.563073666189329,
+              0.7027658518903663
+            ],
+            "phase_rad": 0.6525709789349451,
+            "coherence": 0.6074856584911579,
+            "lateral_pitch_nm": 400.01060109025116,
+            "depth": 0.7144047816908986,
+            "beads": 1842
+          },
+          {
+            "k_cycles_um": [
+              -0.5375050659026728,
+              2.1570454744978824,
+              -0.9052503002499412
+            ],
+            "phase_rad": -0.7155311293552458,
+            "coherence": 0.6004216523983689,
+            "lateral_pitch_nm": 449.8412863925296,
+            "depth": 0.7887576655312646,
+            "beads": 1842
+          }
+        ],
+        "intensity_ratio": 1.153799295425415,
+        "bursts": 128
+      }
+    }
+  }
+}

@@ -1,0 +1,278 @@
+{
+  "160-19": {
+    "slide": {
+      "candidates": 150,
+      "xy_recall": 0.875,
+      "xy_precision": 0.9333333333333333,
+      "xyz_recall": 0.875,
+      "xy_rmse_nm": 36.79406299638129,
+      "z_bias_nm": 1.2655258178710938,
+      "z_spread_nm": 0.0,
+      "modulation": {
+        "sample": "slide",
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.435184335483885,
+              0.563954102251218,
+              0.0
+            ],
+            "phase_rad": 0.5197402777866517,
+            "coherence": 0.9238239804167296,
+            "lateral_pitch_nm": 400.05866963402224,
+            "depth": 0.7776185429383609,
+            "beads": 150
+          },
+          {
+            "k_cycles_um": [
+              -0.5375872937818079,
+              2.1551339640327076,
+              0.0
+            ],
+            "phase_rad": -0.6937140474266649,
+            "coherence": 0.9328225709041633,
+            "lateral_pitch_nm": 450.2128870060055,
+            "depth": 0.8545083154197906,
+            "beads": 150
+          }
+        ],
+        "intensity_ratio": 1.1607238054275513,
+        "bursts": 128
+      },
+      "psf_error": 0.009149344637989998,
+      "shared_matches": 137,
+      "shared_photon_rmse_pct": 40.022904173716185,
+      "depth_mae": 0.003936570820924301,
+      "pitch_mae_nm": 0.1357783200138556
+    },
+    "gel": {
+      "candidates": 167,
+      "xy_recall": 0.93125,
+      "xy_precision": 0.8922155688622755,
+      "xyz_recall": 0.93125,
+      "xy_rmse_nm": 42.50652845245064,
+      "z_bias_nm": 0.0762939453125,
+      "z_spread_nm": 8.328741020419447,
+      "modulation": {
+        "sample": "gel",
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.4337969583200127,
+              0.5650245800511412,
+              0.1875
+            ],
+            "phase_rad": 0.9669470937902419,
+            "coherence": 0.883548584556517,
+            "lateral_pitch_nm": 400.23635619354104,
+            "depth": 0.7749560432773477,
+            "beads": 167
+          },
+          {
+            "k_cycles_um": [
+              -0.5390744326177483,
+              2.1551648233970018,
+              0.1875
+            ],
+            "phase_rad": -0.23905300047287942,
+            "coherence": 0.926281149772346,
+            "lateral_pitch_nm": 450.1337830689101,
+            "depth": 0.8564559760432989,
+            "beads": 167
+          }
+        ],
+        "intensity_ratio": 1.1600064039230347,
+        "bursts": 128
+      },
+      "psf_error": 0.01861143857240677,
+      "shared_matches": 137,
+      "shared_photon_rmse_pct": 36.40129732414184,
+      "depth_mae": 0.004293990339676701,
+      "pitch_mae_nm": 0.1850696312255593
+    }
+  },
+  "160-42": {
+    "slide": {
+      "candidates": 166,
+      "xy_recall": 0.9125,
+      "xy_precision": 0.8795180722891566,
+      "xyz_recall": 0.9125,
+      "xy_rmse_nm": 43.01897244672425,
+      "z_bias_nm": 0.009059906005859375,
+      "z_spread_nm": 0.0,
+      "modulation": {
+        "sample": "slide",
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.4378381965220006,
+              0.562623001494444,
+              0.0
+            ],
+            "phase_rad": 0.488967064251795,
+            "coherence": 0.9318673651548024,
+            "lateral_pitch_nm": 399.6931625655625,
+            "depth": 0.7712712402642583,
+            "beads": 166
+          },
+          {
+            "k_cycles_um": [
+              -0.5369973971764952,
+              2.156179281296577,
+              0.0
+            ],
+            "phase_rad": -0.7643532067633966,
+            "coherence": 0.9171609651559349,
+            "lateral_pitch_nm": 450.0362861385237,
+            "depth": 0.8527111351610893,
+            "beads": 166
+          }
+        ],
+        "intensity_ratio": 1.1581357717514038,
+        "bursts": 128
+      },
+      "psf_error": 0.011200233362615108,
+      "shared_matches": 137,
+      "shared_photon_rmse_pct": 41.095379404725634,
+      "depth_mae": 0.008008812287326195,
+      "pitch_mae_nm": 0.17156178648059495
+    },
+    "gel": {
+      "candidates": 164,
+      "xy_recall": 0.90625,
+      "xy_precision": 0.8841463414634146,
+      "xyz_recall": 0.90625,
+      "xy_rmse_nm": 38.36051563907487,
+      "z_bias_nm": -0.1983642578125,
+      "z_spread_nm": 4.270290196566709,
+      "modulation": {
+        "sample": "gel",
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.4360393317680487,
+              0.5631629995345077,
+              0.125
+            ],
+            "phase_rad": 2.868132429552563,
+            "coherence": 0.903505950506606,
+            "lateral_pitch_nm": 399.95392188429594,
+            "depth": 0.7716099618445393,
+            "beads": 164
+          },
+          {
+            "k_cycles_um": [
+              -0.5372856280267829,
+              2.154697192054597,
+              -0.125
+            ],
+            "phase_rad": -3.100805897913107,
+            "coherence": 0.9224984150980987,
+            "lateral_pitch_nm": 450.31360476571456,
+            "depth": 0.856051770544303,
+            "beads": 164
+          }
+        ],
+        "intensity_ratio": 1.1595230102539062,
+        "bursts": 128
+      },
+      "psf_error": 0.017026707530021667,
+      "shared_matches": 137,
+      "shared_photon_rmse_pct": 44.35297103084613,
+      "depth_mae": 0.006169133805578819,
+      "pitch_mae_nm": 0.17984144070931052
+    }
+  },
+  "1600-19": {
+    "slide": {
+      "candidates": 220,
+      "xy_recall": 0.1375,
+      "xy_precision": 1.0,
+      "xyz_recall": 0.1375,
+      "xy_rmse_nm": 73.5042257134998,
+      "z_bias_nm": 53.25651168823242,
+      "z_spread_nm": 0.0,
+      "modulation": {
+        "sample": "slide",
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.4705509495739344,
+              0.5681576018998555,
+              0.0
+            ],
+            "phase_rad": 0.020350950488552927,
+            "coherence": 0.3245941553063679,
+            "lateral_pitch_nm": 394.4711774539539,
+            "depth": 0.2843103364017197,
+            "beads": 220
+          },
+          {
+            "k_cycles_um": [
+              -0.5508631362084969,
+              2.153053686512035,
+              0.0
+            ],
+            "phase_rad": -0.09168106610993053,
+            "coherence": 0.42739428640235977,
+            "lateral_pitch_nm": 449.9626995714508,
+            "depth": 0.3091245482226247,
+            "beads": 220
+          }
+        ],
+        "intensity_ratio": 1.1619226932525635,
+        "bursts": 128
+      },
+      "psf_error": 0.3796463906764984,
+      "shared_matches": 125,
+      "shared_photon_rmse_pct": 662.0683428434822,
+      "depth_mae": 0.5232825576878278,
+      "pitch_mae_nm": 2.7830614872976582
+    },
+    "gel": {
+      "candidates": 762,
+      "xy_recall": 0.468125,
+      "xy_precision": 0.9829396325459318,
+      "xyz_recall": 0.1775,
+      "xy_rmse_nm": 91.7988311407614,
+      "z_bias_nm": 100.2817153930664,
+      "z_spread_nm": 1006.3858710379787,
+      "modulation": {
+        "sample": "gel",
+        "patterns": [
+          {
+            "k_cycles_um": [
+              2.437370634427587,
+              0.5513460033581117,
+              0.061097548548842945
+            ],
+            "phase_rad": -0.868455794796933,
+            "coherence": 0.19212528132981135,
+            "lateral_pitch_nm": 400.1678487908378,
+            "depth": 0.6297679634458624,
+            "beads": 760
+          },
+          {
+            "k_cycles_um": [
+              -0.5352800763002074,
+              2.1505629848886376,
+              -0.1384011841191706
+            ],
+            "phase_rad": -2.6931293052109813,
+            "coherence": 0.3402939005889979,
+            "lateral_pitch_nm": 451.227247896084,
+            "depth": 0.8035556350210948,
+            "beads": 760
+          }
+        ],
+        "intensity_ratio": 1.1464059352874756,
+        "bursts": 128
+      },
+      "psf_error": 0.3927184045314789,
+      "shared_matches": 125,
+      "shared_photon_rmse_pct": 288.61014902623793,
+      "depth_mae": 0.1033382007665214,
+      "pitch_mae_nm": 0.6975483434609089
+    }
+  }
+}

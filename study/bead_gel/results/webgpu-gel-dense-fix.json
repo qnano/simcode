@@ -1,0 +1,418 @@
+{
+  "truth_depths": [
+    0.78,
+    0.86
+  ],
+  "match_radius_nm": 250,
+  "acquisition": "First upward sweep with reference triplets; 100 nm beads in a 10 um gel.",
+  "controls_seed19": {
+    "python_photometry_same_browser_pupil_and_python_background": {
+      "browser": [
+        0.8831586667894806,
+        0.9376822024622177
+      ],
+      "python": [
+        0.7479247956856477,
+        0.8031240002922161
+      ]
+    },
+    "varied": "positions, drift and fitted brightness priors"
+  },
+  "cases": [
+    {
+      "browser": {
+        "candidates": 1728,
+        "matched": 1254,
+        "recall": 0.78375,
+        "precision": 0.7256944444444444,
+        "rms_xyz_nm": [
+          68.81038131233773,
+          54.49254747943262,
+          91.50478355594356
+        ],
+        "drift_rms_nm": [
+          45.06303351401684,
+          20.0134963031886,
+          26.12578226150597
+        ],
+        "psf_error": 0.14978128671646118,
+        "modulation": {
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.4451562499999997,
+                0.56390625,
+                0.70015625
+              ],
+              "phase_rad": 0.3754712524076218,
+              "coherence": 0.538400467316431,
+              "lateral_pitch_nm": 398.5114119658449,
+              "depth": 0.7897519189553962,
+              "bead_depth": 0.8350167117134032,
+              "image_power_depth": 0.7897519189553962,
+              "depth_method": "random-gel image power",
+              "beads": 1728
+            },
+            {
+              "k_cycles_um": [
+                -0.5368750000000001,
+                2.1634375,
+                -0.89953125
+              ],
+              "phase_rad": -0.8503925511037272,
+              "coherence": 0.5139485134517291,
+              "lateral_pitch_nm": 448.6201347896858,
+              "depth": 0.8442455747694714,
+              "bead_depth": 0.9201947856991719,
+              "image_power_depth": 0.8442455747694714,
+              "depth_method": "random-gel image power",
+              "beads": 1728
+            }
+          ],
+          "intensity_ratio": 1.1228852124879594,
+          "overlapping_fraction": 0.9039351851851852
+        }
+      },
+      "python": {
+        "recall": 0.861875,
+        "candidates": 1848,
+        "matched": 1379,
+        "precision": 0.7462121212121212,
+        "psf_error": 0.16355544328689575,
+        "modulation": {
+          "sample": "gel",
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.4356963635771987,
+                0.563073666189329,
+                0.7027658518903663
+              ],
+              "phase_rad": 0.6525709789349451,
+              "coherence": 0.6074856584911579,
+              "lateral_pitch_nm": 400.01060109025116,
+              "depth": 0.7144047816908986,
+              "beads": 1842
+            },
+            {
+              "k_cycles_um": [
+                -0.5375050659026728,
+                2.1570454744978824,
+                -0.9052503002499412
+              ],
+              "phase_rad": -0.7155311293552458,
+              "coherence": 0.6004216523983689,
+              "lateral_pitch_nm": 449.8412863925296,
+              "depth": 0.7887576655312646,
+              "beads": 1842
+            }
+          ],
+          "intensity_ratio": 1.153799295425415,
+          "bursts": 128
+        }
+      },
+      "compact_footprint_control": {
+        "matched": 1302,
+        "precision": 0.6899841017488076,
+        "recall": 0.81375,
+        "psf_error": 0.038024868816137314
+      },
+      "previous_browser": {
+        "candidates": 1769,
+        "matched": 1013,
+        "recall": 0.633125,
+        "precision": 0.57263990955342,
+        "rms_xyz_nm": [
+          77.00658232081169,
+          66.77468175318896,
+          106.07834035812967
+        ],
+        "drift_rms_nm": [
+          54.04736687844652,
+          7.202345483511552,
+          25.903568782433222
+        ],
+        "psf_error": 0.204136922955513,
+        "modulation": {
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.44921875,
+                0.56359375,
+                0.70609375
+              ],
+              "phase_rad": -0.32657955865842114,
+              "coherence": 0.33298804273696736,
+              "lateral_pitch_nm": 397.89480402143215,
+              "depth": 0.85462411993707,
+              "beads": 1769
+            },
+            {
+              "k_cycles_um": [
+                -0.5362499999999999,
+                2.1596875,
+                -0.8970312500000001
+              ],
+              "phase_rad": -0.8299553437448771,
+              "coherence": 0.3265361649873955,
+              "lateral_pitch_nm": 449.38423353227444,
+              "depth": 0.951823572799654,
+              "beads": 1769
+            }
+          ],
+          "intensity_ratio": 1.140249459477463
+        }
+      },
+      "count": 1600,
+      "seed": 19,
+      "tiff_sha256": "a02bbd32b4c067ad5ef4b2a1976553bf2a33e104461cc3922c4d9beb437afdca",
+      "scan_csv_sha256": "285efcdb23e57c5803ab1d6d632ee17a67974532db6914ecebddc2857c341dd0"
+    },
+    {
+      "browser": {
+        "candidates": 1927,
+        "matched": 1327,
+        "recall": 0.829375,
+        "precision": 0.6886351842241827,
+        "rms_xyz_nm": [
+          57.41269078079422,
+          61.414788920023724,
+          96.33961715773172
+        ],
+        "drift_rms_nm": [
+          20.01260075869801,
+          23.659861323452002,
+          33.12428800674918
+        ],
+        "psf_error": 0.1906166523694992,
+        "modulation": {
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.4440625,
+                0.56515625,
+                0.70296875
+              ],
+              "phase_rad": 0.17272458442705088,
+              "coherence": 0.45491734386296395,
+              "lateral_pitch_nm": 398.6360295070508,
+              "depth": 0.7527228003394587,
+              "bead_depth": 0.7861146419062992,
+              "image_power_depth": 0.7527228003394587,
+              "depth_method": "random-gel image power",
+              "beads": 1927
+            },
+            {
+              "k_cycles_um": [
+                -0.5417187500000001,
+                2.1651562499999994,
+                -0.9035937500000001
+              ],
+              "phase_rad": -0.8464821547769318,
+              "coherence": 0.44333295527883987,
+              "lateral_pitch_nm": 448.04950409531097,
+              "depth": 0.8427758630026541,
+              "bead_depth": 0.8487598510115923,
+              "image_power_depth": 0.8427758630026541,
+              "depth_method": "random-gel image power",
+              "beads": 1927
+            }
+          ],
+          "intensity_ratio": 1.1290456893174043,
+          "overlapping_fraction": 0.9278671510119356
+        }
+      },
+      "python": {
+        "recall": 0.808125,
+        "candidates": 1742,
+        "matched": 1293,
+        "precision": 0.7422502870264064,
+        "psf_error": 0.23449508845806122,
+        "modulation": {
+          "sample": "gel",
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.4369210542880175,
+                0.5649573594958864,
+                0.7034268925428844
+              ],
+              "phase_rad": 0.3333938333289593,
+              "coherence": 0.5341543535300851,
+              "lateral_pitch_nm": 399.7518776864669,
+              "depth": 0.6849852396240087,
+              "beads": 1738
+            },
+            {
+              "k_cycles_um": [
+                -0.5354975037632448,
+                2.1540769545280565,
+                -0.9025920884954374
+              ],
+              "phase_rad": -0.8000506154591919,
+              "coherence": 0.5104754164637522,
+              "lateral_pitch_nm": 450.5233540990225,
+              "depth": 0.7554203787674956,
+              "beads": 1738
+            }
+          ],
+          "intensity_ratio": 1.1551721096038818,
+          "bursts": 128
+        }
+      },
+      "compact_footprint_control": {
+        "matched": 1204,
+        "precision": 0.5375,
+        "recall": 0.7525,
+        "psf_error": 0.23749515414237976
+      },
+      "count": 1600,
+      "seed": 42,
+      "tiff_sha256": "e772edf2c2ffa142c23f28987f6a2d6abadc585407a026b8dfc5c5a5f7e0edb6",
+      "scan_csv_sha256": "285efcdb23e57c5803ab1d6d632ee17a67974532db6914ecebddc2857c341dd0"
+    },
+    {
+      "browser": {
+        "candidates": 213,
+        "matched": 159,
+        "recall": 0.99375,
+        "precision": 0.7464788732394366,
+        "rms_xyz_nm": [
+          21.060078113776314,
+          18.732441475722844,
+          57.70225726245179
+        ],
+        "drift_rms_nm": [
+          15.525162664363625,
+          5.782743727572499,
+          50.31567787086663
+        ],
+        "psf_error": 0.012109261937439442,
+        "modulation": {
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.43890625,
+                0.56765625,
+                0.6965625
+              ],
+              "phase_rad": 0.21457801597868373,
+              "coherence": 0.7914186852849531,
+              "lateral_pitch_nm": 399.34569487812,
+              "depth": 0.7699826200492649,
+              "bead_depth": 0.7699826200492649,
+              "image_power_depth": null,
+              "depth_method": "bead photometry",
+              "beads": 212
+            },
+            {
+              "k_cycles_um": [
+                -0.5371875,
+                2.16265625,
+                -0.8971875
+              ],
+              "phase_rad": -0.6594900199743965,
+              "coherence": 0.811039961849275,
+              "lateral_pitch_nm": 448.75762352862563,
+              "depth": 0.8658275705158854,
+              "bead_depth": 0.8658275705158854,
+              "image_power_depth": null,
+              "depth_method": "bead photometry",
+              "beads": 212
+            }
+          ],
+          "intensity_ratio": 1.1852857842978224,
+          "overlapping_fraction": 0.4507042253521127
+        }
+      },
+      "python": {
+        "recall": 1.0,
+        "candidates": 213,
+        "matched": 160,
+        "precision": 0.7511737089201878,
+        "psf_error": 0.0037562823854386806,
+        "modulation": {
+          "sample": "gel",
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.436763705721602,
+                0.5621615332997472,
+                0.7000475569499995
+              ],
+              "phase_rad": 0.5235488304490863,
+              "coherence": 0.9366819122388778,
+              "lateral_pitch_nm": 399.87708237559906,
+              "depth": 0.7814675139846385,
+              "beads": 207
+            },
+            {
+              "k_cycles_um": [
+                -0.5375379415813415,
+                2.1575586773175948,
+                -0.9010590995391591
+              ],
+              "phase_rad": -0.7594353163736146,
+              "coherence": 0.9433120444368054,
+              "lateral_pitch_nm": 449.73893190486064,
+              "depth": 0.8595836203157035,
+              "beads": 207
+            }
+          ],
+          "intensity_ratio": 1.1594970226287842,
+          "bursts": 128
+        }
+      },
+      "previous_browser": {
+        "candidates": 216,
+        "matched": 160,
+        "recall": 1.0,
+        "precision": 0.7407407407407407,
+        "rms_xyz_nm": [
+          25.905340488558267,
+          24.73872559695626,
+          65.11218883040819
+        ],
+        "drift_rms_nm": [
+          16.991600556325164,
+          6.312785723351643,
+          56.401804857380704
+        ],
+        "psf_error": 0.021851662546396255,
+        "modulation": {
+          "patterns": [
+            {
+              "k_cycles_um": [
+                2.4385937500000003,
+                0.56875,
+                0.696875
+              ],
+              "phase_rad": 0.19984850216808805,
+              "coherence": 0.7821379327647359,
+              "lateral_pitch_nm": 399.3546518634891,
+              "depth": 0.7762230798056545,
+              "beads": 215
+            },
+            {
+              "k_cycles_um": [
+                -0.53703125,
+                2.1620312500000005,
+                -0.896875
+              ],
+              "phase_rad": -0.6384793917702947,
+              "coherence": 0.7967709895396182,
+              "lateral_pitch_nm": 448.8873991876518,
+              "depth": 0.8675398217712503,
+              "beads": 215
+            }
+          ],
+          "intensity_ratio": 1.1874363021441103
+        }
+      },
+      "count": 160,
+      "seed": 19,
+      "tiff_sha256": "11d7f28e073f24990da07afe1e6ed37a3b69a419419d004f14387df8cb19b45a",
+      "scan_csv_sha256": "285efcdb23e57c5803ab1d6d632ee17a67974532db6914ecebddc2857c341dd0"
+    }
+  ]
+}

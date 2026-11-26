@@ -34,14 +34,14 @@ def carriers(axial):
     )
 
 
-def illumination(k):
+def illumination(k, diameter=DIAMETER):
     def photons(xyz, motion, stage, brightness):
         # XY sample translation moves beads through the illumination field.
         # Z motion here is detection focus drift; moving focus does not move the gel through the fringes.
         pos = xyz * [PIXEL, PIXEL, 1.0]
         phase = 2 * np.pi * (pos @ k.T + motion[:, None, :2] @ k[:, :2].T) + PHASE
         steps = 2 * np.pi * np.arange(3) / 3
-        contrast = DEPTH * sphere_transfer(k, DIAMETER)
+        contrast = DEPTH * sphere_transfer(k, diameter)
         return (
             (
                 brightness[None, :, None, None]

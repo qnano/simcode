@@ -1,0 +1,750 @@
+{
+  "truth_depths": [
+    0.78,
+    0.86
+  ],
+  "diameter_nm": 100,
+  "pairing_radius_nm": 250,
+  "paired_photometry": "All six exposures at all stops within 550 nm of true focus, restricted to truth IDs independently matched in both fits.",
+  "controls": "Three ordinary focus stops per TIFF. Both engines receive the same fitted bead positions, brightness priors, drift, pupil coefficients and uniform background. Each engine renders its own PSF and solves its own intensities.",
+  "previous_seed19": {
+    "seed": 19,
+    "true_beads": 1600,
+    "common_beads": 1095,
+    "near_focus_bead_bursts": 15010,
+    "paired_exposures": 90060,
+    "web": {
+      "matched": 1254,
+      "candidates": 1728,
+      "recall": 0.78375,
+      "precision": 0.7256944444444444
+    },
+    "python": {
+      "matched": 1381,
+      "candidates": 1848,
+      "recall": 0.863125,
+      "precision": 0.7472943722943723
+    },
+    "web_vs_python": {
+      "relative_rms": 0.5238726405582922,
+      "mean_ratio": 0.8066731497468511,
+      "correlation": 0.5638430734072982
+    },
+    "web_vs_truth": {
+      "relative_rms": 0.49217133630567467,
+      "mean_ratio": 0.7543097392897369,
+      "correlation": 0.6091850117578484
+    },
+    "python_vs_truth": {
+      "relative_rms": 0.39016234383035847,
+      "mean_ratio": 0.935087202947629,
+      "correlation": 0.713045436791411
+    },
+    "web_bead_depths": [
+      0.8021680629830024,
+      0.8822688247519637
+    ],
+    "web_image_depths": [
+      0.7897717494812126,
+      0.8442775182391855
+    ],
+    "python_bead_depths": [
+      0.7136702140393568,
+      0.790073769672406
+    ]
+  },
+  "cases": [
+    {
+      "seed": 19,
+      "true_beads": 1600,
+      "common_beads": 1027,
+      "near_focus_bead_bursts": 14032,
+      "paired_exposures": 84192,
+      "web": {
+        "matched": 1190,
+        "candidates": 2306,
+        "recall": 0.74375,
+        "precision": 0.5160450997398092
+      },
+      "python": {
+        "matched": 1381,
+        "candidates": 1848,
+        "recall": 0.863125,
+        "precision": 0.7472943722943723
+      },
+      "web_vs_python": {
+        "relative_rms": 0.6013732235770722,
+        "mean_ratio": 0.5987595210466334,
+        "correlation": 0.4842388140862864
+      },
+      "web_vs_truth": {
+        "relative_rms": 0.586697547514747,
+        "mean_ratio": 0.5716227302559115,
+        "correlation": 0.5118303601169698
+      },
+      "python_vs_truth": {
+        "relative_rms": 0.401834899053676,
+        "mean_ratio": 0.9546783143535043,
+        "correlation": 0.7006345830446968
+      },
+      "web_bead_depths": [
+        0.7895821562000568,
+        0.8574033751450735
+      ],
+      "web_image_depths": [
+        0.7896730210697614,
+        0.8443382671240862
+      ],
+      "python_bead_depths": [
+        0.7136702140393568,
+        0.790073769672406
+      ],
+      "stages": {
+        "seed": 19,
+        "movie_sha256": "a02bbd32b4c067ad5ef4b2a1976553bf2a33e104461cc3922c4d9beb437afdca",
+        "bursts": [
+          34,
+          65,
+          96
+        ],
+        "candidate_count": 1848,
+        "cuda": "NVIDIA GeForce RTX 4060 Laptop GPU",
+        "webgpu": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": "",
+          "isFallback": false,
+          "maxStorageBufferBindingSize": 2147483644,
+          "maxBufferSize": 2147483648,
+          "maxComputeWorkgroupStorageSize": 32768
+        },
+        "tests": {
+          "scan_schedule_indices": {
+            "error": 0.0,
+            "limit": 0,
+            "passed": true
+          },
+          "scan_focus_coordinates_um": {
+            "error": 0.0,
+            "limit": 1e-06,
+            "passed": true
+          },
+          "tiff_decoding_max_count_error": {
+            "error": 0.0,
+            "limit": 0,
+            "passed": true
+          },
+          "burst_means_relative_l2": {
+            "error": 4.7653391948604015e-08,
+            "limit": 1e-06,
+            "passed": true
+          },
+          "point_psf_relative_l2": {
+            "error": 1.1531679227430602e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "six_node_bead_psf_relative_l2": {
+            "error": 1.1349096806774854e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "shared_bank_camera_relative_l2": {
+            "error": 7.15183378968572e-07,
+            "limit": 1e-05,
+            "passed": true
+          },
+          "gradient_x_interior": {
+            "error": 1.7050027516581415e-05,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_x_including_knots": {
+            "error": 4.0895325121936555e-05,
+            "limit": 0.003,
+            "passed": true
+          },
+          "fisher_x": {
+            "error": 1.1527597915143395e-05,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_y_interior": {
+            "error": 1.5463581558803848e-05,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_y_including_knots": {
+            "error": 1.5584226228201237e-05,
+            "limit": 0.003,
+            "passed": true
+          },
+          "fisher_y": {
+            "error": 1.1861451610741583e-05,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_z_interior": {
+            "error": 1.1835723617150776e-05,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_z_including_knots": {
+            "error": 1.1835723617150776e-05,
+            "limit": 0.003,
+            "passed": true
+          },
+          "fisher_z": {
+            "error": 4.9205760937438766e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_photons": {
+            "error": 3.382675837188631e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "fisher_photons": {
+            "error": 1.7685733030235254e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "pupil_derivative_noll_5": {
+            "error": 1.807014877077653e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_6": {
+            "error": 1.4305013131495568e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_7": {
+            "error": 1.1505095456244508e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_8": {
+            "error": 1.2245090449563758e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_9": {
+            "error": 1.727269476378725e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_10": {
+            "error": 1.5405954861270133e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_11": {
+            "error": 1.2462416096420594e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "unclipped_damped_pupil_step_relative_l2": {
+            "error": 7.5994340751904804e-06,
+            "limit": 0.002,
+            "passed": true
+          },
+          "dog_candidate_symmetric_difference": {
+            "error": 0.0,
+            "limit": 0,
+            "passed": true
+          },
+          "carrier_0_max_cycles_um": {
+            "error": 7.136357719872422e-05,
+            "limit": 0.015,
+            "passed": true
+          },
+          "phase_0_rad": {
+            "error": 0.0009677738550896153,
+            "limit": 0.15,
+            "passed": true
+          },
+          "bead_depth_0": {
+            "error": 1.6086846208462902e-06,
+            "limit": 0.002,
+            "passed": true
+          },
+          "image_depth_0": {
+            "error": 4.440892098500626e-16,
+            "limit": 1e-07,
+            "passed": true
+          },
+          "carrier_1_max_cycles_um": {
+            "error": 1.592524994131761e-05,
+            "limit": 0.015,
+            "passed": true
+          },
+          "phase_1_rad": {
+            "error": 0.00029942509517078,
+            "limit": 0.15,
+            "passed": true
+          },
+          "bead_depth_1": {
+            "error": 7.901769142337756e-07,
+            "limit": 0.002,
+            "passed": true
+          },
+          "image_depth_1": {
+            "error": 7.771561172376096e-16,
+            "limit": 1e-07,
+            "passed": true
+          },
+          "intensity_ratio": {
+            "error": 2.071045512863634e-08,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "photometry_same_system_near_focus_relative_l2": {
+            "error": 4.19184743457719e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "native_camera_relative_l2": {
+            "error": 0.00019968388230522615,
+            "limit": 0.002,
+            "passed": true
+          },
+          "native_near_focus_photometry_relative_l2": {
+            "error": 0.0025967096866749903,
+            "limit": 0.012,
+            "passed": true
+          },
+          "edge_image_at_-13_um": {
+            "error": 0.0,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_-12.85_um": {
+            "error": 7.781680206625523e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_-12.8_um": {
+            "error": 2.225590914008273e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_0_um": {
+            "error": 4.148855401074415e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_12.7_um": {
+            "error": 1.3055371146453493e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_12.75_um": {
+            "error": 3.069483298386977e-05,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_12.85_um": {
+            "error": 0.0,
+            "limit": 0.0001,
+            "passed": true
+          }
+        },
+        "algorithm_differences": {
+          "midpoint_vs_exact_pixel_integration_relative_l2": 0.005797656796104122,
+          "six_nodes_vs_analytic_sphere_relative_l2": 0.006033816320832587,
+          "native_fft_vs_native_direct_at_same_drift": 0.0017092790132785494,
+          "native_crop_only_vs_full_relative_l2": 0.0,
+          "native_crop_after_fitting_scalar_background_relative_l2": 0.0,
+          "shared_bank_vs_cropped_native_relative_l2": 0.00019963474156478806,
+          "production_direct_camera_render_relative_l2": 0.00019968388230522615,
+          "former_2_5um_window_vs_all_beads_photometry_relative_l2": 0.012302017049346027,
+          "production_photometry_near_focus_relative_l2": 0.0025967096866749903,
+          "sideband_proposals_given_shared_geometry": 1570,
+          "prominent_seeds": 386,
+          "dog_seeds": 642,
+          "initial_pupil_web_waves": [
+            0.03318398519865542,
+            0.1079766009864142,
+            0.07751978971262705,
+            -0.020728155712840857,
+            -0.015958156590556567,
+            -0.004502721810213576,
+            0.048721526462503155
+          ],
+          "initial_pupil_python_waves": [
+            0.017872733995318413,
+            0.06772637367248535,
+            0.004661622457206249,
+            -0.037887249141931534,
+            0.004941417835652828,
+            -0.028059987351298332,
+            -0.012576171196997166
+          ],
+          "initial_pupil_rms_difference_waves": 0.041758501178437775,
+          "web_reference_drift_rms_nm": [
+            6.078858821020645,
+            3.4261313239858944,
+            23.93384095721851
+          ],
+          "python_zero_initial_drift_rms_nm": [
+            170.04251393711527,
+            119.80105020077485,
+            350.58949218142243
+          ]
+        }
+      },
+      "independent_fit_adapters": {
+        "browser": "AMD Radeon 780M",
+        "python": "NVIDIA GeForce RTX 4060 Laptop GPU"
+      }
+    },
+    {
+      "seed": 42,
+      "true_beads": 1600,
+      "common_beads": 1009,
+      "near_focus_bead_bursts": 14301,
+      "paired_exposures": 85806,
+      "web": {
+        "matched": 1257,
+        "candidates": 2183,
+        "recall": 0.785625,
+        "precision": 0.57581310123683
+      },
+      "python": {
+        "matched": 1294,
+        "candidates": 1742,
+        "recall": 0.80875,
+        "precision": 0.7428243398392652
+      },
+      "web_vs_python": {
+        "relative_rms": 0.5840650654330826,
+        "mean_ratio": 0.6426386362050667,
+        "correlation": 0.48009971871830753
+      },
+      "web_vs_truth": {
+        "relative_rms": 0.5581246233256524,
+        "mean_ratio": 0.633111220089356,
+        "correlation": 0.5319544178717771
+      },
+      "python_vs_truth": {
+        "relative_rms": 0.4110299280610018,
+        "mean_ratio": 0.9851745357671422,
+        "correlation": 0.6770940935843854
+      },
+      "web_bead_depths": [
+        0.7804289988722366,
+        0.852305961852585
+      ],
+      "web_image_depths": [
+        0.7527597053421116,
+        0.8428179385347739
+      ],
+      "python_bead_depths": [
+        0.6810127254099311,
+        0.7583911876480239
+      ],
+      "stages": {
+        "seed": 42,
+        "movie_sha256": "e772edf2c2ffa142c23f28987f6a2d6abadc585407a026b8dfc5c5a5f7e0edb6",
+        "bursts": [
+          34,
+          65,
+          96
+        ],
+        "candidate_count": 1742,
+        "cuda": "NVIDIA GeForce RTX 4060 Laptop GPU",
+        "webgpu": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": "",
+          "isFallback": false,
+          "maxStorageBufferBindingSize": 2147483644,
+          "maxBufferSize": 2147483648,
+          "maxComputeWorkgroupStorageSize": 32768
+        },
+        "tests": {
+          "scan_schedule_indices": {
+            "error": 0.0,
+            "limit": 0,
+            "passed": true
+          },
+          "scan_focus_coordinates_um": {
+            "error": 0.0,
+            "limit": 1e-06,
+            "passed": true
+          },
+          "tiff_decoding_max_count_error": {
+            "error": 0.0,
+            "limit": 0,
+            "passed": true
+          },
+          "burst_means_relative_l2": {
+            "error": 4.779364346870348e-08,
+            "limit": 1e-06,
+            "passed": true
+          },
+          "point_psf_relative_l2": {
+            "error": 1.1465971982756715e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "six_node_bead_psf_relative_l2": {
+            "error": 1.131741315678314e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "shared_bank_camera_relative_l2": {
+            "error": 6.831511370876834e-07,
+            "limit": 1e-05,
+            "passed": true
+          },
+          "gradient_x_interior": {
+            "error": 9.240823333790075e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_x_including_knots": {
+            "error": 2.2354739665706193e-05,
+            "limit": 0.003,
+            "passed": true
+          },
+          "fisher_x": {
+            "error": 9.017593371557795e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_y_interior": {
+            "error": 1.2866746276606875e-05,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_y_including_knots": {
+            "error": 1.2866746276606875e-05,
+            "limit": 0.003,
+            "passed": true
+          },
+          "fisher_y": {
+            "error": 8.316886762457231e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_z_interior": {
+            "error": 7.4015937337283785e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_z_including_knots": {
+            "error": 7.4015937337283785e-06,
+            "limit": 0.003,
+            "passed": true
+          },
+          "fisher_z": {
+            "error": 8.10424149740832e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "gradient_photons": {
+            "error": 2.185413889535883e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "fisher_photons": {
+            "error": 1.4980507002718283e-06,
+            "limit": 0.0002,
+            "passed": true
+          },
+          "pupil_derivative_noll_5": {
+            "error": 1.7045195884449537e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_6": {
+            "error": 1.429456074449326e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_7": {
+            "error": 1.1828560107050871e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_8": {
+            "error": 1.1625523549671374e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_9": {
+            "error": 1.688919504321137e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_10": {
+            "error": 1.6555776826849442e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "pupil_derivative_noll_11": {
+            "error": 1.3152228393811686e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "unclipped_damped_pupil_step_relative_l2": {
+            "error": 7.2838422874581426e-06,
+            "limit": 0.002,
+            "passed": true
+          },
+          "dog_candidate_symmetric_difference": {
+            "error": 0.0,
+            "limit": 0,
+            "passed": true
+          },
+          "carrier_0_max_cycles_um": {
+            "error": 4.60542880174053e-05,
+            "limit": 0.015,
+            "passed": true
+          },
+          "phase_0_rad": {
+            "error": 0.00019625548623114497,
+            "limit": 0.15,
+            "passed": true
+          },
+          "bead_depth_0": {
+            "error": 1.1031106224024256e-06,
+            "limit": 0.002,
+            "passed": true
+          },
+          "image_depth_0": {
+            "error": 1.7763568394002505e-15,
+            "limit": 1e-07,
+            "passed": true
+          },
+          "carrier_1_max_cycles_um": {
+            "error": 2.8753763244959707e-05,
+            "limit": 0.015,
+            "passed": true
+          },
+          "phase_1_rad": {
+            "error": 0.0007769668073031033,
+            "limit": 0.15,
+            "passed": true
+          },
+          "bead_depth_1": {
+            "error": 8.946015067623492e-07,
+            "limit": 0.002,
+            "passed": true
+          },
+          "image_depth_1": {
+            "error": 5.551115123125783e-16,
+            "limit": 1e-07,
+            "passed": true
+          },
+          "intensity_ratio": {
+            "error": 7.323357431587851e-08,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "photometry_same_system_near_focus_relative_l2": {
+            "error": 5.7178770821416e-05,
+            "limit": 0.001,
+            "passed": true
+          },
+          "native_camera_relative_l2": {
+            "error": 0.00020040102483065796,
+            "limit": 0.002,
+            "passed": true
+          },
+          "native_near_focus_photometry_relative_l2": {
+            "error": 0.0024380641347168954,
+            "limit": 0.012,
+            "passed": true
+          },
+          "edge_image_at_-13_um": {
+            "error": 0.0,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_-12.85_um": {
+            "error": 7.805921449938298e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_-12.8_um": {
+            "error": 2.3107620532460714e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_0_um": {
+            "error": 4.99205392930774e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_12.7_um": {
+            "error": 1.4904011451671249e-06,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_12.75_um": {
+            "error": 3.071649754913176e-05,
+            "limit": 0.0001,
+            "passed": true
+          },
+          "edge_image_at_12.85_um": {
+            "error": 0.0,
+            "limit": 0.0001,
+            "passed": true
+          }
+        },
+        "algorithm_differences": {
+          "midpoint_vs_exact_pixel_integration_relative_l2": 0.0060385753230487995,
+          "six_nodes_vs_analytic_sphere_relative_l2": 0.006219845958934811,
+          "native_fft_vs_native_direct_at_same_drift": 0.0017051281509595931,
+          "native_crop_only_vs_full_relative_l2": 0.0,
+          "native_crop_after_fitting_scalar_background_relative_l2": 0.0,
+          "shared_bank_vs_cropped_native_relative_l2": 0.0002003552964971402,
+          "production_direct_camera_render_relative_l2": 0.00020040102483065796,
+          "former_2_5um_window_vs_all_beads_photometry_relative_l2": 0.013375218252357837,
+          "production_photometry_near_focus_relative_l2": 0.0024380641347168954,
+          "sideband_proposals_given_shared_geometry": 1526,
+          "prominent_seeds": 379,
+          "dog_seeds": 623,
+          "initial_pupil_web_waves": [
+            -0.004591586054697023,
+            -0.08203026043844928,
+            0.042939771916307656,
+            -0.045961250614307204,
+            0.00015389811753902422,
+            0.05492252345057561,
+            -0.0308802908603268
+          ],
+          "initial_pupil_python_waves": [
+            -0.022639373317360878,
+            -0.04423372074961662,
+            0.03239291161298752,
+            -0.0025257267989218235,
+            -0.010453973896801472,
+            0.0334799662232399,
+            0.0009577819146215916
+          ],
+          "initial_pupil_rms_difference_waves": 0.02761509710297105,
+          "web_reference_drift_rms_nm": [
+            3.9762757757885043,
+            2.0540517735681267,
+            20.507223960434196
+          ],
+          "python_zero_initial_drift_rms_nm": [
+            170.04251393711527,
+            119.80105020077485,
+            350.58949218142243
+          ]
+        }
+      },
+      "independent_fit_adapters": {
+        "browser": "NVIDIA GeForce RTX 4060 Laptop GPU",
+        "python": "NVIDIA GeForce RTX 4060 Laptop GPU"
+      }
+    }
+  ]
+}
