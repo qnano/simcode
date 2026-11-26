@@ -72,6 +72,9 @@ def calibrate_inputs(readout, base, sim):
     scene, = sim.scenes(1, seed=sim.seed + 19)
     frames = scene['frames'][:, sim.mid*6:(sim.mid + 1)*6].float()
     out, head, feat, sh = PI.a_maps(base, frames, shared=True)
+    if not hasattr(readout, 'nbg'):         # the joint intensity solve (JointLearnedNet): head / feature statistics only
+        readout.set_input_stats(head, feat)
+        return
     readout.set_input_stats(head, feat, PI.a_bg_frames(base, out) if readout.nbg else None, sh if readout.nsh else None)
 
 

@@ -204,9 +204,7 @@ def load_jsolve(weights, dev='cuda', bf16=None):
     A, _ = load_base(M['base'], dev)
     mk = dict(M['model'])
     if bf16 is not None: mk['bf16'] = bf16
-    with torch.random.fork_rng():
-        torch.manual_seed(cfg['seed'] + 1)
-        C = JL.JointLearnedNet(**mk).to(dev)
+    C = JL.JointLearnedNet(**mk).to(dev)
     C.load_state_dict(torch.load(weights, map_location=dev)); C.eval()
     jf = C.make_fitter(M['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=M.get('psf_template', 'mean'), device=dev)
     return A, C, jf, M
