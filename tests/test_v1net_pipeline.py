@@ -6,6 +6,7 @@ Needs a CUDA GPU (like the other pipeline tests); a tiny synthetic SIM movie (12
           (= the pass-1 solve) -> the four tables; the pattern pitch is recovered, the tables have the columns of the other models
   base    a V1Net without the intensity branch is refused
 Run: python tests/test_v1net_pipeline.py (or pytest tests)."""
+from contextlib import closing
 import json, os, sys, tempfile
 import numpy as np
 import pytest
@@ -95,7 +96,8 @@ def test_front_columns():
     with tempfile.TemporaryDirectory() as d:
         movie_tif(f'{d}/m.tif'); model_folder(f'{d}/model')
         front = V1Front(f'{d}/model/v1net.pt')
-        R, info = front.run_chunk(open_movie(f'{d}/m.tif'), load_calib(CALIB), 0, 24, crop=(5, 5, 110))
+        with closing(open_movie(f'{d}/m.tif')) as movie:
+            R, info = front.run_chunk(movie, load_calib(CALIB), 0, 24, crop=(5, 5, 110))
     n = len(R['x']); assert n > 0
     ref = dict(wstart=(), x=(), y=(), sx=(), sy=(), z=(), sz=(), bzx=(), bzy=(), p=(), phot=(), phot_t=(6,), I=(6,), sI=(6,), bg=(), L=(6, 6),
                C=(6, 2), out=(), tc=(), frame=(), x_det=(), y_det=())      # the columns of the pass-1 chunk files of the other models
@@ -115,10 +117,11 @@ def test_front_pass2_columns():
     pat = dict(k=np.array([[2.85, 0], [0, 2.85]]), phi=np.zeros(6), m=np.full(6, .9), logrel=np.zeros(6), dphi=np.zeros((2, 3)), knot_frames=1000.)
     with tempfile.TemporaryDirectory() as d:
         movie_tif(f'{d}/m.tif'); model_folder(f'{d}/model', pass2=True)
-        mv, cal = open_movie(f'{d}/m.tif'), load_calib(CALIB)
+        cal = load_calib(CALIB)
         f1 = V1Front(f'{d}/model/v1net.pt'); f2 = V1Front(f'{d}/model/v1net_p2.pt', pass2=True)
-        R1, _ = f1.run_chunk(mv, cal, 0, 24, crop=(5, 5, 110))
-        R2, info = f2.run_chunk(mv, cal, 0, 24, crop=(5, 5, 110), pattern=pat)
+        with closing(open_movie(f'{d}/m.tif')) as mv:
+            R1, _ = f1.run_chunk(mv, cal, 0, 24, crop=(5, 5, 110))
+            R2, info = f2.run_chunk(mv, cal, 0, 24, crop=(5, 5, 110), pattern=pat)
         with pytest.raises(ValueError): V1Front(f'{d}/model/v1net_p2.pt')          # a pass-2 model is not a pass-1 model
     assert set(R1) == set(R2) and R2['I'].shape[1] == 6
     # different networks (random weights), so only the layout is compared here; pass 2 with the pass-1 base has the same detections (test_v1net_pass2)

@@ -264,6 +264,7 @@ def calib_record(path):
 
 def movie_record(path, nframes=0, chunk=6000, chunk_list=''):
     p = os.path.abspath(os.path.expanduser(path))
+    m = None
     try:
         from simcode.io.movie import open_movie
         m = open_movie(p); nf = min(m.n, nframes) if nframes else m.n
@@ -272,6 +273,9 @@ def movie_record(path, nframes=0, chunk=6000, chunk_list=''):
                     frames_processed=int(nf), chunk=int(chunk), chunks=chunks, frame_order=FRAME_ORDER)
     except Exception as e:
         return dict(path=p, error=f'{type(e).__name__}: {e}')
+    finally:
+        if hasattr(m, 'close'):
+            m.close()
 
 
 # ---- results

@@ -169,13 +169,23 @@ def main(argv=None):
         setattr(a, k, config.resolve(getattr(a, k)))
     a.phot_scale = photon_scale(a)
     a.movie = os.path.abspath(os.path.expanduser(a.movie))
-    from simcode.processing.common import load_calib, load_pass1_rows, chunk_read_plan
-    from simcode.io.movie import open_movie, Prefetch
-    from simcode.io.work import Units, atomic_json, atomic_torch_save
+    from simcode.io.movie import open_movie
     os.makedirs(a.out, exist_ok=True)
+    movie = open_movie(a.movie)
+    try:
+        with open(f'{a.out}/log.txt', 'a') as log:
+            _run_stages(a, movie, log)
+    finally:
+        if hasattr(movie, 'close'):
+            movie.close()
+
+
+def _run_stages(a, movie, log):
+    from simcode.processing.common import load_calib, load_pass1_rows, chunk_read_plan
+    from simcode.io.movie import Prefetch
+    from simcode.io.work import Units, atomic_json, atomic_torch_save
     rt_path = f'{a.out}/runtime.json'
     RT = json.load(open(rt_path)) if os.path.exists(rt_path) else {}
-    log = open(f'{a.out}/log.txt', 'a')
     def say(*s):
         msg = ' '.join(str(v) for v in s); print(msg, flush=True); log.write(msg + '\n'); log.flush()
     units = lambda stage: Units(a.out, stage, claim=a.claim, redo=a.redo, min_free_gb=a.min_free_gb, log=say)
@@ -184,7 +194,6 @@ def main(argv=None):
         another worker's partial view)"""
         if U is not None: RT.setdefault(stage, {}).update({str(k): v for k, v in U.records(chunks).items()})
         atomic_json(rt_path, RT, indent=1)
-    movie = open_movie(a.movie)
     if a.crop: crop = tuple(int(v) for v in a.crop.split(','))
     elif glob.glob(f'{a.out}/pass1_*.npz'):
         from simcode.table import run_crop

@@ -25,12 +25,14 @@ DR = '/nonexistent/data_root'           # --data-root of the CPU tests (the movi
 
 def _settings(argv):
     a, N, cal = RUN.resolve(RUN.build_parser(), argv); a.model_name = N['name']
-    return RUN.settings_of(a, cal)
+    settings = RUN.settings_of(a, cal)
+    # Windows accepts both separators in an absolute path, including paths from a Linux record.
+    return {k: os.path.normpath(v) if isinstance(v, str) and os.path.isabs(v) else v for k, v in settings.items()}
 
 
 def test_settings_roundtrip():
     S = _settings(['--dataset', '1809_2', '--data-root', DR, '--out', 'x', '--nframes', '12000'])
-    assert S['movie'] == os.path.join(DR, RUN.PROD['datasets']['1809_2']['movie'])                # the dataset's movie under --data-root
+    assert S['movie'] == os.path.abspath(os.path.join(DR, RUN.PROD['datasets']['1809_2']['movie']))                # the dataset's movie under --data-root
     try: _settings(['--dataset', '1809_2', '--out', 'x']); raise AssertionError('--dataset needs --data-root')
     except SystemExit: pass
     assert not set(S) & {'sigma_max', 'subset', 'format', 'prefetch', 'u_max', 'strict_q'} and os.path.isabs(S['detector']) and os.path.isabs(S['cal'])
