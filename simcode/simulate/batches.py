@@ -51,7 +51,7 @@ network is trained over the brightness-noise range measured on the data (the pas
 """
 import math
 import torch
-from simcode.simulate.acquisition import AcquisitionSim, lu
+from simcode.simulate.acquisition import AcquisitionSim, lu, WIDE
 from simcode.pattern import illumination as IL
 
 dev = 'cuda'
@@ -97,7 +97,12 @@ def z_target_px(z_um, sim):
 
 
 class TrainingBatches:
-    def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None, photon_scale=1., bright_tail=True, bgr=None):
+    def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None, photon_scale=1., bright_tail=True, bgr=None,
+                 preset=None):
+        # preset (2026-11-26): None = the two presets, one drawn per batch (unchanged); 'wide' = ONE regime: every FOV draws its own
+        # pattern / background / emitter-variation settings from ranges covering both presets (acquisition.WIDE; emitter_batch only)
+        if preset not in (None, 'wide'): raise ValueError(f"preset {preset!r}: None (the two presets) or 'wide'")
+        self.preset = preset
         self.bgr = None if bgr is None else tuple(float(v) for v in bgr)     # scene background range (e-/px/frame), None: the method default (1, 30)
         if self.bgr is not None and not (0 < self.bgr[0] <= self.bgr[1]): raise ValueError('bgr must be 0 < lo <= hi')
         self.photon_scale = float(photon_scale)
@@ -113,11 +118,17 @@ class TrainingBatches:
             for c in self.calibs:
                 d_ = {p: AcquisitionSim(p, H, W, T, seed=seed, calib=c, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF) for p in ('0.5nM', '2.5nM')}
                 d_['2.5nM'].sim = d_['0.5nM'].sim; d_['2.5nM'].psfs = d_['0.5nM'].psfs
+                if preset == 'wide':
+                    d_['wide'] = AcquisitionSim('wide', H, W, T, seed=seed, calib=c, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF)
+                    d_['wide'].sim = d_['0.5nM'].sim; d_['wide'].psfs = d_['0.5nM'].psfs
                 self.rsm.append(d_)
             torch.cuda.empty_cache()
             self.rs = self.rsm[0]; self.ci = 0
         else:
             self.rs = {p: AcquisitionSim(p, H, W, T, seed=seed, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF) for p in ('0.5nM', '2.5nM')}
+            if preset == 'wide':
+                self.rs['wide'] = AcquisitionSim('wide', H, W, T, seed=seed, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF)
+                self.rs['wide'].sim = self.rs['0.5nM'].sim; self.rs['wide'].psfs = self.rs['0.5nM'].psfs
         self.H, self.W, self.T = H, W, T
         self.p_std = p_std
         if p_std is not None:      # pass-2 setup (illumination_batch)
@@ -170,6 +181,9 @@ class TrainingBatches:
         # fully-on window photons (x the TIRF factor) after the paper draw
         # med_photons: per-FOV median range (default = photons); em_photons: per-emitter draw range (default = photons)
         # (the defaults reproduce the earlier fixed-range batches exactly)
+        if self.preset == 'wide':
+            if preset not in (None, 'wide'): raise ValueError("TrainingBatches(preset='wide'): no per-batch preset (mix_presets)")
+            return self._emitter_batch_wide(nb, dens, photons, pair_frac, bgr, pair_curr, med_photons, em_photons, paper, tau_r, bright_tail)
         pre = preset if preset is not None else ('0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM')
         rs = self.pick(pre)
         g = lambda *s: torch.rand(*s, device=dev)
@@ -203,9 +217,49 @@ class TrainingBatches:
         return o
 
 
+    def _emitter_batch_wide(self, nb, dens, photons, pair_frac, bgr, pair_curr, med_photons, em_photons, paper, tau_r, bright_tail):
+        """emitter_batch of the 'wide' preset: the same recipe, with every setting that differs between the presets or is drawn once
+        per batch there drawn per FOV: acquisition.WIDE (AcquisitionSim.wide_draw), depth U(0.5, 1.0) (+ 0.03 for angle 1), background
+        mode flat / struct / fluct (20 / 30 / 50 %), fluctuation amplitude 1.5 U(0, 1) sqrt(b0 / 11.7), paper photon median
+        log-uniform WIDE_PAPER_MED (the presets' 450 / 800)"""
+        rs = self.pick('wide')
+        g = lambda *s: torch.rand(*s, device=dev)
+        save = dict(rs.p)
+        over = rs.wide_draw(nb)
+        if self.bnoise is not None: over.pop('ang_sd')       # the measured brightness noise sets ang_sd (module doc)
+        dep = 0.5 + 0.5 * g(nb)
+        over['depth'] = (dep, (dep + 0.03).clamp(max=1.0))
+        rs.p.update(over)
+        try:
+            d = lu(*dens, nb); tau = lu(*tau_r, nb)
+            med = lu(*(med_photons or photons), nb)
+            em = rs.emitters(nb, dens=d, tau=tau, bright=med, pair_frac=pair_frac, pair_curr=pair_curr)
+            N = len(em['fov'])
+            per_em = (g(nb) < 0.5)[em['fov']]
+            b_em = lu(*(em_photons or photons), N) * rs.tirf_factor(em['z'])
+            em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
+            if paper:
+                em['bright'] = paper_bright('wide', nb, em['fov'], em['z'], rs, med0=lu(*WIDE_PAPER_MED, nb))
+            if self.bright_tail and bright_tail is not None and bright_tail[0] > 0:
+                sel = torch.rand(N, device=dev) < bright_tail[0]
+                bt = lu(bright_tail[1], bright_tail[2], N) / 6.0 * rs.tirf_factor(em['z'])
+                em['bright'] = torch.where(sel, bt, em['bright'])
+            u = g(nb)
+            mode = (u >= 0.2).long() + (u >= 0.5).long()         # 0 flat, 1 struct, 2 fluct (the per-batch split of emitter_batch)
+            b0 = lu(*(bgr or self.bgr or BGR), nb)
+            sdf = 0.4 * g(nb)
+            o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0, fluct=1.5 * g(nb) * (b0 / 11.7).sqrt())
+        finally:
+            rs.p.clear(); rs.p.update(save)
+        o['preset'] = 'wide'; o['bgmode'] = 'per-FOV'; o['bgmode_fov'] = mode
+        o['wide'] = {k: v for k, v in over.items() if torch.is_tensor(v)}
+        if self.calibs: o['calib_i'] = self.ci
+        return o
+
     def detector_batch(self, nb, dens=(0.0005, 0.04), photons=(40.0, 6000.0), med_photons=(40.0, 2500.0), em_photons=None,
                        pair_frac=0.25, pair_sep=(0.3, 3.0), bgr=None):
         """detector batches of pass 1 (module doc)"""
+        if self.preset == 'wide': raise ValueError("preset 'wide': emitter_batch only")
         pre = '0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM'
         rs = self.pick(pre)
         g = lambda *s: torch.rand(*s, device=dev)
@@ -236,6 +290,7 @@ class TrainingBatches:
                            photons=(40.0, 6000.0), det_em=(40.0, 2500.0), step_sd=(0.07, 0.25), pert_model='v1'):
         """batches of the pass-2 networks with the pattern estimate (module doc); needs the pass-2 setup (p_std)"""
         if self.p_std is None: raise ValueError('illumination_batch needs TrainingBatches(..., p_std=<share>) (the pass-2 setup)')
+        if self.preset == 'wide': raise ValueError("preset 'wide': emitter_batch only")
         if self.bnoise is not None: step_sd = (0.0, 0.0)      # the measured brightness noise (module doc): no step_sd draw
         pre = '0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM'
         rs = self.pick(pre)
@@ -274,6 +329,7 @@ class TrainingBatches:
         return o
 
 
+WIDE_PAPER_MED = (450.0, 800.0)        # 'wide' preset: per-FOV paper median, log-uniform over the two presets' values
 PAPER_MED = {'0.5nM': 450.0, '2.5nM': 800.0}     # window photons (6 frames, fully on), SIMCODE paper data p50 ~ 640 / 940
 PAPER_SD, PAPER_CLIP = 0.55, (80.0, 5000.0)
 

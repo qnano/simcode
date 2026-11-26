@@ -27,7 +27,8 @@ editing it. Everything is taken from existing calibration / summary files only (
             (log-sd 0.18), per-emitter per-step factor (sd 0.05), per-frame multiplicative jitter (sd 0.03);
             geometry: uniform or microtubule-like smooth filaments (fraction per preset)
 Ground truth gt['phot'] [N,T] = the actual per-frame photons (all factors included).
-Presets: '0.5nM' (0.5 nM / 1809_2-like, low density), '2.5nM' (2.5 nM movie-2-like).
+Presets: '0.5nM' (0.5 nM / 1809_2-like, low density), '2.5nM' (2.5 nM movie-2-like); 'wide' (2026-11-26, opt-in): per-FOV draws
+covering both (WIDE, AcquisitionSim.wide_draw).
 Iteration 27 (critic review 26): fine static bg scaled to the measured high-pass sd, PSF rendered on 41 x 41, filament
 density per area, frame_sd 0.10, halo jitter (0-5 % in a sigma-4 px component), fluct amplitude reduced (x0.15 / x0.35 of
 the measured upper estimate: at full amplitude the pf front-end found 36-44 % false positives and 2-3x the real
@@ -65,6 +66,14 @@ PRESETS = {
                   bg=10.8, bg_sd=3.0, bg_hp=0.45, bg_ang=(1.09, 0.91), fluct=0.35, dens=0.024, tau=65.0, bright=185.0, bright_sd=0.35,
                   z_med=0.055, z_sd=0.40, struct_frac=0.85, ang_sd=0.2, step_sd=0.07, frame_sd=0.10, halo=0.05),
 }
+# 'wide' preset (2026-11-26; opt-in, TrainingBatches(preset='wide') / live args key "preset": "wide"): ONE training regime instead of
+# the two presets above. Every FOV of a batch draws its own value of each setting in which the two presets differ, uniformly from
+# a range that covers both (k: a convex mix of the two measured pattern wave vectors; per-angle pairs (relint, bg_ang) as (a, 2 - a)).
+# The other settings are the presets' common values (PRESETS['0.5nM'], identical in both: frame_sd, step_sd, halo, tau, calib; the
+# camera map, heights and TIRF factor come from the calibration when it has them). AcquisitionSim.wide_draw; applied by
+# TrainingBatches.emitter_batch (which also draws the depth, background mode, fluctuation amplitude and paper photon median per FOV).
+WIDE = dict(k_mix=(0.0, 1.0), spacing=(2.088, 2.118), depth_sd=(0.015, 0.03), relint0=(0.90, 1.10), angle_ratio=(0.96, 1.10),
+            step_rel_sd=(0.02, 0.03), bg_ang0=(0.91, 1.09), ang_sd=(0.14, 0.20), struct_frac=(0.50, 0.85))
 PX_NM = 108.33
 # Generic illumination-pattern draw of the pass-2 training (simulate/batches.TrainingBatches; AcquisitionSim._generic, AcquisitionSim.p_std): ranges of pitch (px),
 # orientations (deg from +x), angle separation (deg), frame -> slot order probabilities (cycle, perm, inter), per-angle depth,
@@ -176,7 +185,7 @@ def interp1(u, P, Z):
 
 class AcquisitionSim:
     def __init__(self, preset='0.5nM', H=64, W=64, T=6, npsf=4, psf_jitter=True, seed=0, psf_roi=41, zmax=0.2, **over):
-        self.p = dict(PRESETS[preset], **over); self.preset = preset
+        self.p = dict(PRESETS['0.5nM' if preset == 'wide' else preset], **over); self.preset = preset
         # emitter heights from the calibration (2026-11-15): a calibration with fitted spot heights (emitter_z_quantiles_um) sets
         # the height distribution (height_quantiles / draw_z) and widens the render range to it; None = the presets' TIRF draw
         from simcode.simulate.simulator import Simulator
@@ -226,6 +235,16 @@ class AcquisitionSim:
                 w = 1.0 + self.p.get('psf_wr', 0.06) * (float(u[0]) - 0.5); fs = (float(u[1]) - 0.5) * self.p.get('psf_fr', 0.03)
                 zd = (torch.randn(nz, generator=g) * self.p.get('psf_zs', 0.008)).to(dev)
                 self.psfs.append(build_psf(self.sim, w, zd, fs))
+
+    def wide_draw(self, nb):
+        """per-FOV settings of the 'wide' preset (WIDE) -> overrides of self.p (tensors [nb, ...]) for one batch"""
+        u = lambda r, *s: r[0] + (r[1] - r[0]) * torch.rand(*s, device=dev)
+        k05, k25 = (torch.tensor(PRESETS[q]['k'], device=dev) for q in ('0.5nM', '2.5nM'))
+        a = u(WIDE['k_mix'], nb)[:, None, None]
+        r0 = u(WIDE['relint0'], nb); b0 = u(WIDE['bg_ang0'], nb)
+        return dict(k=k05 + (k25 - k05) * a, spacing=u(WIDE['spacing'], nb, 2, 1), depth_sd=u(WIDE['depth_sd'], nb, 1),
+                    relint=torch.stack([r0, 2 - r0], 1), angle_ratio=WIDE['angle_ratio'], step_rel_sd=u(WIDE['step_rel_sd'], nb, 1),
+                    bg_ang=torch.stack([b0, 2 - b0], 1), ang_sd=u(WIDE['ang_sd'], nb), struct_frac=u(WIDE['struct_frac'], nb))
 
     # ----------------------------------------------------------------------------------------------- emitters
     def emitters(self, nb, dens=None, tau=None, struct_frac=None, bright=None, margin=6, pair_frac=0.0,
@@ -447,16 +466,21 @@ class AcquisitionSim:
     def pattern(self, nb, exact_est=False):
         p = self.p; T = self.T; H, W = self.H, self.W
         g = lambda *s: torch.rand(*s, device=dev)
-        k0 = torch.tensor(p['k'], device=dev)
+        # per-FOV tensors ('wide' preset, wide_draw): k [nb, 2, 2], spacing [nb, 2, 1], depth ([nb], [nb]), depth_sd / step_rel_sd [nb, 1], relint [nb, 2]
+        k0 = p['k'] if torch.is_tensor(p['k']) else torch.tensor(p['k'], device=dev)
         rot = (g(nb, 2) - 0.5) * 2 * math.radians(0.05); sc = 1 + (g(nb, 2) - 0.5) * 2e-3
-        k = torch.stack([k0[:, 0] * torch.cos(rot) - k0[:, 1] * torch.sin(rot),
-                         k0[:, 0] * torch.sin(rot) + k0[:, 1] * torch.cos(rot)], -1) * sc[..., None]   # [nb,2,2]
-        sp = p['spacing'][0] + (p['spacing'][1] - p['spacing'][0]) * g(nb, 2, 1)
+        k = torch.stack([k0[..., 0] * torch.cos(rot) - k0[..., 1] * torch.sin(rot),
+                         k0[..., 0] * torch.sin(rot) + k0[..., 1] * torch.cos(rot)], -1) * sc[..., None]   # [nb,2,2]
+        sp = p['spacing'] if torch.is_tensor(p['spacing']) else p['spacing'][0] + (p['spacing'][1] - p['spacing'][0]) * g(nb, 2, 1)
         phi = (g(nb, 2, 1) * 2 * math.pi + torch.arange(3, device=dev) * sp).reshape(nb, 6)
-        dm = torch.tensor([p['depth'][0]] * 3 + [p['depth'][1]] * 3, device=dev)
+        if torch.is_tensor(p['depth'][0]):
+            dm = torch.stack([p['depth'][0]] * 3 + [p['depth'][1]] * 3, 1)
+        else:
+            dm = torch.tensor([p['depth'][0]] * 3 + [p['depth'][1]] * 3, device=dev)
         m = (dm + torch.randn(nb, 1, device=dev) * p['depth_sd'] + torch.randn(nb, 6, device=dev) * 0.005).clamp(0, 1)
         ar = p['angle_ratio'][0] + (p['angle_ratio'][1] - p['angle_ratio'][0]) * g(nb)        # angle 0 / angle 1
-        base = torch.tensor([p['relint'][0]] * 3 + [p['relint'][1]] * 3, device=dev)
+        base = (p['relint'][:, [0, 0, 0, 1, 1, 1]] if torch.is_tensor(p['relint'])
+                else torch.tensor([p['relint'][0]] * 3 + [p['relint'][1]] * 3, device=dev))
         rel = base * torch.cat([ar.sqrt()[:, None].expand(nb, 3), ar.rsqrt()[:, None].expand(nb, 3)], 1)
         rel = rel * (1 + torch.randn(nb, 6, device=dev) * p['step_rel_sd'])
         rel = rel / rel.mean(1, keepdim=True)
@@ -513,7 +537,10 @@ class AcquisitionSim:
         return self._env_raw(x, y) / torch.exp(torch.log(self._env_grid()).mean())
 
     def background(self, nb, steps, bg=None, bg_sd=None, fluct=None, mode='struct', bg_hp=None):
+        """mode 'flat' | 'struct' | 'fluct', or a per-FOV tensor [nb] of codes 0 / 1 / 2 (the same three modes; 'wide' preset)"""
         p = self.p; H, W, T = self.H, self.W, self.T
+        codes = mode if torch.is_tensor(mode) else None
+        if codes is not None: mode = 'mixed'
         b0 = torch.as_tensor(p['bg'] if bg is None else bg, device=dev, dtype=torch.float32).expand(nb).reshape(nb, 1, 1)
         sd = p['bg_sd'] if bg_sd is None else bg_sd
         if torch.is_tensor(sd): sd = sd.reshape(nb, 1, 1)
@@ -531,11 +558,18 @@ class AcquisitionSim:
                 yy, xx = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32) + 0.5, torch.arange(W, device=dev, dtype=torch.float32) + 0.5, indexing='ij')
                 En = self._env_raw(xx, yy) / self._env_grid().mean()
                 st = st * (1 - p['env_bg'] + p['env_bg'] * En)
-        af = torch.tensor(p['bg_ang'], device=dev)[steps // 3] * (1 + 0.01 * torch.randn(nb, T, device=dev))
+            if codes is not None:
+                st = torch.where((codes == 0)[:, None, None], b0.expand(nb, H, W), st)
+        if torch.is_tensor(p['bg_ang']):      # per-FOV per-angle factors [nb, 2] ('wide' preset)
+            af = p['bg_ang'].gather(1, steps // 3) * (1 + 0.01 * torch.randn(nb, T, device=dev))
+        else:
+            af = torch.tensor(p['bg_ang'], device=dev)[steps // 3] * (1 + 0.01 * torch.randn(nb, T, device=dev))
         stat = st[:, None] * af[..., None, None]
         if mode in ('flat', 'struct'):
             return stat, stat
         fl = torch.as_tensor(fl, device=dev, dtype=torch.float32).expand(nb).reshape(nb, 1, 1, 1)
+        if codes is not None:
+            fl = fl * (codes == 2).float().reshape(nb, 1, 1, 1)
         gl = torch.zeros(nb, T, device=dev); F = torch.zeros(nb, T, H, W, device=dev)
         a1, a2 = 0.4, 0.5
         gl[:, 0] = torch.randn(nb, device=dev); F[:, 0] = smooth_field(nb, H, W, 4.3)
@@ -595,7 +629,8 @@ class AcquisitionSim:
         mult = torch.ones(N, T, device=dev)
         if emitter_var and N:
             ang = (steps // 3)[fov]
-            ea = torch.exp(p['ang_sd'] * torch.randn(N, 2, device=dev)); ea = ea / ea.mean(1, keepdim=True)
+            asd = p['ang_sd'][fov][:, None] if torch.is_tensor(p['ang_sd']) else p['ang_sd']      # per FOV ('wide' preset) or scalar
+            ea = torch.exp(asd * torch.randn(N, 2, device=dev)); ea = ea / ea.mean(1, keepdim=True)
             es = 1 + p['step_sd'] * torch.randn(N, 6, device=dev)
             mult = ea.gather(1, ang) * es.gather(1, steps[fov]) * (1 + p['frame_sd'] * torch.randn(N, T, device=dev))
             mult = mult.clamp(min=0.2)

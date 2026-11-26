@@ -145,7 +145,7 @@ class SimLive(Live):
         self.gen = TrainingBatches(side, side, self.WINDOW*self.NWIN, seed=int(a.get('seed', 0)), bgr=bgr,
                                    calib=[config.resolve(c) for c in str(calib).split(',')],
                                    bnoise=parse_bnoise(a.get('bnoise', '')), photon_scale=float(a.get('photon_scale', 1.)),
-                                   bright_tail=not a.get('no_bright_tail', False))
+                                   bright_tail=not a.get('no_bright_tail', False), preset=a.get('preset'))
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=0, no_illum=0,
                             med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
                             pert_model='v1', bnoise=a.get('bnoise', ''))

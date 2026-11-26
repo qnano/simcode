@@ -4,6 +4,8 @@ The scene is exactly examples.baselines.decode_replay.SimLive's (simcode.simulat
 the stage's stored args.json: v4 per-axis PSF with heights 0..0.7 um, photon_scale 0.8, bgr 0.5-4 / frame, dens 0.0025-0.2, 6 pattern frames
 per window with the DMD modulation): 3 windows are simulated (emitter blinking context), the CENTRE window's 6 raw frames are the input.
 Labels (SimLive.packet's rule): round(x), round(y) inside the supervised square, window photons >= min_phot (60) and >= min_on frames on.
+Live args key "preset" (2026-11-26, optional): absent = the two presets, one per batch (unchanged); "wide" = one training regime, every FOV
+drawing its own preset-dependent settings from ranges covering both (simcode.simulate.batches.TrainingBatches preset, acquisition.WIDE).
 Units: frames / photons / bg in detected photoelectrons; x, y px (pixel centre = integer), z um; N = 6-frame window sum, N_i = frame i
 (photoelectrons that frame, incl. the pattern modulation and the on/off state; gt['phot'] of the simulator), bg = the centre-window background
 map summed over the 6 frames at the emitter's pixel.
@@ -53,6 +55,7 @@ class Sim6:
         from simcode.setups.widefield import scene_source
         from simcode.simulate.batches import TrainingBatches, parse_bnoise, P_STD
         a = json.loads(Path(args_json).read_text()); L = self.live
+        if a.get('preset'): raise ValueError(f"live args preset {a['preset']!r}: not supported by the illumination (pass-2) scenes")
         side = L.size + 2*L.halo
         bgr = tuple(map(float, a['bgr'].split(','))) if a.get('bgr') else None
         gen = TrainingBatches(side, side, L.WINDOW, seed=int(a.get('seed', 0)), bgr=bgr, p_std=P_STD,
@@ -75,6 +78,8 @@ class Sim6:
 
     def mixed_scene(self, groups):
         """Draw independent background and modulation settings for each preset subgroup."""
+        if getattr(getattr(self.live, 'gen', None), 'preset', None) == 'wide':
+            raise ValueError("mix_presets with the 'wide' preset: every FOV already draws its own settings (use mix_presets 1)")
         if type(groups) is not int or not 2 <= groups <= self.batch:
             raise ValueError('mix_presets must be an integer between 2 and batch, or 1 to disable')
         scenes = []
