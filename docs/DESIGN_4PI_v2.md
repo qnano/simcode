@@ -284,3 +284,15 @@ detection network (`train6 --config det.json`, scene source `fourpi`) -> `bn_rec
 5. A per-angle (excitation-dependent) 4Pi PSF fit: supported by the code (section 3.2b), not fitted yet.
 6. Per-frame (default) vs frame-shared weights: the paired simulation decides; both are trained only if the user wants the
    ablation.
+
+## 8. Implementation status (2026-11-27, qnano1)
+
+Done (clone `run_4pi_final`): scene source `simcode/v1net/sim4pi.py` (+ train6 / bn_recal / sigma_scale switches),
+`simcode/v1net/joint_fourpi.py`, trainer `simcode/v1net/train_jsolve4pi.py`, FourPiSolve per-frame windows and per-angle LUTs,
+`processing/fourpi.py` front 'joint', tests `tests/test_fourpi_joint.py` (all pass on GPU). The v10 path is bit-identical on NPC
+file 5 (120 frames, all 33 table columns). Smoke runs: detection network, BN recalibration, z calibration, joint-solve trainer,
+and a joint front end-to-end on 120 real NPC frames with the smoke networks.
+Configs (outside git) are in `~/simcode2/out/4pi_final/runs/final/{live_4pi_wide,det,jsolve}.json`; the chain is
+`~/simcode2/out/4pi_final/chain/run_chain.sh` (training) and `npc_rerun.sh` (NPC).
+**Not yet written:** `analysis/fourpi_final/paired_sim.py` (section 5.2) and `analysis/fourpi_final/bootstrap_v5.py` (section 5.4).
+Both are needed before the NPC rerun is scored.
