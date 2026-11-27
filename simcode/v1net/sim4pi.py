@@ -1,0 +1,242 @@
+"""Live 4Pi-SIMFLUX scenes as 6-frame-window batches for the SIMCODE detection network (V1Net) and the 4Pi joint intensity solve:
+the Sim6 interface (simcode.v1net.sim6) on the full-scene multichannel simulator (simcode.simulate.multichannel.MultiChannelAcquisitionSim).
+
+Live args json (the 4Pi counterpart of the widefield live args; one wide preset, every scene draws all variations):
+  {"scene": "fourpi", "psf": <4Pi PSF json or name>, "work": <4Pi work folder with smlm/reg/reg_insitu_{MT,NPC}.json>,
+   "input": "sum" | "stacked", "min_on": 1.0,
+   "sim": {MultiChannelAcquisitionSim kwargs: n_psf, gamma_rng, reg_shift_sd, reg_lin_sd, phase_field_deg, zlut, P},
+   "sample": {sample() kwargs: dens, zr, F_med, F_sd, F_rng, p_through, bg_rng, rn, offerr}}
+Detection-network input (frames): 'sum' = the registered 4-channel sum per frame [B, 6, H, W] (the det4pi input, ChannelFront.registered_sum);
+'stacked' = the 4 registered channels per frame [B, 24, H, W] (plane t * 4 + c). The per-frame background target (bg_frames) is the
+registered true background in the same layout. Units: detected photoelectrons; x, y ch0 px of the scene (pixel centre = integer),
+z um (the 4Pi LUT's z).
+Labels (photon_label 'detected', the default): N = photons rendered into the four channel crops in the window (gt['T'] summed over
+frames and channels: the simulator's 17 x 17 render support), Ni [n, 6] per frame; 'model': N = sum_t Nt (the PSF model's photons).
+Kept: round(x), round(y) inside the supervised square, N >= label_min, on-time sum_t q >= min_on frames.
+Joint-solve helpers: native_centres (channel-crop patch centres and sub-pixel rests of detections, as ChannelFront.patches),
+bg_to_native (registered per-frame background maps -> per-channel native maps), own_images (the noiseless own image of labelled
+emitters in given native patches).
+"""
+import json
+import math
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from .model import build_targets
+from .sim6 import Sim6
+
+W = 6
+
+
+def load_args(args):
+    a = args if isinstance(args, dict) else json.loads(Path(args).read_text())
+    if a.get('scene') != 'fourpi':
+        raise ValueError(f"live args {args}: scene 'fourpi' expected")
+    return a
+
+
+def is_fourpi(args):
+    """True for a 4Pi live args json (key scene = 'fourpi')"""
+    try:
+        return json.loads(Path(args).read_text()).get('scene') == 'fourpi'
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+class Sim4Pi6:
+    T = W
+
+    def __init__(self, args_json, seed, batch=16, size=64, halo=0, device='cuda', label_min=150., photon_label='detected', **_):
+        from simcode.simulate.multichannel import MultiChannelAcquisitionSim
+        from simcode.psf import fourpi_state
+        if photon_label not in ('model', 'detected'):
+            raise ValueError(f"photon_label {photon_label!r}: 'model' or 'detected'")
+        a = load_args(args_json)
+        self.args, self.photon_label = a, photon_label
+        self.input = a.get('input', 'sum')
+        if self.input not in ('sum', 'stacked'):
+            raise ValueError(f"input {self.input!r}: 'sum' or 'stacked'")
+        self.halo, self.size, self.batch, self.seed, self.device = int(halo), int(size), int(batch), int(seed), device
+        self.min_phot = float(150. if label_min is None else label_min); self.label_min = self.min_phot
+        self.min_on = float(a.get('min_on', 1.0))
+        self.mid = 0
+        side = self.size + 2*self.halo
+        sim = dict(a.get('sim', {}))
+        for k in ('gamma_rng', 'zlut'):
+            if k in sim: sim[k] = tuple(sim[k])
+        self.sim = MultiChannelAcquisitionSim(fourpi_state(a['psf'], a.get('work')), H=side, W=side, seed=self.seed, dev=device,
+                                              work=a['work'], **sim)
+        self.smp = {k: (tuple(v) if isinstance(v, list) else v) for k, v in a.get('sample', {}).items()}
+        self.n_planes = W*(4 if self.input == 'stacked' else 1)
+
+    # ------------------------------------------------------------------ scenes
+    def _reseed(self, s):
+        self.sim.g.manual_seed(int(s) % (1 << 63)); self.sim.g_reg.manual_seed((int(s) + 7919) % (1 << 63))
+
+    def batch_scene(self, B=None):
+        with torch.no_grad():
+            S = self.sim.sample(B=B or self.batch, det=False, **self.smp)
+            st = self.register_stack(S['img'], S)
+            bst = self.register_stack(S['bgmap'].expand_as(S['img']), S)
+            if self.input == 'sum':
+                S['frames'], S['bg'] = st.sum(2), bst.sum(2)
+            else:
+                b, t, c, h, w = st.shape
+                S['frames'], S['bg'] = st.reshape(b, t*c, h, w), bst.reshape(b, t*c, h, w)
+            S['det_in'] = st.sum(2)
+            S['nb'] = S['img'].shape[0]
+        return S
+
+    def scenes(self, n, seed=None):
+        self._reseed(self.seed if seed is None else seed)
+        for _ in range(n):
+            yield self.batch_scene()
+
+    def training_scenes(self, n, start=0, mix=1):
+        """each absolute update owns its stream (resumable from a saved step), as Sim6.training_scenes; mix must be 1 (one wide
+        preset: every scene draws all variations)"""
+        if mix != 1:
+            raise ValueError('Sim4Pi6: mix_presets 1 (the wide preset draws every variation per scene)')
+        for step in range(start, start + n):
+            self._reseed(self.seed + 0x517cc1b7 + step*0x9e3779b1)
+            yield self.batch_scene()
+
+    def register_stack(self, X, S):
+        """[B, T, C, H, W] channel crops -> [B, T, C, H, W] in ch0 coordinates (channel 0 unchanged, the others bilinear through the
+        nominal map of the scene's cell, as ChannelFront.registered_sum before the sum)"""
+        B, T_, C_, H, Wd = X.shape
+        dev = X.device
+        yy, xx = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(Wd, device=dev, dtype=torch.float32), indexing='ij')
+        out = X.clone()
+        for b in range(B):
+            reg = self.sim.reg[S['cell'][b]]
+            for c in range(1, C_):
+                xc, yc = reg(c, xx + S['ox'][b], yy + S['oy'][b])
+                gx = (xc - S['origin'][b, c, 0])/(Wd - 1)*2 - 1; gy = (yc - S['origin'][b, c, 1])/(H - 1)*2 - 1
+                grid = torch.stack([gx, gy], -1)[None].expand(T_, -1, -1, -1)
+                out[b, :, c] = F.grid_sample(X[b, :, c:c + 1].float(), grid, mode='bilinear', padding_mode='border', align_corners=True)[:, 0]
+        return out
+
+    # ------------------------------------------------------------------ labels / targets (Sim6 interface)
+    def labels(self, scene):
+        g, h = scene['gt'], self.halo
+        side = scene['frames'].shape[-1]
+        Ni = g['T'].sum(2) if self.photon_label == 'detected' else g['Nt']
+        n = Ni.sum(1)
+        onf = g['q'].sum(1)
+        xr, yr = g['x'].round(), g['y'].round()
+        keep = (xr >= h) & (xr < side - h) & (yr >= h) & (yr < side - h) & (n >= self.min_phot) & (onf >= self.min_on)
+        fov = g['b'][keep].long()
+        xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
+        bgr = scene['bg'].reshape(scene['bg'].shape[0], W, -1, side, side).sum(2)          # registered sum per frame [B, 6, H, W]
+        out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=Ni[keep], onf=onf[keep],
+                   bg=bgr.sum(1)[fov, yi, xi], bgi=bgr[fov, :, yi, xi], gi=torch.nonzero(keep)[:, 0].float())
+        out['rn2'] = torch.full_like(out['N'], 4*(self.smp.get('rn', 1.14)**2 + self.smp.get('offerr', 0.2)**2))
+        if self.photon_label == 'detected':
+            out['N_model'] = g['Nt'][keep].sum(1)
+        return out
+
+    pad = staticmethod(Sim6.pad)
+
+    def supervised_grid(self, tensor):
+        h = self.halo
+        return tensor[..., h:-h, h:-h] if h else tensor
+
+    def bg_frames(self, scene):
+        return scene['bg'].float()
+
+    def angles(self, scene):
+        B = scene['frames'].shape[0]
+        a = torch.tensor([0, 0, 0, 1, 1, 1], device=scene['frames'].device)
+        if self.input == 'stacked':
+            a = a.repeat_interleave(4)
+        return a[None].expand(B, -1).long()
+
+    def make(self, scene, intensities=False, bg_frames=1):
+        if intensities:
+            raise ValueError('Sim4Pi6: the detection network only (stage base)')
+        lab = self.labels(scene)
+        frames = scene['frames'].float()
+        act, p = self.pad(lab, len(frames))
+        xyz = torch.stack([p['x'], p['y'], p['z']], -1)
+        t = build_targets(act, xyz, p['bg'], p['N'])
+        if bg_frames > 1:
+            t = (t, self.supervised_grid(self.bg_frames(scene)))
+        return frames, t
+
+    # ------------------------------------------------------------------ joint-solve helpers
+    def native_centres(self, scene, b, cx, cy):
+        """detections of scene windows b at integer ch0 pixels (cx, cy) -> mxy [n, C, 2] (channel-crop position of the candidate
+        pixel through the nominal map), ctr = round(mxy) (long), doff = mxy - ctr (ChannelFront.patches geometry)"""
+        C = self.sim.C; n = len(b); dev = cx.device
+        mxy = torch.zeros(n, C, 2, device=dev)
+        for cname in set(scene['cell']):
+            me = torch.tensor([scene['cell'][int(i)] == cname for i in range(len(scene['cell']))], device=dev)[b]
+            if not me.any(): continue
+            reg = self.sim.reg[cname]
+            X = cx[me].float() + scene['ox'][b[me]]; Y = cy[me].float() + scene['oy'][b[me]]
+            for c in range(C):
+                xc, yc = reg(c, X, Y)
+                mxy[me, c, 0] = xc - scene['origin'][b[me], c, 0]; mxy[me, c, 1] = yc - scene['origin'][b[me], c, 1]
+        ctr = torch.round(mxy)
+        return mxy, ctr.long(), mxy - ctr
+
+    def native_grids(self, scene):
+        """[B, C, H, W, 2] grid_sample grids: every native pixel of channel c -> its ch0 scene position (forward map), normalised"""
+        img = scene['img']; B, _, C, H, Wd = img.shape; dev = img.device
+        yy, xx = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(Wd, device=dev, dtype=torch.float32), indexing='ij')
+        G = torch.zeros(B, C, H, Wd, 2, device=dev)
+        for b in range(B):
+            reg = self.sim.reg[scene['cell'][b]]
+            for c in range(C):
+                x0, y0 = reg.fwd(c, xx + scene['origin'][b, c, 0], yy + scene['origin'][b, c, 1])
+                G[b, c, ..., 0] = (x0 - scene['ox'][b])/(Wd - 1)*2 - 1; G[b, c, ..., 1] = (y0 - scene['oy'][b])/(H - 1)*2 - 1
+        return G
+
+    def own_images(self, scene, gi, ctr, P=15):
+        """noiseless own image of GT emitters gi (indices into scene['gt']) in the native P x P patches centred at ctr [n, C, 2]
+        (long, channel-crop px) -> [n, T, C, P, P] (photoelectrons; the scene's LUT variant, true position, 4Pi phase and Nt)"""
+        from simcode.psf import fourpi_component
+        sim, G = self.sim, scene['gt']
+        dev = ctr.device; n = len(gi); C = sim.C; T_ = sim.T; h = P//2; Pl = sim.P; hl = Pl//2
+        out = torch.zeros(n, T_, C, P, P, device=dev)
+        if n == 0: return out
+        bi = G['b'][gi]; o = torch.arange(P, device=dev) - h
+        lx, ly, z = G['lx'][gi], G['ly'][gi], G['z'][gi]
+        for li in range(len(sim.luts)):
+            me = scene['scene']['lut_i'][bi] == li
+            if not me.any(): continue
+            k = torch.nonzero(me)[:, 0]; lut = sim.luts[li]
+            for c in range(C):
+                rx, ry = torch.round(lx[k, c]), torch.round(ly[k, c])
+                pos = torch.stack([lx[k, c] - rx, ly[k, c] - ry, z[k]], 1)
+                inc, cr, cim = (fourpi_component(lut, q, c, pos) for q in range(3))
+                sx = (ctr[k, c, 0] - rx.long())[:, None] + o[None] + hl; sy = (ctr[k, c, 1] - ry.long())[:, None] + o[None] + hl
+                vx = (sx >= 0) & (sx < Pl); vy = (sy >= 0) & (sy < Pl)
+                ix = (torch.arange(len(k), device=dev)[:, None, None], sy.clamp(0, Pl - 1)[:, :, None], sx.clamp(0, Pl - 1)[:, None, :])
+                msk = (vy[:, :, None] & vx[:, None, :]).float()
+                for a in sorted(set(sim.ang)):
+                    ph = (G['Phi'][gi][k] + (G['delta'][gi][k] if a else 0.0))[:, None, None]
+                    gimg = (inc + torch.cos(ph)*cr - torch.sin(ph)*cim)[ix]*msk
+                    for t in [t for t in range(T_) if sim.ang[t] == a]:
+                        out[k, t, c] = G['Nt'][gi][k, t, None, None]*gimg
+        return out
+
+
+def scene_source(args_json, seed, batch, **kw):
+    """the scene source of a live args json: Sim4Pi6 for a 4Pi json (scene 'fourpi'), else the widefield Sim6"""
+    if is_fourpi(args_json):
+        return Sim4Pi6(args_json, seed, batch, **kw)
+    return Sim6(args_json, seed, batch, **kw)
+
+
+def wide_preset(psf, work, input='sum'):
+    """the wide 4Pi preset (DESIGN_4PI_v2 section 2) as a live args dict"""
+    return dict(scene='fourpi', psf=psf, work=work, input=input, min_on=1.0,
+                sim=dict(n_psf=6, gamma_rng=[0.75, 1.4], reg_shift_sd=0.05, reg_lin_sd=0.02, phase_field_deg=60.0, zlut=[-0.6, 0.6]),
+                sample=dict(dens=[0.03, 0.8], zr=[-0.5, 0.5], F_med=450.0, F_sd=0.6, F_rng=[60.0, 6000.0], p_through=0.5,
+                            bg_rng=[0.5, 2.0], rn=1.14, offerr=0.2),
+                _note='4Pi wide preset (DESIGN_4PI_v2 section 2): densest measured NPC tile 0.62 candidates / um^2 / window; '
+                      'real coherence 1.3 x the model -> gamma x 0.75-1.4')

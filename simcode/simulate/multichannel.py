@@ -70,6 +70,7 @@ class TorchMap:
     def __init__(self, pm, dev):
         self.order, self.norm = pm.order, pm.norm
         self.ci = {int(c): torch.tensor(v, device=dev, dtype=torch.float32) for c, v in pm.ci.items()}
+        self.cf = {int(c): torch.tensor(v, device=dev, dtype=torch.float32) for c, v in pm.cf.items()}
 
     def feats(self, x, y):
         cx, cy, sx, sy = self.norm
@@ -81,14 +82,21 @@ class TorchMap:
         Fm = self.feats(x, y) @ self.ci[c]
         return Fm[..., 0], Fm[..., 1]
 
+    def fwd(self, c, x, y):
+        """channel c crop coords -> ch0 crop coords (the forward map of the PolyMap)"""
+        if c == 0: return x, y
+        Fm = self.feats(x, y) @ self.cf[c]
+        return Fm[..., 0], Fm[..., 1]
+
 
 def cell_map(spec, dev):
     from simcode.channels.registration import PolyMap
     return TorchMap(PolyMap.load(spec.regmap, size=(spec.W, spec.H)), dev)
 
 
-def perturbed_states(st, n, rng):
-    """PSF jitter bank: the fitted state and n - 1 perturbations with the measured field-dependence magnitudes"""
+def perturbed_states(st, n, rng, gamma_rng=(0.75, 1.1)):
+    """PSF jitter bank: the fitted state and n - 1 perturbations with the measured field-dependence magnitudes;
+    gamma_rng: range of the uniform factor on the coherence gamma (2026-11-27 option; default = the original range)"""
     out = [st]
     for i in range(n - 1):
         s = json.loads(json.dumps(st))
@@ -97,22 +105,24 @@ def perturbed_states(st, n, rng):
         dn = rng.uniform(-0.012, 0.012); zt[i6] += dn; zb[i6] -= dn; s['zt'], s['zb'] = zt, zb
         e = math.radians(rng.uniform(-8, 8)); s['phi'] = [s['phi'][0], s['phi'][1] + e, s['phi'][2], s['phi'][3] + e]
         t = np.array(s['tau']) * np.exp(rng.uniform(-0.08, 0.08, 4)); s['tau'] = (t / t.sum()).tolist()
-        s['gamma'] = float(np.clip(s['gamma'] * rng.uniform(0.75, 1.1), 0.05, 0.98))
+        s['gamma'] = float(np.clip(s['gamma'] * rng.uniform(*gamma_rng), 0.05, 0.98))
         out.append(s)
     return out
 
 
 class MultiChannelAcquisitionSim:
     def __init__(self, psf_state, H=64, W=64, cells=None, n_psf=6, P=17, dev='cuda', seed=0, wsd=1.0, sub=2,
-                 patterns=True, phase_field_deg=60.0, reg_shift_sd=0.0, reg_lin_sd=0.0, T=6, zlut=(-0.6, 0.6), work=None):
+                 patterns=True, phase_field_deg=60.0, reg_shift_sd=0.0, reg_lin_sd=0.0, T=6, zlut=(-0.6, 0.6), work=None,
+                 gamma_rng=(0.75, 1.1)):
         """cells: list of CellSpec, or None: the 4Pi-SIMFLUX cells of the 4Pi work folder `work` (fourpi_sf_cells); T frames
-        per window (patterns: 6); zlut: z range of the PSF tables"""
+        per window (patterns: 6); zlut: z range of the PSF tables; gamma_rng: coherence factor range of the PSF bank
+        (perturbed_states)"""
         if cells is None and not work: raise ValueError('MultiChannelAcquisitionSim: give cells, or work (the 4Pi work folder) for the 4Pi-SIMFLUX cells')
         if patterns and T != 6: raise ValueError('MultiChannelAcquisitionSim: the SIM pattern needs T = 6 (2 angles x 3 steps)')
         self.H, self.W, self.dev, self.P, self.wsd, self.T = H, W, dev, P, wsd, T
         self.g = torch.Generator(device=dev).manual_seed(seed)
         rng = np.random.default_rng(seed)
-        self.luts = [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev) for s in perturbed_states(psf_state, n_psf, rng)]
+        self.luts = [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev) for s in perturbed_states(psf_state, n_psf, rng, gamma_rng)]
         cells = fourpi_sf_cells(work) if cells is None else list(cells)
         self.spec = {c.name: c for c in cells}
         self.cells = [c.name for c in cells]
@@ -258,13 +268,16 @@ class MultiChannelAcquisitionSim:
                 Xi = ((ix.long() + pad)[:, None, None] + o_[None, None, :] - h).expand(-1, P, P)
                 ok = (Yi >= 0) & (Yi < img.shape[-2]) & (Xi >= 0) & (Xi < img.shape[-1])
                 bi = sb[idx][:, None, None].expand(-1, P, P)
+                # full index tensors (clamped; zero values outside) instead of boolean masks: no device sync per scatter
+                ix_ = (bi.reshape(-1), Yi.clamp(0, img.shape[-2] - 1).reshape(-1), Xi.clamp(0, img.shape[-1] - 1).reshape(-1))
+                okf = ok.float()
                 inc, cr, cim = (fourpi_component(lut, k, c, pos) for k in range(3))               # 3 components, once
                 for a in sorted(set(self.ang)):
                     ph = (Phi[idx] + (delta[sb[idx]] if a else 0.0))[:, None, None]
                     g = inc + torch.cos(ph) * cr - torch.sin(ph) * cim                                 # [m,P,P]
                     gs = g.sum((-1, -2)); gw = (g * w).sum((-1, -2))
                     for t in [t for t in range(T_) if self.ang[t] == a]:
-                        img[:, t, c].index_put_((bi[ok], Yi[ok], Xi[ok]), (g * Nt[idx, t, None, None])[ok], accumulate=True)
+                        img[:, t, c].index_put_(ix_, (g * Nt[idx, t, None, None] * okf).reshape(-1), accumulate=True)
                         T[idx, t, c] = Nt[idx, t] * gs; C[idx, t, c] = Nt[idx, t] * gw
         img = img[..., pad:pad + H, pad:pad + W]
         yy, xx = torch.meshgrid(torch.arange(H, device=dev) / H, torch.arange(W, device=dev) / W, indexing='ij')

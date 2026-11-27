@@ -19,6 +19,8 @@ photon metrics compare with detected photons; the CRLB uses the model photons),
 model.bg_frames (V1Net / V1NetI kwarg, default 1 = one window bg in the GMM; 6 = six per-frame background maps, a separate least-squares
 head, not in the GMM: simcode.v1net.model; targets = the simulator's per-frame bg maps, Sim6.bg_frames), bg_loss_weight (weight of that
 per-frame bg term, default 1; ignored with bg_frames 1); TensorBoard panel bg_frames/ (per-frame bg errors) every log interval.
+4Pi-SIMFLUX (2026-11-27): a live args json with "scene": "fourpi" (simcode.v1net.sim4pi.Sim4Pi6: the multichannel 4Pi scenes, input = the
+registered channel sum per frame, model.window 6, or the stacked channels, model.window 24; set calib null: no widefield CRLB panels).
 Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train6 --config RUN/run.json
 (simcode.v1net.ddp: per-rank scenes seed + rank x 1000003, per-rank batch = batch / world size (ddp_batch 'split', default) or batch
 ('per_rank'), SyncBatchNorm + DistributedDataParallel; rank 0 validates, logs and saves the bare state dict; ddp_find_unused: DDP's
@@ -35,6 +37,7 @@ import torch
 from .model import V1Net
 from .model_i import V1NetI, V1NetP2
 from .sim6 import Sim6
+from .sim4pi import scene_source
 from .train import lr_at, run_tag, torch_backend
 from .tb import TB
 from . import ddp
@@ -69,12 +72,12 @@ def main(argv=None):
         raise ValueError('mix_presets is supported for base training')
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')
-    S = Sim6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
+    S = scene_source(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
              photon_label=cfg['photon_label'])
     call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
     dev = 'cuda'
     if ctx.main:        # validation batches: rank 0 only (the config batch)
-        Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
+        Sv = scene_source(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
                   photon_label=cfg['photon_label'])
         vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
         vb = [Sv.make(sc, inten, bgT) for sc in vsc]

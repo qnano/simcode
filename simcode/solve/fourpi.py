@@ -22,6 +22,8 @@ Window placement: the network places the windows at its prior p0 = (x, y, z), no
   * o['p0'] [n,3] without W: first order in the displacement d = p0 - theta from the tables,
         E[Y] = N [A(theta) + (dA/dtheta - G(theta)) . d],   G = sum_px w(px; theta) dg/dtheta (PSF moves, window fixed);
   * neither: windows co-moving with theta (tables).
+  * o['W'] [n,T,4,K,P,P] (per-frame windows, e.g. the effective windows of the 4Pi joint intensity solve,
+    simcode/v1net/joint_fourpi.py) with o['Wsum'] [n,T,4,K]: exact model per frame; K is any number of read-outs.
 Background nuisance: with o['Wsum'] [n,4,K] (window sums) and o['sb'] [n,4] (prior sd, e/px) a residual background per
 channel b_c, common to the T frames, is fitted: E[Y] += b_c Wsum[c, k], prior b_c ~ N(0, sb^2).
 The pattern is a 1D wave per angle (k along x / y) or, with self.k2 = ((kx, ky), (kx, ky)), the full 2D wave vectors.
@@ -88,6 +90,24 @@ class FourPiSolve:
         PSF under a fixed window"""
         K = self.K; nA = len(self.delta); out = [[] for _ in range(nA)]; outg = [[] for _ in range(nA)]
         W = (getattr(self, '_ctx', None) or {}).get('W')
+        if W is not None and W.dim() == 6:   # per-frame windows W [n,T,4,K,P,P] (joint intensity solve) -> A [n,T,4,K,5] per FRAME
+            kc = getattr(self, 'coh_scale', 1.0)
+            outt = [[] for _ in range(self.T)]
+            for c in range(4):
+                pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
+                ev = [fourpi_component(self.lut, k, c, pc, True) for k in range(3)]
+                Kt = torch.stack([torch.stack([torch.einsum('ntkuv,nuv->ntk', W[:, :, c], e_) for e_ in ev_]) for ev_ in ev])  # [comp, 4, n, T, K]
+                Kt = Kt.permute(2, 3, 1, 0, 4)                                        # [n, T, 4 (val, dx, dy, dz), comp, K]
+                if kc != 1.0:
+                    Kt = torch.cat([Kt[..., :1, :], Kt[..., 1:, :] * kc], -2)
+                for t in range(self.T):
+                    ph = Phi + self.delta[self.ang[t]]
+                    cP, sP = torch.cos(ph)[:, None, None], torch.sin(ph)[:, None, None]
+                    Kq = Kt[:, t]
+                    val = Kq[:, :, 0] + cP * Kq[:, :, 1] - sP * Kq[:, :, 2]
+                    dp = -sP * Kq[:, :1, 1] - cP * Kq[:, :1, 2]
+                    outt[t].append(torch.cat([val, dp], 1).transpose(1, 2))
+            return torch.stack([torch.stack(outt[t], 1) for t in range(self.T)], 1), 'per_frame'
         if W is not None:   # exact: the network's actual windows W [n,4,K,P,P] (fixed), PSF components from the LUT at theta
             for c in range(4):
                 pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
@@ -156,7 +176,10 @@ class FourPiSolve:
         T = self.T
         ang = torch.tensor(self.ang, device=th.device)
         A, G = self.readout_k(x, y, z, Phi, doff)
-        A = A[:, ang]                                                               # [n,T,4,K,5]
+        if isinstance(G, str):        # per-frame windows: A is already per frame
+            G = None
+        else:
+            A = A[:, ang]                                                           # [n,T,4,K,5]
         if G is not None and p0 is not None:
             G = G[:, ang]                                                           # [n,T,4,K,3]   # windows fixed at p0: first order in the displacement; Jacobian = PSF derivative under a fixed window
             d = (p0 - th[:, :3])[:, None, None, None, :]
@@ -195,9 +218,14 @@ class FourPiSolve:
         J = Nt[:, :, None, None, None] * torch.cat(geo, -1) + dN[:, :, None, None, :] * A[..., 0:1]
         if nb:   # residual background per channel, common to the frames
             b = th[:, p - 4:]
-            pred = pred + (b[:, :, None] * Wsum)[:, None]
-            for c in range(4):
-                J[:, :, c, :, p - 4 + c] = Wsum[:, None, c, :]
+            if Wsum.dim() == 4:      # per-frame window sums [n,T,4,K]
+                pred = pred + b[:, None, :, None] * Wsum
+                for c in range(4):
+                    J[:, :, c, :, p - 4 + c] = Wsum[:, :, c, :]
+            else:
+                pred = pred + (b[:, :, None] * Wsum)[:, None]
+                for c in range(4):
+                    J[:, :, c, :, p - 4 + c] = Wsum[:, None, c, :]
         return pred, J
 
     def solve(self, o, Phi0, doff, m, psi, mode='on', iters=20, Lam=0.257, zstarts=(-0.5, 0.0, 0.5), prior_w=1.0,

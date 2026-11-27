@@ -18,6 +18,7 @@ n_scenes, batch, mix, the preset counts of the calibration scenes, the BN layer 
 recipe the weights were trained with).
 
 Only stage 'base' (V1Net) and 'int' (V1NetI, frames only) models; a pass-2 model (illumination input) is refused.
+4Pi detection networks (live args with scene 'fourpi'): the scenes of simcode.v1net.sim4pi.Sim4Pi6 (2026-11-27).
 """
 import argparse
 import copy
@@ -72,7 +73,9 @@ def calib_batches(S, n_scenes, seed, mix, dev, presets):
     buf = []
     for sc in S.scenes(n_scenes, seed=seed):
         presets[str(sc.get('preset', '?'))] = presets.get(str(sc.get('preset', '?')), 0) + 1
-        buf.append(sc['frames'][:, S.mid*6:(S.mid + 1)*6].float().to(dev))
+        from .sim4pi import Sim4Pi6
+        fr = sc['frames'] if isinstance(S, Sim4Pi6) else sc['frames'][:, S.mid*6:(S.mid + 1)*6]   # 4Pi scenes: one window (sum or stacked planes)
+        buf.append(fr.float().to(dev))
         if len(buf) == mix:
             yield torch.cat(buf); buf = []
     if buf:
@@ -106,7 +109,8 @@ def main(argv=None):
     net = build(dict(cfg, stage=meta.get('stage', 'base'), model=meta['model']), dev)
     net.load_state_dict(torch.load(src, map_location=dev))
     ref = copy.deepcopy(net.state_dict())
-    S = Sim6(cfg['live'], a.seed, cfg.get('batch', 16), size=cfg.get('size', 40), halo=cfg.get('halo', 0), label_min=cfg.get('label_min'),
+    from .sim4pi import scene_source
+    S = scene_source(cfg['live'], a.seed, cfg.get('batch', 16), size=cfg.get('size', 40), halo=cfg.get('halo', 0), label_min=cfg.get('label_min'),
              photon_label=cfg.get('photon_label', 'model'))
     presets = {}
     net, nf = recalibrate(net, calib_batches(S, a.n_scenes, a.seed, a.mix, dev, presets))
