@@ -189,7 +189,8 @@ def main(argv=None):
         o = run(v)
         ie = v['ie']
         oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'])
-        loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'], cfg['w_frac'], cfg['w_slope'], cfg['slope_bins'],
+        # no background loss without a learned background (model.learn_bg false): the map has no free parameters
+        loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'] if C.learn_bg else 0., cfg['w_frac'], cfg['w_slope'], cfg['slope_bins'],
                                      **({'red': red} if red else {}))
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')

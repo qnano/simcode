@@ -199,3 +199,26 @@ def test_per_frame_bg_start(jf):
         assert JL.a_bg_frames(A1, PI.a_maps(A1, fr)[0]) is None
         o6 = C(fr, head6, feat6, out6[:, 0, 4], det, jf, rn2=1.0, bg_t0=b6)
         assert torch.isfinite(o6['I']).all()
+
+
+def test_learn_bg_off_uses_the_start(jf):
+    """model.learn_bg False: no learned background correction (no bg output channels, no bg parameters); the solve's background map is
+    the start b0 (the detection network's per-frame maps when given, else its window map x f_t); the default keeps the correction."""
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    torch.manual_seed(1)
+    noisy = torch.poisson(fr)
+    assert net().wout.out_channels == net().nw + 6
+    C = net(learn_bg=False).train()
+    assert C.nq == 0 and C.wout.out_channels == C.nw
+    randomise_weights(C)
+    with torch.no_grad():
+        C.head.out.weight.normal_(0, 0.01)
+    bt0 = BG[None, :, None, None].expand(1, 6, H, W) * (1 + 0.1*torch.rand(1, 6, H, W))
+    o = C(noisy, head, feat, bgA, det, jf, rn2=1.0, bg_t0=bt0)
+    assert torch.equal(o['bgmap'], bt0) and not o['bgmap'].requires_grad
+    o2 = C(noisy, head, feat, bgA, det, jf, rn2=1.0)
+    f = PI.frame_fractions(noisy)
+    torch.testing.assert_close(o2['bgmap'], bgA[:, None]*f[:, :, None, None])
+    loss, parts = JL.jsolve_loss(o, IPAIR, None, w_bg=0.)
+    loss.backward()
+    assert 'bg' not in parts and C.wout.weight.grad is not None and C.wout.weight.grad.abs().sum() > 0

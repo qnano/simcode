@@ -16,6 +16,7 @@ the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTL
     image, the pass-0 weighted residual, b0 -> per-pixel log-weight map(s) m(q) and the bg correction (zero-initialised).
     Learned weights W_t(q) = exp(m(q)) / (mu0_t(q) + rn^2)  (= jfit's last-iteration Poisson weights at m = 0).
     w_frames 'per_frame' (default): one learned log-weight map per frame; 'shared': one map per window (all frames).
+    learn_bg False (2026-11-27): no learned correction, bg_t = b0_t (+ the fitted affine terms), and no background loss in train_jlearn.
     bg_frames 'per_frame' (default): bg_t = b0_t + q_t sqrt(b0_t + 1), a learned per-pixel, per-frame map; 'shared': one correction
     of A's window bg map split by f_t, bg_t = (bg_A + q sqrt(bg_A + 1)) f_t. bg_coarse > 1 (default 1 = off): q averaged on cells of
     bg_coarse px, interpolated bilinearly.
@@ -127,7 +128,8 @@ class JointLearnedNet(nn.Module):
 
     def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
-                 bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False):
+                 bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False,
+                 learn_bg=True):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
@@ -149,7 +151,11 @@ class JointLearnedNet(nn.Module):
         self.wcin = nn.Conv2d(nA + 3*T, wch, 3, padding=1)            # + pass-0 model image, weighted residual, b0
         self.wblk = nn.Sequential(*[ResBlock(wch, (1, 2, 4, 1, 2, 1)[i % 6]) for i in range(wblk)])
         self.nw = T if w_frames == 'per_frame' else 1
-        self.nq = T if bg_frames == 'per_frame' else 1
+        # learn_bg False (2026-11-27): no learned background correction; the solve's background is the start b0 (the detection network's
+        # per-frame maps, or its window map x f_t) plus the fitted per-window affine terms (bg_poly). A learned per-pixel correction can
+        # form emitter-shaped bumps that absorb the flux of a few % of the emitters (the scale-floor oscillation of the bg_frames runs).
+        self.learn_bg = bool(learn_bg)
+        self.nq = (T if bg_frames == 'per_frame' else 1) if self.learn_bg else 0
         self.wout = nn.Conv2d(wch, self.nw + self.nq, 1)
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
         # per-emitter head: patches of the A maps + model of the others + weighted residual + g, dx, dy, valid
@@ -267,13 +273,15 @@ class JointLearnedNet(nn.Module):
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
             hw = self.wblk(F.gelu(self.wcin(xw)))
         wo = self.wout(hw.float())
-        if self.bg_coarse > 1:     # bg correction on a coarse grid (cells of bg_coarse px, bilinear): no emitter-scale structure
+        if self.bg_coarse > 1 and self.nq:     # bg correction on a coarse grid (cells of bg_coarse px, bilinear): no emitter-scale structure
             qc = F.adaptive_avg_pool2d(wo[:, self.nw:], (max(1, round(H/self.bg_coarse)), max(1, round(W/self.bg_coarse))))
             wo = torch.cat([wo[:, :self.nw], F.interpolate(qc, size=(H, W), mode='bilinear', align_corners=False)], 1)
         wo = wo.reshape(Bn, self.nw + self.nq, HW)
         m = wo[:, :self.nw].clamp(-4, 4).expand(Bn, Tf, HW)
         Wt = torch.exp(m)/(mu0.clamp(min=eps) + rn2v)
-        if self.bg_frames == 'per_frame':
+        if not self.learn_bg:
+            bl = b0
+        elif self.bg_frames == 'per_frame':
             bl = b0 + wo[:, self.nw:]*(b0.clamp(min=0) + 1).sqrt()
         else:           # one correction map of the window background, split over the frames by f_t as A's map
             if bg_t0 is None:
