@@ -510,7 +510,7 @@ class JointFourPi(nn.Module):
         """exported rows within a detection's kd columns (target basis, + the patch indicator)"""
         return list(range(self.Kt)) + ([self.Kt] if self.export_flat else [])
 
-    def field_system(self, g, Vf, Rf=None, chunk=4096):
+    def field_system(self, g, Vf, Rf=None, chunk=1024):
         """normal matrix A [B, T, C, U, U] of the field-wide fit with pixel weights Vf [B, T, C, H, W] (and the right side r [B, T, C, U]
         of the weighted data Rf = Vf (y - b~))"""
         B, T, C, H, W = Vf.shape
@@ -582,7 +582,7 @@ class JointFourPi(nn.Module):
             mu = b0 + model
         return mu, u, own
 
-    def field_windows(self, g, Ainv, Vf, chunk=4096):
+    def field_windows(self, g, Ainv, Vf, chunk=1024):
         """effective windows of the exported rows on each detection's own patch -> W [n, T, C, K, Q]"""
         B, T, C, H, W = Vf.shape
         n, P = g['n'], self.P; Q = P*P

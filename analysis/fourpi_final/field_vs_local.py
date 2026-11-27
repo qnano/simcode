@@ -155,7 +155,25 @@ def full_window_l1(J, o, j_list):
     return res
 
 
+def chunk_views(o, det):
+    """(sub-output with geo / Ainv / Vf / S / Y, detection indices) per window chunk of a field-wide output"""
+    if 'geo' in o:
+        return [(o, torch.arange(len(det['z']), device='cuda'))]
+    out = []
+    for ch in o['chunks']:
+        sel = torch.nonzero(torch.isin(det['b'], ch['windows']))[:, 0]
+        out.append((dict(geo=ch['geo'], Ainv=ch['Ainv'], Vf=ch['Vf'], S=o['S'][sel], Y=o['Y'][sel]), sel))
+    return out
+
+
 def tail_error(J, o, det, own_r, gt):
+    err = torch.zeros_like(o['Y'])
+    for oc, sel in chunk_views(o, det):
+        err[sel] = _tail_error(J, oc, own_r[sel])
+    return err
+
+
+def _tail_error(J, o, own_r):
     """field-wide: response of the full windows to each emitter's own image OUTSIDE its 15 x 15 patch (per emitter of every window,
     one emitter slot at a time), relative to the read-out SD -> [n, T, C, K] / sigma"""
     from simcode.v1net.joint_fourpi import paint, window_slots
@@ -200,8 +218,9 @@ def run_set(name, Js, lut15, lutr, args, xy_fn, nw, H, W, bin_key, bins):
             te = tail_error(J, o, det, own_r, gt)
             rv['tail_error_over_sigma'] = dict(median_abs=[round(float(v), 4) for v in te[inner].abs().reshape(-1, J.K).median(0).values],
                                                p99_abs=[round(float(v), 4) for v in te[inner].abs().reshape(-1, J.K).quantile(0.99, 0)])
-            jl = torch.nonzero(inner)[:, 0][:args.n_full].tolist()
-            rv['l1_mass_outside_patch_median'] = float(np.median(full_window_l1(J, o, jl))) if jl else None
+            oc, sel = chunk_views(o, det)[0]
+            jl = torch.nonzero(inner[sel])[:, 0][:args.n_full].tolist()
+            rv['l1_mass_outside_patch_median'] = float(np.median(full_window_l1(J, oc, jl))) if jl else None
         res[vname] = rv
         del o; torch.cuda.empty_cache()
     return res
