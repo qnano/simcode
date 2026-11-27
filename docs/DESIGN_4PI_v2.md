@@ -398,3 +398,22 @@ six frames (so pattern seeds are unaffected); per (frame, channel) 0.82-1.23, th
 solve, i.e. v10's learned per-channel windows are not unit-response incoherent read-outs per channel; by brightness 1.05 (300-1000 e),
 0.98 (1-4 k), 0.93 (> 4 k). The photon cut, kinetics start and pattern seeds use per-frame / window sums: compatible within ~2-5 %.
 To be repeated with the trained solve (`paired_sim.sh`).
+
+**v5 bootstrap (`bootstrap_v5.py`, 1000 file / pore replicates, FRC 200; `~/simcode2/out/4pi_final/bootstrap/bootstrap_v5.json`)** --
+the acceptance margins h90 of section 5.4:
+
+| metric | v5 | v5 90 % interval | h90 (margin) |
+|---|---|---|---|
+| ring z SD (nm) | 17.13 | [16.79, 17.99] | 0.60 |
+| valley / peak | 0.554 | [0.540, 0.610] | 0.035 |
+| fringe hops | 1.35 % | [1.27, 1.43] % | 0.08 pp |
+| FRC (nm) | 10.84 | [11.87, 12.80] | 0.46 |
+| ring localizations per pore | 2605 | [2456, 2774] | 159 |
+| localizations (footprint) | 5.77 M | [5.46, 6.12] M | 0.33 M |
+| localizations (validated range) | 5.08 M | [4.79, 5.41] M | 0.31 M |
+
+Caveat: resampling files with replacement duplicates localizations, which lowers the number of distinct localizations; the FRC
+replicates are therefore biased upwards (the whole interval lies above the point value) and the ring z SD slightly upwards. The
+widths are the noise scale used as margins; the new-vs-v5 comparison uses the same draws for both fronts, so the paired difference
+interval printed with `--new` is not affected by this bias.
+
