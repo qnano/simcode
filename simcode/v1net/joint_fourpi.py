@@ -180,6 +180,12 @@ class JointFourPi(nn.Module):
         if n == 0: return out
         zc = z.clamp(-0.58, 0.58)
         done = {}
+        with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):     # exact spline values (TF32 convolutions: ~1e-3 errors)
+            self._templates_into(out, luts, done, dxy, zc, doff, which)
+        return out
+
+    def _templates_into(self, out, luts, done, dxy, zc, doff, which):
+        C = self.C
         for g, lut in enumerate(luts):
             if id(lut) in done:
                 out[:, g] = out[:, done[id(lut)]]; continue
@@ -192,7 +198,6 @@ class JointFourPi(nn.Module):
                 if 'cr' in which: cols['cr'] = fourpi_component(lut, 1, c, pos)
                 if 'ci' in which: cols['ci'] = fourpi_component(lut, 2, c, pos)
                 out[:, g, c] = torch.stack([cols[k]/s for k in which], 1)
-        return out
 
     @torch.no_grad()
     def design(self, det, nbr):
@@ -287,7 +292,13 @@ class JointFourPi(nn.Module):
             mu0w = mu0w.mean(1, keepdim=True).expand(n, T, C, Q)
         Wp = torch.exp(m_p.reshape(n, T, C, Q))/(mu0w.clamp(min=self.eps) + self.vread)*vf
         bt = b0p.reshape(n, T, C, Q) + eta_p.reshape(n, T, C, Q)*(b0p.reshape(n, T, C, Q).clamp(min=0) + 1).sqrt()
-        yq = y.reshape(n, T, C, Q).float()
+        return self.solve_core(det, nbr, y.reshape(n, T, C, Q).float(), bt, Wp, a_head, G, Bt)
+
+    def solve_core(self, det, nbr, yq, bt, Wp, a_head=None, G=None, Bt=None):
+        """the local solve from the data, background and weight patches yq / bt / Wp [n, T, C, P*P] (pipeline: stored patches)"""
+        n, T, C, Q = yq.shape; P = self.P
+        if G is None:
+            G, Bt = self.design(det, nbr)
         a, L, Gw = self.ls(G, yq, bt, Wp)
         rows = self.rows()
         Ainv = torch.cholesky_inverse(L)
@@ -307,7 +318,7 @@ class JointFourPi(nn.Module):
         out = dict(Y=Y, W=Wx, Wsum=Wsx, S=S, L0=L0, a_all=a, mu1=mu1, bt=bt, Wp=Wp,
                    Bt=Bt, own=own, G=G)
         if a_head is None:
-            a_head = self.cov_head(det, nbr, yq, mu1, V, own, Bt, S) if n else torch.zeros(0, T + C*self.K, device=y.device)
+            a_head = self.cov_head(det, nbr, yq, mu1, V, own, Bt, S) if n else torch.zeros(0, T + C*self.K, device=yq.device)
         out['a_head'] = a_head
         out['Lb'] = self.chol_learned(S, a_head)
         return out
@@ -432,3 +443,26 @@ def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_sl
         if st is not None:
             loss = loss + w_slope*st
     return loss, parts
+
+
+# ------------------------------------------------------------------------------------------------ pipeline: re-solve from stored patches
+def neighbour_record(det, nbr):
+    """per detection the geometry of its neighbours (for a later re-solve without the other detections): nb_dxy [n, M, 2], nb_z [n, M],
+    nb_doff [n, M, C, 2], nb_shift [n, M, C, 2] (integer centre difference), nb_have [n, M] (bool)"""
+    ii = nbr.clamp(min=0); have = nbr >= 0
+    return dict(nb_dxy=det['dxy'][ii], nb_z=det['z'][ii], nb_doff=det['doff'][ii], nb_shift=(det['ctr'][ii] - det['ctr'][:, None]).to(torch.int16),
+                nb_have=have)
+
+
+def stored_det(J, dxy, z, doff, rec):
+    """the det dict / nbr of JointFourPi.solve_core for a subset of stored detections: centres relative (ctr 0, nb_ctr = shift), the
+    neighbours' templates evaluated from their stored geometry"""
+    n, M = rec['nb_have'].shape
+    C = doff.shape[1]
+    det = dict(dxy=dxy, z=z, doff=doff, ctr=torch.zeros(n, C, 2, dtype=torch.long, device=z.device))
+    nbr = torch.where(rec['nb_have'], torch.zeros_like(rec['nb_have'], dtype=torch.long), torch.full_like(rec['nb_have'], -1, dtype=torch.long))
+    if M:
+        Tn = J.templates(rec['nb_dxy'].reshape(n*M, 2), rec['nb_z'].reshape(n*M), rec['nb_doff'].reshape(n*M, C, 2), J.nb_basis)
+        det['nb_tmpl'] = Tn.reshape(n, M, *Tn.shape[1:])
+        det['nb_ctr'] = rec['nb_shift'].long()
+    return det, nbr

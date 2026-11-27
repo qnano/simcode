@@ -35,6 +35,10 @@ camera.offset_map, optics.pixel_um, channels, registration):
                 PSF table (windows, solve) is built from that PSF instead (e.g. an in-situ PSF with a network
                 trained on another PSF)
   detector, emitter    checkpoints of the 4Pi detector and emitter network (paths)
+  front         'v10' (default: detector + emitter network) | 'joint' (2026-11-27, DESIGN_4PI_v2: the SIMCODE detection network + the 4Pi
+                joint intensity solve): joint_solve (jsolve4pi.pt), detection_network (v1net.pt; default the joint solve's base),
+                sigma_scale (z-only json; default the joint solve's), p_nb (detections entering the solves as neighbours), joint_batch
+                (windows per joint-solve batch); fourpi.emitter / detector are then not used
   files         file numbers to process (null: all);  nframes  frames per file (0: all)
   and the processing settings of simcode/processing/fourpi.py (chunk, p_min, tile, tblk, dnll, chi2_max, coh, iters,
   batch, min_photons, nphi, regions, tag; claim / redo / order / min_free_gb of the file driver)
@@ -53,7 +57,8 @@ DEFAULTS = dict(frame_dt_s=5.575e-3, xlim=[55, 305], patch=15, window=6, pattern
                 file_field=-1, det_batch=20, zstack=None, bead_align=None, psf=None, lut_psf='',
                 pattern_ref=None, detector=None, emitter=None, files=None, nframes=0,
                 chunk=600, p_min=0.5, tile=12.0, tblk=50, dnll=9.21, chi2_max=2.5, coh=1.0, iters=15, batch=1500,
-                min_photons=300.0, regions='', nphi=60000, tag='', claim=0, redo=0, order='fwd', min_free_gb=10.0)
+                min_photons=300.0, regions='', nphi=60000, tag='', claim=0, redo=0, order='fwd', min_free_gb=10.0,
+                front='v10', joint_solve=None, detection_network=None, sigma_scale=None, p_nb=0.3, joint_batch=4)
 
 
 def file_index(fn, field=-1):
@@ -81,7 +86,10 @@ class FourPiSetup(Setup):
         if not c.get('channels') or len(c['channels']) != 4:
             raise ValueError('setup fourpi: four channels (the interference channels) are required in channels')
         if f['delta_deg'] is None: raise ValueError('setup fourpi: fourpi.delta_deg is required')
-        if not f['emitter']: raise ValueError('setup fourpi: fourpi.emitter (the emitter-network checkpoint) is required')
+        if f.get('front', 'v10') not in ('v10', 'joint'): raise ValueError("setup fourpi: fourpi.front 'v10' or 'joint'")
+        if f.get('front', 'v10') == 'joint':
+            if not f.get('joint_solve'): raise ValueError("setup fourpi: fourpi.front 'joint' needs fourpi.joint_solve (jsolve4pi.pt)")
+        elif not f['emitter']: raise ValueError('setup fourpi: fourpi.emitter (the emitter-network checkpoint) is required')
         if f['window'] != 6 or not f['pattern']:
             raise ValueError('setup fourpi: 6-frame windows (2 angles x 3 steps) with the SIM pattern (plain 4Pi: setup fourpi_plain)')
 

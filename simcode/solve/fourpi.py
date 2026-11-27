@@ -92,28 +92,8 @@ class FourPiSolve:
         K = self.K; nA = len(self.delta); out = [[] for _ in range(nA)]; outg = [[] for _ in range(nA)]
         W = (getattr(self, '_ctx', None) or {}).get('W')
         if W is not None and W.dim() == 6:   # per-frame windows W [n,T,4,K,P,P] (joint intensity solve) -> A [n,T,4,K,5] per FRAME
-            kc = getattr(self, 'coh_scale', 1.0)
-            la = getattr(self, 'luts_angle', None)      # optional per-angle LUTs (excitation-angle dependent PSF)
-            outt = [[] for _ in range(self.T)]
-            for c in range(4):
-                pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
-                Kts = {}
-                for lut_ in ([self.lut] if la is None else list(la)):
-                    ev = [fourpi_component(lut_, k, c, pc, True) for k in range(3)]
-                    Kt = torch.stack([torch.stack([torch.einsum('ntkuv,nuv->ntk', W[:, :, c], e_) for e_ in ev_]) for ev_ in ev])  # [comp, 4, n, T, K]
-                    Kt = Kt.permute(2, 3, 1, 0, 4)                                    # [n, T, 4 (val, dx, dy, dz), comp, K]
-                    if kc != 1.0:
-                        Kt = torch.cat([Kt[..., :1, :], Kt[..., 1:, :] * kc], -2)
-                    Kts[len(Kts)] = Kt
-                for t in range(self.T):
-                    Kt = Kts[0 if la is None else self.ang[t]]
-                    ph = Phi + self.delta[self.ang[t]]
-                    cP, sP = torch.cos(ph)[:, None, None], torch.sin(ph)[:, None, None]
-                    Kq = Kt[:, t]
-                    val = Kq[:, :, 0] + cP * Kq[:, :, 1] - sP * Kq[:, :, 2]
-                    dp = -sP * Kq[:, :1, 1] - cP * Kq[:, :1, 2]
-                    outt[t].append(torch.cat([val, dp], 1).transpose(1, 2))
-            return torch.stack([torch.stack(outt[t], 1) for t in range(self.T)], 1), 'per_frame'
+            with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):    # exact spline values (as the joint solve's templates)
+                return self._readout_frames(x, y, z, Phi, doff, W)
         if W is not None:   # exact: the network's actual windows W [n,4,K,P,P] (fixed), PSF components from the LUT at theta
             for c in range(4):
                 pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
@@ -146,6 +126,31 @@ class FourPiSolve:
                 outg[a].append(val[:, 4:].transpose(1, 2))                           # [n, K, 3]
         return (torch.stack([torch.stack(out[a], 1) for a in range(nA)], 1),
                 torch.stack([torch.stack(outg[a], 1) for a in range(nA)], 1))
+
+    def _readout_frames(self, x, y, z, Phi, doff, W):
+        """readout_k with per-frame windows W [n,T,4,K,P,P] -> (A [n,T,4,K,5], 'per_frame')"""
+        kc = getattr(self, 'coh_scale', 1.0)
+        la = getattr(self, 'luts_angle', None)      # optional per-angle LUTs (excitation-angle dependent PSF)
+        outt = [[] for _ in range(self.T)]
+        for c in range(4):
+            pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
+            Kts = {}
+            for lut_ in ([self.lut] if la is None else list(la)):
+                ev = [fourpi_component(lut_, k, c, pc, True) for k in range(3)]
+                Kt = torch.stack([torch.stack([torch.einsum('ntkuv,nuv->ntk', W[:, :, c], e_) for e_ in ev_]) for ev_ in ev])  # [comp, 4, n, T, K]
+                Kt = Kt.permute(2, 3, 1, 0, 4)                                    # [n, T, 4 (val, dx, dy, dz), comp, K]
+                if kc != 1.0:
+                    Kt = torch.cat([Kt[..., :1, :], Kt[..., 1:, :] * kc], -2)
+                Kts[len(Kts)] = Kt
+            for t in range(self.T):
+                Kt = Kts[0 if la is None else self.ang[t]]
+                ph = Phi + self.delta[self.ang[t]]
+                cP, sP = torch.cos(ph)[:, None, None], torch.sin(ph)[:, None, None]
+                Kq = Kt[:, t]
+                val = Kq[:, :, 0] + cP * Kq[:, :, 1] - sP * Kq[:, :, 2]
+                dp = -sP * Kq[:, :1, 1] - cP * Kq[:, :1, 2]
+                outt[t].append(torch.cat([val, dp], 1).transpose(1, 2))
+        return torch.stack([torch.stack(outt[t], 1) for t in range(self.T)], 1), 'per_frame'
 
     def pattern(self, x, y, m, psi):
         """m [n,T] or [n], psi [n,T] -> factor, d/dx, d/dy [n,T]; 1D wave per angle (self.k) or the full 2D wave vectors

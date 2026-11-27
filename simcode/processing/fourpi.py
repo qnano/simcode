@@ -12,6 +12,10 @@ Per file (process_file):
   D. per chunk from RAM: network (intensities Y, windows W', covariance) -> explicit solve with the window model and a
      residual background per channel: on-through vs kinetics (T > 1; kept if chi2 drops by > dnll; no free fallback)
 
+fourpi.front (2026-11-27): 'v10' (default; the above) | 'joint' (DESIGN_4PI_v2: SIMCODE detection network on the registered sum ->
+offset-aware merge -> 4Pi joint intensity solve (simcode/v1net/joint_fourpi.py, K read-outs per frame and channel with per-frame effective
+windows) -> the same stages B - D; keys fourpi.joint_solve, detection_network, sigma_scale, p_nb, joint_batch; process_file_joint).
+
 Files are the units of the shared work driver (simcode/io/work.py): finished files are skipped, outputs are written
 atomically, the disk is checked before a file starts, and with --claim 1 several workers (one per GPU, python -m
 simcode.io.launch) share the files.
@@ -45,6 +49,8 @@ def setup_of(c):
 
 def context(c):
     """networks and solver of an acquisition (the same for every file)"""
+    if c['fourpi'].get('front', 'v10') == 'joint':
+        return context_joint(c)
     from simcode.emitter.fourpi import load as load_emitter
     from simcode.detector.model import load as dload
     from simcode.detector.select import select_points as dselect
@@ -66,6 +72,8 @@ def context(c):
 def process_file(rd, fr, ctx, a, fi, nfr):
     """one file: rd = channel reader (read(f0, f1) -> [n, 4, H, W] ADU), fr = its ChannelFront (camera, registration),
     nfr frames -> (table dict, phase-field arrays dict(M, d), summary dict)"""
+    if ctx.get('front') == 'joint':
+        return process_file_joint(rd, fr, ctx, a, fi, nfr)
     net, det, dselect, pat0, sv = (ctx[k] for k in ('net', 'det', 'dselect', 'pat0', 'sv'))
     P, XLIM, H, W = fr.P, fr.xlim, fr.H, fr.W
     T = a.window
@@ -118,6 +126,22 @@ def process_file(rd, fr, ctx, a, fi, nfr):
     n = len(R['w']); cx, cy = R['cx'].astype(np.float64), R['cy'].astype(np.float64)
     tA = time.time() - t0
     print(f'{a.cell} {fi}: {n} candidates ({n / (nfr // T):.1f} per window), patches {R["img"].nbytes / 1e9:.2f} GB in RAM, read + network {tA:.0f}s', flush=True)
+    tdoff_ = torch.tensor(R['doff'], device=dev)
+
+    def chunk_out(j, at=None):
+        with torch.no_grad():
+            o = net(torch.tensor(R['img'][j].astype(np.float32), device=dev), tdoff_[j], learned=a.learned, at=at)
+        return dict(Y=o['Y'], Lb=o['Lb'], dxy=o['dxy'], z=o['z'], ls=o['ls'], W=o['W'], Wsum=o['Wsum'],
+                    sb=torch.full((len(j), 4), a.sb, device=dev)), o
+    return solve_file(R, chunk_out, net.K, ctx, a, fi, nfr, t0, tA, orientation_keys, (H, W))
+
+
+def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, orientation_keys=(), HW=None):
+    """stages B - D (+ E) of a file from the candidate arrays R of stage A; chunk_out(j, at=None) -> (solve inputs, read-out dict)
+    of candidates j (the emitter network, or the stored joint intensity solve); K read-outs per (frame, channel)"""
+    sv, pat0 = ctx['sv'], ctx['pat0']
+    T = a.window; H, W = HW
+    n = len(R['w']); cx, cy = R['cx'].astype(np.float64), R['cy'].astype(np.float64)
     I = R['I']; mI = I.mean(1); Tsum = I.sum(1)
     Xp = np.stack([cx + R['dxy'][:, 0], cy + R['dxy'][:, 1]], 1)
     # ---- B: pattern
@@ -137,11 +161,6 @@ def process_file(rd, fr, ctx, a, fi, nfr):
                      iters=a.iters, zstarts=(0.0,))
         return {k: v.cpu().numpy() for k, v in r.items()}, o['bgc'].cpu().numpy()
 
-    def chunk_out(j, at=None):
-        with torch.no_grad():
-            o = net(torch.tensor(R['img'][j].astype(np.float32), device=dev), tdoff[j], learned=a.learned, at=at)
-        return dict(Y=o['Y'], Lb=o['Lb'], dxy=o['dxy'], z=o['z'], ls=o['ls'], W=o['W'], Wsum=o['Wsum'],
-                    sb=torch.full((len(j), 4), a.sb, device=dev)), o
 
     # ---- C: phase field from bright isolated candidates
     cand = np.nonzero((Tsum > 800) & (R['nn'] > 4))[0]
@@ -197,7 +216,7 @@ def process_file(rd, fr, ctx, a, fi, nfr):
     C['wrap'] = np.zeros(n, np.int8)
     if a.unwrap_r_px > 0:   # ---- E: 4Pi period from the structure (continuous samples, e.g. the nuclear envelope)
         C['wrap'] = unwrap(C, cx, cy, R['z'], Tsum, a, lambda j, z0: _resolve_at(j, z0), T)
-    nY = T * 4 * net.K; dof = np.where(C['kin'], nY - 10.0, nY - 8.0); good = C['chi2'] / dof < a.chi2_max
+    nY = T * 4 * K; dof = np.where(C['kin'], nY - 10.0, nY - 8.0); good = C['chi2'] / dof < a.chi2_max
     ss = a.sig_scale
     out = dict(x=cx + C['th'][:, 0], y=cy + C['th'][:, 1], z=C['th'][:, 2], sx=C['sig'][:, 0] * ss[0], sy=C['sig'][:, 1] * ss[1], sz=C['sig'][:, 2] * ss[2], N=C['N'],
                on=np.ones(n, bool), kin=C['kin'], ton=C['ton'], toff=C['toff'], chi2=C['chi2'], dof=dof, good=good, chi2_on=C['chi2_on'], chi2_free=C['chi2_kin'],
@@ -212,6 +231,106 @@ def process_file(rd, fr, ctx, a, fi, nfr):
                 sig_med_nm_2_4k=[float(np.median(out['sx'][g2]) * px), float(np.median(out['sy'][g2]) * px), float(np.median(out['sz'][g2]) * 1000)],
                 coh=a.coh, t_read_network=tA, t_field=tC, t_total=time.time() - t0)
     return out, dict(M=diag['M'], d=diag['d']), summ
+
+
+# ---------------------------------------------------------------------------------------------------- front 'joint' (2026-11-27)
+def context_joint(c):
+    """fourpi.front 'joint' (DESIGN_4PI_v2): the SIMCODE detection network (fourpi.detection_network, default the joint solve's base) +
+    the 4Pi joint intensity solve (fourpi.joint_solve: jsolve4pi.pt) + the z-only sigma calibration (fourpi.sigma_scale, default the
+    joint solve's); FourPiSolve on the solve's K read-outs with their per-frame effective windows"""
+    from simcode.v1net.train_jsolve4pi import load_jsolve4pi
+    from simcode.v1net.train_pint import load_base
+    from simcode.v1net.sigma_scale import load as load_scale
+    f = c['fourpi']
+    if not f.get('joint_solve'): raise ValueError(f"{c['name']}: fourpi.front 'joint' needs fourpi.joint_solve (jsolve4pi.pt)")
+    if c['setup'] != 'fourpi': raise ValueError(f"{c['name']}: fourpi.front 'joint' is implemented for 4Pi-SIMFLUX (setup fourpi)")
+    if f.get('refine'): raise ValueError(f"{c['name']}: fourpi.refine is not supported with fourpi.front 'joint'")
+    A, J, M = load_jsolve4pi(f['joint_solve'], dev)
+    if f.get('detection_network'):
+        A, _ = load_base(f['detection_network'], dev)
+    cal = f.get('sigma_scale') or M.get('sigma_scale')
+    if A.window not in (f['window'], 4 * f['window']):
+        raise ValueError(f"{c['name']}: detection network for {A.window} planes, fourpi.window = {f['window']}")
+    pat0 = json.load(open(f['pattern_ref'])) if f['pattern'] else None
+    sv = FourPiSolve(J.lut, (('inc', 0.0),) * J.K, **setup_of(c).solve_kw(c, None)); sv.tab_lim = None; sv.coh_scale = f['coh']
+    sv.luts_angle = J.luts_angle
+    return dict(front='joint', A=A, J=J, meta=M, calib=load_scale(cal) if cal else None, stacked=A.window == 4 * f['window'],
+                pat0=pat0, sv=sv, px_nm=c['optics']['pixel_um'] * 1000)
+
+
+def process_file_joint(rd, fr, ctx, a, fi, nfr):
+    """stage A of fourpi.front 'joint': per chunk the registered sum (or the stacked channels) -> detection network -> merge (p >= p_nb,
+    z-only calibrated sigmas) -> native centres -> background start -> joint intensity solve on the chunk's native frames; per candidate
+    (p >= p_min, inside xlim, patches inside the crops, Y[..., 0] sum >= min_photons) the data / background / weight patches (float16),
+    the covariance-head output and the neighbours' geometry are kept in host RAM; stages B - D re-solve from them (solve_core)."""
+    from simcode.v1net import patch_int as PI, joint_learned as JL, joint_fourpi as J4
+    A, J, calib, stacked = ctx['A'], ctx['J'], ctx['calib'], ctx['stacked']
+    P, XLIM, H, W, C = fr.P, fr.xlim, fr.H, fr.W, fr.C
+    if P != J.P: raise ValueError(f'fourpi.patch {P} != the joint solve\'s patch {J.P}')
+    T = a.window; h = P // 2; Q = P * P
+    p_nb = getattr(a, 'p_nb', 0.3); jb = int(getattr(a, 'joint_batch', 4))
+    plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
+    pf = Prefetch(rd, plan)
+    keys = ('w', 'cx', 'cy', 'doff', 'img', 'bt', 'Wp', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc', 'nb_dxy', 'nb_z', 'nb_doff',
+            'nb_shift', 'nb_have')
+    acc = {k: [] for k in keys}
+    grids = fr.native_grids()
+    t0 = time.time()
+    for a0, a1 in plan:
+        raw = pf.read(a0, a1)
+        with torch.no_grad():
+            E = fr.to_e(raw); nW = E.shape[0] // T
+            if nW == 0: continue
+            En = E[:nW * T].reshape(nW, T, C, H, W)
+            for s0 in range(0, nW, jb):
+                Eb = En[s0:s0 + jb]; nb = len(Eb)
+                X = Eb.reshape(nb * T, C, H, W)
+                Rf = fr.registered_stack(X).reshape(nb, T * C, H, W) if stacked else fr.registered_sum(X).reshape(nb, T, H, W)
+                out = A(Rf)
+                r = PI.calibrated_rows(out, A, p_nb, calib)
+                if not len(r['p']): continue
+                bgreg = JL.a_bg_frames(A, out)
+                b = r['b'].long(); x, y = r['x'].float(), r['y'].float()
+                cx = torch.round(x).long().clamp(0, W - 1); cy = torch.round(y).long().clamp(0, H - 1)
+                _, ctr, doff = fr.native_centres(cy, cx)
+                det = dict(b=b, x=x, y=y, dxy=torch.stack([x - cx.float(), y - cy.float()], 1), z=r['z'].float(), ctr=ctr.long(), doff=doff,
+                           p=r['p'].float(), N=r['N'].float(), sx=r['sx'].float(), sy=r['sy'].float(), sz=r['sz'].float())
+                b0 = J4.native_bg_start(bgreg, grids[None].expand(nb, -1, -1, -1, -1), Eb, stacked)
+                o = J(Eb, b0, det)
+                dd = nn_dist(b, cx, cy)
+                valid = o['patches']['valid'].reshape(len(b), -1).all(1)
+                kp = ((det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1) & valid
+                      & (o['Y'][..., 0].sum((1, 2)) >= a.min_photons))
+                k = torch.nonzero(kp)[:, 0]
+                if not len(k): continue
+                rec = J4.neighbour_record(det, o['nbr'])
+                sig = torch.stack([det['sx'], det['sy'], det['sz']], 1).clamp(min=1e-6)
+                vals = (('w', b + s0 + a0 // T), ('cx', cx), ('cy', cy), ('doff', doff), ('img', o['patches']['y'].half()),
+                        ('bt', o['bt'].half()), ('Wp', o['Wp'].half()), ('ah', o['a_head']), ('dxy', det['dxy']), ('z', det['z']),
+                        ('ls', sig.log()), ('I', o['Y'][..., 0].sum(2)), ('pdet', det['p']), ('nn', dd), ('bgc', o['bt'].mean((1, 3))),
+                        *[(kk, rec[kk]) for kk in ('nb_dxy', 'nb_z', 'nb_doff', 'nb_shift', 'nb_have')])
+                for kk, v in vals:
+                    acc[kk].append(v[k].cpu().numpy())
+    pf.close()
+    R = {k: np.concatenate(v) if v else np.zeros(0) for k, v in acc.items()}; del acc
+    n = len(R['w'])
+    tA = time.time() - t0
+    mem = sum(R[k].nbytes for k in ('img', 'bt', 'Wp')) / 1e9
+    print(f'{a.cell} {fi}: {n} candidates ({n / max(nfr // T, 1):.1f} per window), patches {mem:.2f} GB in RAM, read + detection network + joint solve {tA:.0f}s', flush=True)
+
+    def chunk_out(j, at=None):
+        if at is not None: raise NotImplementedError("fourpi.front 'joint': no re-placed windows (fourpi.refine)")
+        g = lambda k: torch.tensor(R[k][j], device=dev)
+        m = len(j)
+        rec = dict(nb_dxy=g('nb_dxy').float(), nb_z=g('nb_z').float(), nb_doff=g('nb_doff').float(), nb_shift=g('nb_shift'), nb_have=g('nb_have'))
+        det, nbr = J4.stored_det(J, g('dxy').float(), g('z').float(), g('doff').float(), rec)
+        with torch.no_grad():
+            o = J.solve_core(det, nbr, g('img').float().reshape(m, T, C, Q), g('bt').float().reshape(m, T, C, Q),
+                             g('Wp').float().reshape(m, T, C, Q), a_head=g('ah').float())
+        o['bgc'] = g('bgc').float(); o['cs'] = torch.exp(g('ah').float()).mean(1)
+        return dict(Y=o['Y'], Lb=o['Lb'], dxy=det['dxy'], z=det['z'], ls=g('ls').float(), W=o['W'], Wsum=o['Wsum'],
+                    sb=torch.full((m, 4), a.sb, device=dev)), o
+    return solve_file(R, chunk_out, J.K, ctx, a, fi, nfr, t0, tA, (), (H, W))
 
 
 def unwrap(C, cx, cy, zprior, Tsum, a, resolve, T):

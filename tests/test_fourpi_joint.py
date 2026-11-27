@@ -9,6 +9,7 @@ Run: CUDA_VISIBLE_DEVICES=<gpu> python tests/test_fourpi_joint.py <4Pi work fold
                           covariance have sd ~ 1, mean ~ 0 (unbiased solve)
   test_solve_truth        FourPiSolve on the joint-solve outputs (noise free, per-frame windows) returns the true x, y, z
   test_gradients          the loss reaches the weight / background network and the covariance head; finite
+  test_stored_resolve     the pipeline's re-solve from stored patches + neighbour geometry equals the forward solve
   test_shared_weights     w_frames 'shared': one window per channel for all frames (FourPiSolve's frame-shared path)
   test_per_angle          per-angle LUTs: templates per frame (Tg = 6); with the same LUT for both angles identical read-outs
 """
@@ -196,6 +197,25 @@ def test_per_angle(work4pi):
     print('  ok per angle')
 
 
+def test_stored_resolve(work4pi):
+    """the pipeline's re-solve of a candidate subset from its stored patches and neighbour geometry equals the forward solve"""
+    lut = _lut(work4pi)
+    if lut is None: return
+    from simcode.v1net import joint_fourpi as J4
+    frames, mu, b0, det, own, gt = _scene(lut, nw=6, sep=2.0, noise=True, seed=11)
+    J = _net(lut)
+    with torch.no_grad():
+        o = J(frames, b0, det)
+        rec = J4.neighbour_record(det, o['nbr'])
+        j = torch.tensor([1, 4, 7, 10], device='cuda')
+        d2, nbr2 = J4.stored_det(J, det['dxy'][j], det['z'][j], det['doff'][j], {k: v[j] for k, v in rec.items()})
+        o2 = J.solve_core(d2, nbr2, o['patches']['y'][j].reshape(len(j), 6, 4, -1), o['bt'][j], o['Wp'][j], a_head=o['a_head'][j])
+    e = max(float((o2['Y'] - o['Y'][j]).abs().max()/o['Y'][j].abs().max()), float((o2['W'] - o['W'][j]).abs().max()/o['W'][j].abs().max()))
+    print(f'  stored re-solve vs forward: max rel diff {e:.2e}')
+    assert e < 1e-4
+    print('  ok stored re-solve')
+
+
 def test_shared_weights(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
@@ -212,6 +232,6 @@ def test_shared_weights(work4pi):
 
 if __name__ == '__main__':
     w = sys.argv[1] if len(sys.argv) > 1 else None
-    for f in (test_perframe_windows, test_exact_and_pair, test_noise_zscores, test_solve_truth, test_gradients, test_per_angle, test_shared_weights):
+    for f in (test_perframe_windows, test_exact_and_pair, test_noise_zscores, test_solve_truth, test_gradients, test_per_angle, test_stored_resolve, test_shared_weights):
         print(f.__name__, flush=True); f(w)
     print('ALL OK')

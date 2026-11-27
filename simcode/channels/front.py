@@ -12,6 +12,8 @@ every channel at the mapped candidate position.
                      7 x 7 local maximum, > 8 robust sd and > 12 e, x inside xlim -> (window, row, col, score)
       patches(E, w, cy, cx, window)  per channel the P x P patch centred on round(mapped position) of every candidate
                      -> img [n, window, C, P, P], doff [n, C, 2] (sub-pixel rest of the mapped position), ok [n]
+      native_centres(cy, cx) -> mxy, ctr, doff (the mapped candidate pixel per channel); native_grids() the forward-map sampling
+                     grids of the channel crops (the 4Pi joint intensity solve: detection-network background into the channels)
   nn_dist(w, cx, cy)   distance to the nearest other candidate of the same window
   blur(img, s)         separable Gaussian blur (replicate padding)
 """
@@ -69,6 +71,15 @@ class ChannelFront:
             s += r if self.weights[c] == 1.0 else self.weights[c] * r
         return s
 
+    def registered_stack(self, X):
+        """[n, C, H, W] -> [n, C, H, W]: every channel resampled into channel-0 coordinates (bilinear), times its weight (the
+        registered_sum before the sum; the stacked input of a 4Pi detection network)"""
+        out = [X[:, 0] * self.weights[0]]
+        for c in range(1, self.C):
+            r = F.grid_sample(X[:, c:c + 1], self.grid[c].expand(X.shape[0], -1, -1, -1), mode='bilinear', padding_mode='border', align_corners=True)[:, 0]
+            out.append(r * self.weights[c])
+        return torch.stack(out, 1)
+
     def detect(self, E, window=6):
         H, W, x0, x1 = self.H, self.W, *self.xlim
         nW = E.shape[0] // window
@@ -85,15 +96,31 @@ class ChannelFront:
         w, cy, cx = torch.nonzero(pk, as_tuple=True)
         return w, cy, cx, fl[w, cy, cx]
 
+    def native_centres(self, cy, cx):
+        """candidate pixels (ch0) -> mxy [n, C, 2] (mapped position in every channel crop), ctr = round(mxy), doff = mxy - ctr"""
+        cxs, cys = [cx.float()], [cy.float()]
+        for c in range(1, self.C):
+            mx, my = self.maps[c]; cxs.append(mx[cy, cx]); cys.append(my[cy, cx])
+        mxy = torch.stack([torch.stack(cxs, 1), torch.stack(cys, 1)], -1)                 # [n,C,2]
+        ctr = torch.round(mxy)
+        return mxy, ctr, mxy - ctr
+
+    def native_grids(self):
+        """[C, H, W, 2] grid_sample grids: every pixel of channel crop c -> its ch0 position (forward map), normalised (cached)"""
+        if getattr(self, '_ngrid', None) is None:
+            yy, xx = np.mgrid[0:self.H, 0:self.W].astype(np.float64)
+            g = []
+            for c in range(self.C):
+                x0, y0 = self.pm.fwd(c, xx, yy)
+                g.append(np.stack([x0 / (self.W - 1) * 2 - 1, y0 / (self.H - 1) * 2 - 1], -1))
+            self._ngrid = torch.tensor(np.stack(g), device=self.dev, dtype=torch.float32)
+        return self._ngrid
+
     def patches(self, E, w, cy, cx, window=6):
         """-> img [n, window, C, P, P], doff [n, C, 2], ok [n]"""
         P, C, H, W = self.P, self.C, self.H, self.W
         h = P // 2
-        cxs, cys = [cx.float()], [cy.float()]
-        for c in range(1, C):
-            mx, my = self.maps[c]; cxs.append(mx[cy, cx]); cys.append(my[cy, cx])
-        mxy = torch.stack([torch.stack(cxs, 1), torch.stack(cys, 1)], -1)                 # [n,C,2]
-        ctr = torch.round(mxy); doff = mxy - ctr
+        mxy, ctr, doff = self.native_centres(cy, cx)
         ix = ctr[..., 0].long() - h; iy = ctr[..., 1].long() - h                           # [n,C]
         ok = ((ix >= 0) & (ix + P <= W) & (iy >= 0) & (iy + P <= H)).all(1)
         ix = ix.clamp(0, W - P); iy = iy.clamp(0, H - P)
