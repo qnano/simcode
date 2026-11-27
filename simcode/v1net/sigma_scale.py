@@ -17,12 +17,15 @@ Fit (python -m simcode.v1net.sigma_scale --model <v1net.pt> --live <args.json> -
 recipe, a seed not used in training, photon_label 'detected'), the pipeline's detection rule (infer.window_rows, default rule, p >= p_min),
 one-to-one matching per window (Hungarian, sqrt((dxy / 250 nm)^2 + (dz / 500 nm)^2) <= 1, as v1net_m1809/scripts/sim_eval6.py), matched
 emitters with true z in [zlo, zhi]; factor per bin = the 68.27 % quantile of |error / sigma| (robust sigma-equivalent of the z-score;
-the rms z-score is reported next to it, before and after, on a second, independent set of scenes)."""
+the rms z-score is reported next to it, before and after, on a second, independent set of scenes).
+4Pi-SIMFLUX (2026-11-27): --live a 4Pi live args json (scene 'fourpi'): simcode.v1net.sim4pi.Sim4Pi6 scenes at 64 px, 128 nm pixels,
+bins FOURPI_EDGES, true z in [-0.45, 0.45] um; the z-only calibration of the final design (--keys sz, the default)."""
 import json, os
 import numpy as np
 
 KEYS = ('sx', 'sy', 'sz', 'sNi')
 DEFAULT_EDGES = (0, 200, 400, 700, 1000, 1500, 2500, 1e9)
+FOURPI_EDGES = (0, 400, 800, 1500, 2500, 4000, 6000, 1e9)        # 4Pi-SIMFLUX detection network: window photons of all four channels
 DEFAULT_CROWD = dict(var='p_sum', radius_px=3.0, edges=[0, 0.25, 0.75, 1.5, 3.0, 1e9])
 
 
@@ -134,15 +137,17 @@ def calibration_batches(source, nb, seed, dev, net, plain, label_min):
             frames, targets = packet_to_batch(packet(q, label_min), label_min, dev)
             yield frames, plain_labels(targets, net.param_names)
     else:
+        from .sim4pi import Sim4Pi6
         for sc in source.scenes(nb, seed=seed):
-            yield sc['frames'][:, source.mid*6:(source.mid+1)*6].float().to(dev), source.labels(sc)
+            fr = sc['frames'] if isinstance(source, Sim4Pi6) else sc['frames'][:, source.mid*6:(source.mid+1)*6]
+            yield fr.float().to(dev), source.labels(sc)
 
 
-def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150.):
+def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=108.33):
     import torch
     from scipy.optimize import linear_sum_assignment
     from simcode.v1net import infer
-    PX = 108.33
+    PX = px_nm
     E = {k: [] for k in ('N', 'zt', 'Nt', 'ex', 'ey', 'ez', 'sx', 'sy', 'sz', 'eI', 'sI')}
     nwin = ngt = ndet = 0
     for f6, labels in calibration_batches(S6, nb, seed, dev, net, plain, label_min):
@@ -266,7 +271,8 @@ def main(argv=None):
     ap.add_argument('--nb', type=int, default=150, help='batches of 16 windows per set (fit set + an independent check set)')
     ap.add_argument('--seed', type=int, default=777001, help='scene seed of the fit set (check set: seed + 1); not a training seed')
     ap.add_argument('--p_min', type=float, default=0.63, help='detections used: p >= p_min (the tables\' selection)')
-    ap.add_argument('--zr', default='0,0.45', help='true-z range of the matched emitters (um)')
+    ap.add_argument('--zr', default=None, help='true-z range of the matched emitters (um); default 0,0.45 (4Pi scenes: -0.45,0.45)')
+    ap.add_argument('--edges', default=None, help='comma-separated N-hat bin edges (default DEFAULT_EDGES; 4Pi scenes: FOURPI_EDGES)')
     ap.add_argument('--label_min', type=float, default=150.0)
     ap.add_argument('--matrix_fit', default='rms', choices=('rms', 'quantile'),
                     help="xyz_matrix: 'rms' (default, second moment) or 'quantile' (68.27 %% Mahalanobis-radius coverage; matrix_calibration)")
@@ -277,15 +283,20 @@ def main(argv=None):
     dev = 'cuda'
     net, meta = infer.load_model(a.model, None, dev, allow_base=True)      # a base V1Net: x / y / z factors only (no sNi)
     plain = meta.get('scene') == 'plain'
-    if plain:
+    from .sim4pi import is_fourpi, Sim4Pi6
+    fourpi = is_fourpi(a.live)
+    if fourpi:     # 4Pi-SIMFLUX detection network (2026-11-27): the 4Pi scenes of the run's live args, 64 px (the training size)
+        S6 = Sim4Pi6(a.live, a.seed, 16, size=64, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'detected'))
+    elif plain:
         from examples.baselines.decode_replay import Live
         S6 = Live(a.live, a.seed, 16, size=40, halo=0)
     else:
         S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
-    zr = tuple(float(v) for v in a.zr.split(','))
-    edges = list(DEFAULT_EDGES)
-    Ef = _collect(net, S6, a.nb, a.seed, a.p_min, dev, plain, a.label_min)
-    Ec = _collect(net, S6, a.nb, a.seed + 1, a.p_min, dev, plain, a.label_min)
+    zr = tuple(float(v) for v in (a.zr or ('-0.45,0.45' if fourpi else '0,0.45')).split(','))
+    edges = [float(v) for v in a.edges.split(',')] if a.edges else list(FOURPI_EDGES if fourpi else DEFAULT_EDGES)
+    pxn = 128.0 if fourpi else 108.33
+    Ef = _collect(net, S6, a.nb, a.seed, a.p_min, dev, plain, a.label_min, pxn)
+    Ec = _collect(net, S6, a.nb, a.seed + 1, a.p_min, dev, plain, a.label_min, pxn)
     default_key = 'xyz_matrix' if 'cov_xyz' in Ef else 'sz'
     keys = [k for k in (a.keys if a.keys is not None else default_key).split(',') if k]
     if 'xyz_matrix' in keys:
