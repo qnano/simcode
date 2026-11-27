@@ -9,6 +9,8 @@ Run: CUDA_VISIBLE_DEVICES=<gpu> python tests/test_fourpi_field.py <4Pi work fold
   test_solve_truth       FourPiSolve on the field-wide outputs (noise free) returns the true x, y, z
   test_gradients         loss -> weight / background network and covariance head (finite)
   test_shared_and_angle  w_frames 'shared' -> 5-D windows; per-angle LUTs (same LUT twice) -> identical read-outs
+  test_chunks            windows solved in memory chunks (field_mem_gb) give the same outputs as one batch
+  test_coincident        two detections at the same pixel (a merge failure): finite covariance blocks, FourPiSolve inputs finite
   test_local_equivalence isolated emitters (no overlaps): field-wide and local read-outs agree to the noise level of the background model
 """
 import math, os, sys
@@ -196,8 +198,42 @@ def test_local_equivalence(work4pi):
     print('  ok local equivalence')
 
 
+def test_chunks(work4pi):
+    lut = _lut(work4pi)
+    if lut is None: return
+    frames, mu, b0, det, own, gt = _scene(lut, nw=7, sep=2.0, noise=True, seed=17)
+    J = _field(lut)
+    with torch.no_grad():
+        o1 = J(frames, b0, det)
+        J.field_mem_gb = 1e-6                # one window per chunk
+        o2 = J(frames, b0, det)
+    assert len(o2['chunks']) == 7
+    e = max(float((o1[k] - o2[k]).abs().max()/o1[k].abs().max()) for k in ('Y', 'W', 'Lb'))
+    ew = float((o1['Wsum'] - o2['Wsum']).abs().max())
+    print(f'  7 chunks vs one batch: max rel diff Y / W / Lb {e:.2e}, max abs diff Wsum {ew:.2e} (float32 round-off of the batched '
+          f'Cholesky on close pairs; Wsum of the template rows is a near-cancelling sum)')
+    assert e < 1e-3 and ew < 2e-2
+    print('  ok chunks')
+
+
+def test_coincident(work4pi):
+    lut = _lut(work4pi)
+    if lut is None: return
+    frames, mu, b0, det, own, gt = _scene(lut, nw=3, sep=2.0, noise=True, seed=19)
+    k = torch.arange(len(det['z']), device='cuda')[0::2]           # duplicate the first emitter of every window
+    det2 = {kk: torch.cat([v, v[k] + (0.01 if kk in ('x', 'y', 'dxy') else 0)]) if kk != 'b' else torch.cat([v, v[k]]) for kk, v in det.items()}
+    J = _field(lut)
+    with torch.no_grad():
+        o = J(frames, b0, det2)
+    ok = all(bool(torch.isfinite(o[kk]).all()) for kk in ('Y', 'W', 'Wsum', 'S', 'L0', 'Lb'))
+    print(f'  coincident detections: all outputs finite {ok}; sd(Y0) of a duplicate / of a single {float(o["S"][-1, 0, 0, 0, 0].sqrt()):.0f} / '
+          f'{float(o["S"][1, 0, 0, 0, 0].sqrt()):.0f}')
+    assert ok
+    print('  ok coincident')
+
+
 if __name__ == '__main__':
     w = sys.argv[1] if len(sys.argv) > 1 else None
-    for f in (test_dense_reference, test_exact_pair, test_noise_zscores, test_solve_truth, test_gradients, test_shared_and_angle, test_local_equivalence):
+    for f in (test_dense_reference, test_exact_pair, test_noise_zscores, test_solve_truth, test_gradients, test_shared_and_angle, test_chunks, test_coincident, test_local_equivalence):
         print(f.__name__, flush=True); f(w)
     print('ALL OK')

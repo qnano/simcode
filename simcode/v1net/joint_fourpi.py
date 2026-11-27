@@ -612,12 +612,16 @@ class JointFourPi(nn.Module):
         empty = d <= 1e-12*d.amax(-1, keepdim=True).clamp(min=1e-30)
         M = M + torch.diag_embed(empty.to(M.dtype))
         sc = torch.where(empty, torch.ones_like(d), d).clamp(min=1e-30).sqrt()
-        Ls, _ = torch.linalg.cholesky_ex(M/(sc[..., :, None]*sc[..., None, :]) + 1e-7*torch.eye(M.shape[-1], device=M.device))
+        Ms = M/(sc[..., :, None]*sc[..., None, :])
+        I = torch.eye(M.shape[-1], device=M.device)
+        Ls, info = torch.linalg.cholesky_ex(Ms + 1e-7*I)
+        for eps in (1e-6, 1e-5, 1e-4, 1e-3):      # nearly coincident detections: M is numerically singular (jitter on those systems only)
+            bad = (info > 0) | ~torch.isfinite(Ls).flatten(-2).all(-1)
+            if not bool(bad.any()): break
+            L2, i2 = torch.linalg.cholesky_ex(Ms + eps*I)
+            Ls = torch.where(bad[..., None, None], L2, Ls); info = torch.where(bad, i2, info)
         X = Ls.transpose(-1, -2) @ (sc[..., :, None]*Ainv)                                    # [B, T, C, U, U]
-        Xp = X.permute(0, 3, 4, 1, 2)                                                          # [B, U(row of X), U, T, C]
-        Xr = Xp[g['b'][:, None, None], torch.arange(X.shape[-1], device=X.device)[None, :, None], g['Rexp'][:, None, :]]   # [n, U, K, T, C]
-        Xr = Xr.permute(0, 3, 4, 1, 2)                                                         # [n, T, C, U, K]
-        return Xr.transpose(-1, -2) @ Xr
+        return self.field_rows(g, X.transpose(-1, -2) @ X)
 
     def field_response(self, o, X):
         """read-outs of an image X [B, T, C, H, W] through the FULL-field effective windows of every detection (not truncated to the
@@ -633,14 +637,76 @@ class JointFourPi(nn.Module):
         + geo, Ainv, Vf (field-wide window parts), trunc_l2 [n, T, C, K] (with self.field_diag: the fraction of each window's L2 energy
         outside its patch)"""
         frames, b0 = frames.float(), b0.float()
+        B = frames.shape[0]
+        chunks = self.field_chunks(det['b'].long(), B)
+        if len(chunks) == 1:
+            return self._forward_field(frames, b0, det)
+        # windows in chunks (memory: the dense systems are U^2 per window, frame and channel); the weight / background network
+        # sees the whole batch, as without chunks
+        dets, pre = [], []
+        mu0f = torch.zeros_like(frames); ownf = torch.zeros_like(frames)
+        for ch in chunks:
+            chv = torch.as_tensor(ch, device=frames.device)
+            remap = torch.full((B,), -1, dtype=torch.long, device=frames.device); remap[chv] = torch.arange(len(ch), device=frames.device)
+            sel = torch.nonzero(remap[det['b'].long()] >= 0)[:, 0]
+            dc = {k: (v[sel] if torch.is_tensor(v) and v.dim() and len(v) == len(det['b']) else v) for k, v in det.items()}
+            dc['b'] = remap[det['b'].long()[sel]]
+            fr_c = frames[chv]
+            g = self.field_geometry(dc, len(ch), *frames.shape[-2:])
+            m0, u0, own0 = self.field_pass0(g, fr_c, b0[chv])
+            with torch.no_grad():
+                mu0f[chv] = m0; ownf[chv] = paint(fr_c.shape, g['b'], g['ctr'], own0, frames.device)
+            dets.append((chv, sel, dc)); pre.append(dict(g=g, u0=u0, own0=own0))
+        m, eta = self.field_maps(frames, b0, ownf, mu0f)
+        outs = [self._forward_field(frames[chv], b0[chv], dc, dict(pr, mu0f=mu0f[chv], m=m[chv], eta=eta[chv]))
+                for (chv, sel, dc), pr in zip(dets, pre)]
+        n = len(det['b']); order = torch.cat([sel for _, sel, _ in dets])
+        inv = torch.empty_like(order); inv[order] = torch.arange(n, device=order.device)
+        out = {}
+        for k, v in outs[0].items():
+            if k in ('m', 'eta', 'bgmap'):
+                out[k] = torch.zeros(B, *v.shape[1:], device=v.device, dtype=v.dtype)
+                for (chv, _, _), o in zip(dets, outs): out[k][chv] = o[k]
+            elif k == 'patches':
+                out[k] = {kk: torch.cat([o[k][kk] for o in outs])[inv] for kk in v}
+            elif torch.is_tensor(v) and v.dim() and k not in ('Ainv', 'Vf'):
+                out[k] = torch.cat([o[k] for o in outs])[inv]
+            elif k in ('n_unknowns',):
+                out[k] = max(o[k] for o in outs)
+            elif k == 'n_pairs':
+                out[k] = sum(o[k] for o in outs)
+        out['chunks'] = [dict(windows=chv, geo=o['geo'], Ainv=o['Ainv'], Vf=o['Vf']) for (chv, _, _), o in zip(dets, outs)]
+        return out
+
+    def field_chunks(self, b, B):
+        """windows grouped so that the dense systems of a group stay below field_mem_gb (about 12 U^2 floats per window, frame and
+        channel incl. the solve's temporaries); one group when everything fits"""
+        budget = float(getattr(self, 'field_mem_gb', 4.0))*1e9
+        kd = self.Kt + (1 if self.export_flat else 0)
+        cnt = torch.bincount(b, minlength=B).cpu().numpy() if len(b) else np.zeros(B, int)
+        cost = 12*4*self.T*self.C*(cnt*kd + 3.0)**2
+        if cost.sum() <= budget or B == 1:
+            return [list(range(B))]
+        out, cur, acc = [], [], 0.0
+        for w in range(B):
+            if cur and acc + cost[w] > budget:
+                out.append(cur); cur, acc = [], 0.0
+            cur.append(w); acc += cost[w]
+        out.append(cur)
+        return out
+
+    def _forward_field(self, frames, b0, det, pre=None):
         B, T, C, H, W = frames.shape
         P = self.P; Q = P*P
-        g = self.field_geometry(det, B, H, W)
+        if pre is None:
+            g = self.field_geometry(det, B, H, W)
+            mu0f, u0, own0 = self.field_pass0(g, frames, b0)
+            with torch.no_grad():
+                ownf = paint(frames.shape, g['b'], g['ctr'], own0, frames.device)
+            m, eta = self.field_maps(frames, b0, ownf, mu0f)
+        else:
+            g, mu0f, u0, own0, m, eta = pre['g'], pre['mu0f'], pre['u0'], pre['own0'], pre['m'], pre['eta']
         n = g['n']
-        mu0f, u0, own0 = self.field_pass0(g, frames, b0)
-        with torch.no_grad():
-            ownf = paint(frames.shape, g['b'], g['ctr'], own0, frames.device)
-        m, eta = self.field_maps(frames, b0, ownf, mu0f)
         mu0w = mu0f.mean(1, keepdim=True).expand_as(mu0f) if self.nw == 1 else mu0f
         Vf = torch.exp(m)/(mu0w.clamp(min=self.eps) + self.vread)
         bt = b0 + eta*(b0.clamp(min=0) + 1).sqrt()
