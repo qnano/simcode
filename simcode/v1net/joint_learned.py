@@ -454,14 +454,19 @@ def fraction_slope_t(I, Ig, min_frac=0.1, red=None):
     return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
 
 
-def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, slope_min=20, red=None):
-    """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error) -> loss, parts.
+def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, slope_min=20, w_solve=0., red=None):
+    """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error, + w_solve x the
+    per-frame Gaussian NLL / 6 of the solve's own I_solve under its sandwich variance var_solve: o needs I_solve / var_solve) -> loss, parts.
     red (simcode.v1net.ddp.Reducer, data-parallel training; default None = unchanged): every mean (emitters, bg pixels) over all ranks."""
     if red is not None:
-        return _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, red)
+        return _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, w_solve, red)
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     loss = nll.mean()/6
     parts = dict(nll=float(nll.mean().detach()))
+    if w_solve > 0:      # anchor of the learned solve itself (2026-11-27): Gaussian NLL of I_solve under its sandwich variance (fixed)
+        vs = o['var_solve'].detach().clamp(min=1e-6)
+        l_s = (0.5*(Ig - o['I_solve'])**2/vs + 0.5*vs.log()).sum(1).mean()/6
+        loss = loss + w_solve*l_s; parts['solve'] = float(l_s.detach())
     if bg_true is not None and w_bg > 0:
         l_bg = (((o['bgmap'] - bg_true)**2)/(bg_true + 1.)).mean()
         loss = loss + w_bg*l_bg; parts['bg'] = float(l_bg.detach())
@@ -478,11 +483,15 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
     return loss, parts
 
 
-def _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, red):
+def _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, w_solve, red):
     """jsolve_loss of the global batch (red = ddp.Reducer)."""
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     m = red.mean(nll)
     loss, parts = m/6, dict(nll=float(m.detach()))
+    if w_solve > 0:      # the solve anchor: mean over the matched emitters of all ranks
+        vs = o['var_solve'].detach().clamp(min=1e-6)
+        l_s = red.mean((0.5*(Ig - o['I_solve'])**2/vs + 0.5*vs.log()).sum(1))/6
+        loss = loss + w_solve*l_s; parts['solve'] = float(l_s.detach())
     if bg_true is not None and w_bg > 0:
         l_bg = red.mean(((o['bgmap'] - bg_true)**2)/(bg_true + 1.))
         loss = loss + w_bg*l_bg; parts['bg'] = float(l_bg.detach())

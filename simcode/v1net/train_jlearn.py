@@ -13,7 +13,7 @@ N_i (tb.int_crlb), bias / RMSE vs CRLB by ESTIMATED N_i (jsolve/), z-scores, fra
 zero-initialised model = the Poisson-weighted soft-NN joint solve with the Fisher covariance (+ 3 % common-mode term).
 
 Config keys: live, seed, batch, size, halo, label_min, photon_label, calib, base, model {JointLearnedNet kwargs}, steps, lr, weight_decay,
-warmup, decay_every, decay_gamma, grad_clip, w_bg, w_frac, w_slope, slope_bins, p_joint, val_batches, log_every, save_every, out, resume, psf_template
+warmup, decay_every, decay_gamma, grad_clip, w_bg, w_frac, w_slope, slope_bins, w_solve (default 0: the NLL anchor of I_solve, jsolve_loss), p_joint, val_batches, log_every, save_every, out, resume, psf_template
 ('mean' | 'per_angle').
 Outputs: out/jsolve.pt (state dict), out/jsolve.json (model kwargs, base, calib, psf_template, p_joint), last.ckpt, train.log, tb/.
 Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jlearn --config RUN/run.json
@@ -74,7 +74,7 @@ def main(argv=None):
     ap.add_argument('--steps', type=int); ap.add_argument('--out', type=Path)
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
-               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, p_joint=0.5,
+               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, w_solve=0., p_joint=0.5,
                val_batches=16, log_every=500, save_every=5000, resume=True, psf_template='mean')
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
@@ -130,7 +130,7 @@ def main(argv=None):
 
     def validate(step):
         C.eval()
-        D, Z, Tt, E, CR, NL, SCL, D0 = [], [], [], [], [], [], [], []
+        D, Z, Tt, E, CR, NL, SCL, D0, RSOL = [], [], [], [], [], [], [], [], []
         mahalanobis = []
         nm = ng = 0
         with torch.no_grad():
@@ -143,6 +143,7 @@ def main(argv=None):
                 e, t = o['I'][ie].cpu().numpy(), v['Ni'].cpu().numpy()
                 D.append(e - t); Z.append((e - t)/o['sig'][ie].cpu().numpy()); Tt.append(t); E.append(e); NL.append(nll.cpu().numpy())
                 D0.append(o['I0'][ie].cpu().numpy() - t); SCL.append(o['scale'][ie].cpu().numpy())
+                RSOL.append(o['I_solve'][ie].sum(1).cpu().numpy()/np.maximum(t.sum(1), 1e-9))
                 CR.append(tb.cr_ni[bi][v['ig']])
                 nm += len(t); ng += v['n_gt']
         C.train()
@@ -173,7 +174,8 @@ def main(argv=None):
         tb.w.flush()
         return dict(val_nll=float(np.mean(c(NL))), fraction_slope=fs, fraction_slope_N1000=fs1k, matched=nm, recall=nm/max(ng, 1),
                     zstd=float(np.std(z)), scale_mean=float(sc_.mean()), scale_q=np.quantile(sc_, [.05, .5, .95]).tolist(),
-                    neg_frac=float((e < 0).mean()), int_crlb=res)
+                    neg_frac=float((e < 0).mean()), low_scale_share=float((sc_ < 0.6).mean()),
+                    solve_collapse_share=float((c(RSOL) < 0.3).mean()), int_crlb=res)
 
     C.train()
     nparam = sum(p.numel() for p in C.parameters())
@@ -188,10 +190,10 @@ def main(argv=None):
             continue
         o = run(v)
         ie = v['ie']
-        oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'])
+        oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'], I_solve=o['I_solve'][ie], var_solve=o['var_solve'][ie])
         # no background loss without a learned background (model.learn_bg false): the map has no free parameters
         loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'] if C.learn_bg else 0., cfg['w_frac'], cfg['w_slope'], cfg['slope_bins'],
-                                     **({'red': red} if red else {}))
+                                     w_solve=cfg['w_solve'], **({'red': red} if red else {}))
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)

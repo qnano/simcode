@@ -222,3 +222,23 @@ def test_learn_bg_off_uses_the_start(jf):
     loss, parts = JL.jsolve_loss(o, IPAIR, None, w_bg=0.)
     loss.backward()
     assert 'bg' not in parts and C.wout.weight.grad is not None and C.wout.weight.grad.abs().sum() > 0
+
+
+def test_solve_anchor_loss(jf):
+    """w_solve: the Gaussian NLL of I_solve under its (fixed) sandwich variance; w_solve 0 = the loss without it, bit for bit;
+    w_solve > 0 sends a gradient to the weight net through the solve."""
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    torch.manual_seed(1)
+    noisy = torch.poisson(fr)
+    C = net(learn_bg=False).train()
+    randomise_weights(C)
+    o = C(noisy, head, feat, bgA, det, jf, rn2=1.0)
+    l0, p0 = JL.jsolve_loss(o, IPAIR, None, w_bg=0.)
+    l1, p1 = JL.jsolve_loss(o, IPAIR, None, w_bg=0., w_solve=0.)
+    assert torch.equal(l0, l1) and 'solve' not in p1
+    l2, p2 = JL.jsolve_loss(o, IPAIR, None, w_bg=0., w_solve=0.2)
+    vs = o['var_solve'].clamp(min=1e-6)
+    ref = (0.5*(IPAIR - o['I_solve'])**2/vs + 0.5*vs.log()).sum(1).mean()/6
+    torch.testing.assert_close(l2 - l0, 0.2*ref)
+    C.zero_grad(); (l2 - l0).backward()
+    assert C.wout.weight.grad.abs().sum() > 0
