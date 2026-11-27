@@ -29,7 +29,7 @@ def test_input_statistics_use_a_separate_scene(monkeypatch):
     sim = Sim6.__new__(Sim6)
     sim.seed, sim.batch, sim.mid = 17, 1, 1
     sim.live = SimpleNamespace(source=SimpleNamespace(batch=lambda n: {'frames': torch.rand(n, 18, 4, 4)}))
-    monkeypatch.setattr(train_pint.PI, 'a_maps', lambda A, frames: (None, frames, frames + 1))
+    monkeypatch.setattr(train_pint.PI, 'a_maps', lambda A, frames, shared=False: (None, frames, frames + 1) + ((frames,) if shared else ()))
     calibration = []
     readout = SimpleNamespace(set_input_stats=lambda head, feat: calibration.append(head.clone()))
     for count in (1, 3):
