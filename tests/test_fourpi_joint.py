@@ -9,6 +9,7 @@ Run: CUDA_VISIBLE_DEVICES=<gpu> python tests/test_fourpi_joint.py <4Pi work fold
                           covariance have sd ~ 1, mean ~ 0 (unbiased solve)
   test_solve_truth        FourPiSolve on the joint-solve outputs (noise free, per-frame windows) returns the true x, y, z
   test_gradients          the loss reaches the weight / background network and the covariance head; finite
+  test_shared_weights     w_frames 'shared': one window per channel for all frames (FourPiSolve's frame-shared path)
   test_per_angle          per-angle LUTs: templates per frame (Tg = 6); with the same LUT for both angles identical read-outs
 """
 import json, math, os, sys
@@ -99,7 +100,8 @@ def test_exact_and_pair(work4pi):
     J = _net(lut)
     with torch.no_grad():
         o = J(frames, b0, det)
-    Ys = torch.einsum('ntckuv,ntcuv->ntck', o['W'], own)
+    from simcode.v1net.joint_fourpi import project
+    Ys = project(o['W'], own)
     rel = float((o['Y'] - Ys).abs().max()/Ys.abs().max())
     # Y[..., 0] = incoherent photons of the patch (template sum)
     flat = o['Wsum'][..., -1]; others = o['Wsum'][..., :-1]
@@ -194,8 +196,22 @@ def test_per_angle(work4pi):
     print('  ok per angle')
 
 
+def test_shared_weights(work4pi):
+    lut = _lut(work4pi)
+    if lut is None: return
+    from simcode.v1net.joint_fourpi import project
+    frames, mu, b0, det, own, gt = _scene(lut, nw=3, sep=2.0)
+    J = _net(lut, w_frames='shared')
+    with torch.no_grad():
+        o = J(frames, b0, det)
+    rel = float((o['Y'] - project(o['W'], own)).abs().max()/o['Y'].abs().max())
+    print(f'  frame-shared weights: W {tuple(o["W"].shape)}, Wsum {tuple(o["Wsum"].shape)}, |Y - W own| rel {rel:.2e}')
+    assert o['W'].dim() == 5 and o['Wsum'].dim() == 3 and rel < 2e-3
+    print('  ok shared weights')
+
+
 if __name__ == '__main__':
     w = sys.argv[1] if len(sys.argv) > 1 else None
-    for f in (test_perframe_windows, test_exact_and_pair, test_noise_zscores, test_solve_truth, test_gradients, test_per_angle):
+    for f in (test_perframe_windows, test_exact_and_pair, test_noise_zscores, test_solve_truth, test_gradients, test_per_angle, test_shared_weights):
         print(f.__name__, flush=True); f(w)
     print('ALL OK')

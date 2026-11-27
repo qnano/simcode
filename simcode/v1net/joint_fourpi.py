@@ -22,6 +22,9 @@ centre, z_j), per frame t, a local joint weighted least-squares fit:
 
 Per-angle PSFs (excitation-angle dependent 4Pi PSF, e.g. photoselection per SIM angle): luts_angle = [LUT angle 0, LUT angle 1] evaluates
 the templates of every frame with its angle's PSF (7 templates per (frame, channel)); None (default): one LUT for all frames.
+w_frames 'per_frame' (default, as the final widefield solve): per-frame log-weight / background maps -> per-frame effective windows
+W [n,T,C,K,P,P]; 'shared' (the frame-symmetric principle of v10pol): one map per channel from frame-mean context -> the same window
+for every frame, W [n,C,K,P,P] (FourPiSolve's frame-shared window path; with one PSF).
 Learned parts (zero-initialised: step 0 = the Poisson-weighted solve):
   * pass 0 (no gradient): the same fit with W = 1 / (mu + vread), n_irls0 iterations from mu = b0 -> mu0 (patch), own-model field.
   * weight / background network on the native channel fields (channels as batch + channel one-hot; frames, b0, pass-0 own-model field,
@@ -128,8 +131,11 @@ def model_image(a, G):
 class JointFourPi(nn.Module):
     def __init__(self, T=6, C=4, P=15, basis=BASIS, export_flat=True, nb_basis=('inc', 'cr', 'ci'), M=6, nb_r=11.5, n_irls0=3,
                  wch=48, wblk=4, ch=64, nblk=4, hidden=192, logw_clamp=1.5, learn_bg=True, ridge=1e-6, eps=1e-3, vread=VREAD,
-                 bf16=True, a_range=(-1.0, 3.0)):
+                 bf16=True, a_range=(-1.0, 3.0), w_frames='per_frame'):
         super().__init__()
+        if w_frames not in ('per_frame', 'shared'):
+            raise ValueError(f"w_frames {w_frames!r}: 'per_frame' or 'shared'")
+        self.w_frames = w_frames
         for k in tuple(basis) + tuple(nb_basis):
             if k not in BASIS: raise ValueError(f'basis {k!r}: one of {BASIS}')
         if basis[0] != 'inc': raise ValueError("basis[0] must be 'inc' (the photon read-out Y[..., 0])")
@@ -140,10 +146,11 @@ class JointFourPi(nn.Module):
         self.ncol = self.Kt + self.M*self.Kn + 3
         self.logw_clamp, self.learn_bg, self.ridge, self.eps, self.vread, self.bf16 = float(logw_clamp), bool(learn_bg), ridge, eps, float(vread), bf16
         self.a_range = tuple(a_range)
-        cin = 4*T + C
+        self.nw = T if w_frames == 'per_frame' else 1          # 'shared': frame-symmetric input, one weight / bg map for all frames
+        cin = 4*self.nw + C
         self.wcin = nn.Conv2d(cin, wch, 3, padding=1)
         self.wblk = nn.Sequential(*[ResBlock(wch, (1, 2, 4, 1, 2, 1)[i % 6]) for i in range(wblk)])
-        self.wout = nn.Conv2d(wch, T*(2 if self.learn_bg else 1), 1)
+        self.wout = nn.Conv2d(wch, self.nw*(2 if self.learn_bg else 1), 1)
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
         cin_e = 3*T*C + C + 2
         self.nsc = T*C + 7
@@ -153,7 +160,7 @@ class JointFourPi(nn.Module):
         self.ang = (0, 0, 0, 1, 1, 1)[:T] if T == 6 else (0,)*T
 
     def kwargs(self):
-        return dict(T=self.T, C=self.C, P=self.P, basis=list(self.basis), export_flat=self.export_flat, nb_basis=list(self.nb_basis), M=self.M,
+        return dict(T=self.T, C=self.C, P=self.P, w_frames=self.w_frames, basis=list(self.basis), export_flat=self.export_flat, nb_basis=list(self.nb_basis), M=self.M,
                     nb_r=self.nb_r, n_irls0=self.n_irls0, logw_clamp=self.logw_clamp, learn_bg=self.learn_bg, vread=self.vread, a_range=list(self.a_range))
 
     # -------------------------------------------------------------- templates and design
@@ -253,15 +260,20 @@ class JointFourPi(nn.Module):
         """weight / bg network on the native fields [B, T, C, H, W] -> m, eta [B, T, C, H, W] (eta = 0 without learn_bg)"""
         B, T, C, H, W = frames.shape
         wres = ((frames - mu0f)/(mu0f.clamp(min=self.eps) + self.vread).sqrt()).clamp(-8, 8)/2
-        x = torch.cat([norm_photons(frames), norm_photons(b0), norm_photons(own0), wres], 1)    # [B, 4T, C, H, W]
-        x = x.permute(0, 2, 1, 3, 4).reshape(B*C, 4*T, H, W)
+        if self.nw == 1:      # frame-symmetric context (frame means, residual rms): the window of every frame is the same
+            x = torch.cat([norm_photons(frames.mean(1, keepdim=True)), norm_photons(b0.mean(1, keepdim=True)),
+                           norm_photons(own0.mean(1, keepdim=True)), wres.pow(2).mean(1, keepdim=True).sqrt()], 1)
+        else:
+            x = torch.cat([norm_photons(frames), norm_photons(b0), norm_photons(own0), wres], 1)    # [B, 4T, C, H, W]
+        x = x.permute(0, 2, 1, 3, 4).reshape(B*C, 4*self.nw, H, W)
         oh = torch.eye(C, device=frames.device)[None].expand(B, C, C).reshape(B*C, C, 1, 1).expand(-1, -1, H, W)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
             h = self.wblk(F.gelu(self.wcin(torch.cat([x, oh], 1))))
-        o = self.wout(h.float()).reshape(B, C, -1, H, W).permute(0, 2, 1, 3, 4)               # [B, T or 2T, C, H, W]
-        m = o[:, :T].clamp(-self.logw_clamp, self.logw_clamp)
-        eta = o[:, T:] if self.learn_bg else torch.zeros_like(m)
-        return m, eta
+        o = self.wout(h.float()).reshape(B, C, -1, H, W).permute(0, 2, 1, 3, 4)               # [B, nw or 2 nw, C, H, W]
+        nw = self.nw
+        m = o[:, :nw].clamp(-self.logw_clamp, self.logw_clamp)
+        eta = o[:, nw:] if self.learn_bg else torch.zeros_like(m)
+        return m.expand(B, T, C, H, W), eta.expand(B, T, C, H, W)
 
     def solve(self, det, nbr, y, b0p, valid, m_p, eta_p, mu0p, a_head=None):
         """the learned local solve from patches: y / b0p / mu0p / m_p / eta_p [n, T, C, P, P], valid [n, C, P, P] -> dict
@@ -270,7 +282,10 @@ class JointFourPi(nn.Module):
         Q = P*P
         G, Bt = self.design(det, nbr)
         vf = valid[:, None].float().reshape(n, 1, C, Q)
-        Wp = torch.exp(m_p.reshape(n, T, C, Q))/(mu0p.reshape(n, T, C, Q).clamp(min=self.eps) + self.vread)*vf
+        mu0w = mu0p.reshape(n, T, C, Q)
+        if self.nw == 1:      # frame-shared weights: the frame mean of the pass-0 model
+            mu0w = mu0w.mean(1, keepdim=True).expand(n, T, C, Q)
+        Wp = torch.exp(m_p.reshape(n, T, C, Q))/(mu0w.clamp(min=self.eps) + self.vread)*vf
         bt = b0p.reshape(n, T, C, Q) + eta_p.reshape(n, T, C, Q)*(b0p.reshape(n, T, C, Q).clamp(min=0) + 1).sqrt()
         yq = y.reshape(n, T, C, Q).float()
         a, L, Gw = self.ls(G, yq, bt, Wp)
@@ -286,7 +301,10 @@ class JointFourPi(nn.Module):
             S = S + 1e-6*torch.diag_embed(S.diagonal(dim1=-2, dim2=-1))          # per-entry relative jitter (the rows differ by 1e6 in scale)
             L0 = torch.linalg.cholesky_ex(S)[0]
             own = model_image(a[..., :self.Kt], G[:, :, :, :self.Kt])
-        out = dict(Y=Y, W=Weff.reshape(n, T, C, self.K, P, P), Wsum=Weff.sum(-1), S=S, L0=L0, a_all=a, mu1=mu1, bt=bt, Wp=Wp,
+        Wx, Wsx = Weff.reshape(n, T, C, self.K, P, P), Weff.sum(-1)
+        if self.nw == 1 and G.shape[1] == 1:   # frame-shared weights and one PSF: the same window for every frame (FourPiSolve's [n,4,K,P,P])
+            Wx, Wsx = Wx[:, 0], Wsx[:, 0]
+        out = dict(Y=Y, W=Wx, Wsum=Wsx, S=S, L0=L0, a_all=a, mu1=mu1, bt=bt, Wp=Wp,
                    Bt=Bt, own=own, G=G)
         if a_head is None:
             a_head = self.cov_head(det, nbr, yq, mu1, V, own, Bt, S) if n else torch.zeros(0, T + C*self.K, device=y.device)
@@ -347,6 +365,13 @@ class JointFourPi(nn.Module):
 
 
 # ------------------------------------------------------------------------------------------------ loss
+def project(W, img):
+    """read-outs of images img [n, T, C, P, P] through windows W [n, T, C, K, P, P] (per frame) or [n, C, K, P, P] (shared)"""
+    if W.dim() == 5:
+        return torch.einsum('nckuv,ntcuv->ntck', W, img)
+    return torch.einsum('ntckuv,ntcuv->ntck', W, img)
+
+
 def block_nll(r, L):
     """sum over the (t, c) blocks of the Gaussian NLL of r [n, T, C, K] under the Cholesky factors L [n, T, C, K, K] -> [n]"""
     z = torch.linalg.solve_triangular(L, r[..., None], upper=False)[..., 0]
@@ -387,8 +412,7 @@ def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_sl
                        learn_bg=True):
     """o = JointFourPi.forward output, ie [m] matched target indices, mu_star [m, T, C, P, P] their true own images -> loss, parts"""
     n, T, C, K = o['Y'][ie].shape
-    W = o['W'][ie]
-    Ys = torch.einsum('ntckuv,ntcuv->ntck', W, mu_star)
+    Ys = project(o['W'][ie], mu_star)
     r = o['Y'][ie] - Ys
     nobs = T*C*K
     nll, z = block_nll(r, o['Lb'][ie])

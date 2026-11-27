@@ -123,16 +123,36 @@ Only the target's coefficients are kept, so every detection has its own small sy
 
 Why local instead of one field-wide system:
 
-* The effective windows live **exactly** on the target's 15x15 patch, which is the support of FourPiSolve's LUT windows. A
-  field-wide system has windows on the union of the neighbours' supports, and those would have to be truncated.
-* Neighbours are still handled jointly (their templates are nuisance columns). The only loss is that a neighbour's
-  coefficients are estimated from the overlap pixels only.
-* It batches over candidates, fits the existing per-candidate pipeline, and its memory does not grow with the field.
+* The effective windows live on the target's 15x15 patch, the support of FourPiSolve's LUT windows. (A field-wide system is
+  also exact for the target's model image, because its stamp is that patch. Its windows extend over the neighbours' pixels,
+  though, and are cut to the patch for FourPiSolve. The cut is harmless only to the extent that the true PSF tails beyond 15
+  px are negligible, the same assumption as here.)
+* Neighbours are still handled jointly (their templates are nuisance columns). The loss is that a neighbour's coefficients
+  are estimated from the overlap pixels only, rather than from its whole stamp.
+* It batches over candidates, fits the existing per-candidate pipeline (patches in host RAM; phases C and D re-solve from
+  stored patches), and needs no tiling of the native channel crops.
 * The pass-2 option (`refine`: re-place the windows at the solved position) remains possible, because the solve is
   recomputed from stored patches.
 
 The 4 coherent channels are independent given the emitter. Frames are independent too. So the 24 (t, c) blocks have no
 cross-covariance for fixed weights, which is exactly FourPiSolve's block-diagonal interface.
+
+### 3.2b Excitation-angle dependence of the PSF (checked 2026-11-27)
+
+The 4Pi PSF in use (NPC_pol, PolarizedFourPiPSF) has a **detection-side** polarisation model only: a retarder per arm and an
+analyser per channel. Its emission dipole tensor is isotropic, because the state has no `psf_dipole_M`. The 4Pi LUT has axes
+(phase, channel), with no angle axis. v10pol, FourPiSolve and the multichannel simulator all use one PSF for both SIM angles;
+the only per-angle term is the 4Pi phase offset delta_a. The torch-psf FourPiPSF does support an emission-dipole tensor, and
+dipole-component spline banks. A per-angle photoselection (the 4Pi analogue of the widefield gamma / zeta per axis) would
+therefore be one LUT per SIM angle. No per-angle 4Pi PSF fit exists yet; fitting one is a PSF-fit task for the laptop session.
+
+The code supports per-angle PSFs throughout (off by default; bit-identical when off):
+
+* `JointFourPi.luts_angle`: the templates of every frame come from its excitation angle's LUT. That is still **7 templates per
+  (frame, channel)**, now from the per-angle PSF, Tg = 6 template groups.
+* `FourPiSolve.luts_angle`: the per-frame window path evaluates each frame's angle LUT.
+* `MultiChannelAcquisitionSim(psf_state_angle1=...)` and Sim4Pi6 live key `psf_angle1`: each angle is rendered with its own PSF,
+  and the PSF bank applies the same perturbation draws to both angles.
 
 ### 3.3 Learned weights and background (as widefield)
 
@@ -147,6 +167,11 @@ cross-covariance for fixed weights, which is exactly FourPiSolve's block-diagona
   per frame and per channel the log-weights m (clamped to +-1.5 = `logw_clamp`) and the background correction eta
   (`learn_bg true`): W = exp(m) / (mu0 + vread), b~ = b0 + eta sqrt(b0 + 1). The output layer is zero-initialised, so step 0
   is the Poisson-weighted solve.
+* `w_frames`: 'per_frame' (default, as the final widefield solve) or 'shared'. 'shared' is v10pol's frame-symmetric
+  principle: one log-weight and background map per channel from frame-mean context. It gives the same effective window for
+  every frame, `W [n,4,K,P,P]`, for FourPiSolve's existing frame-shared path. With 'shared', the window of frame t is linear in
+  frame t's pixels only, which removes the mechanism by which learned weights compress the SIM modulation. The per-frame
+  default relies on the slope term and the anchor instead. Section 3.5 compares the two.
 * **Sandwich covariance** per (t, c) block: S = W_eff diag(mu1 + vread) W_eff^T, with mu1 the model after the learned solve.
 * **Per-detection covariance head** (patch trunk on the target's 24 frames, the model of the others, the weighted residual and
   its own template; scalars: log diag S, overlap, p, sigmas, z, N). It gives Lb_tc = chol(D S D + 1e-3 diag S), with
@@ -170,6 +195,35 @@ cross-covariance for fixed weights, which is exactly FourPiSolve's block-diagona
 * Schedule as jsolve_v4b: AdamW 2e-4, wd 1e-4, 500 warm-up, x0.5 every 10k, 40k steps, clip 1, batch 32 x 64^2 (4Pi smoke:
   smaller), seed 20261127. Monitors: low-signal share (sum Y0 / sum Y0* < 0.3), slope per family, z-scores of r under Lb,
   bias vs. the per-(t, c) photon CRLB.
+
+### 3.5 Comparison with the laptop note `DESIGN_4PI_final.md` (2026-11-27, the "component joint solve")
+
+| | laptop: component joint solve | this note |
+|---|---|---|
+| system | field-wide per (window, channel), 64 px channel tiles + 8 px halo | local per detection (its 15x15 patches), neighbours as nuisance columns |
+| read-outs per (t, c) | K = 3: inc, cr, ci (fallback: neighbour / bg subtraction + v10pol's 4 windows) | K = 7: inc, cr, ci, dx, dy, dz + flat (option: any subset, e.g. K = 4) |
+| weights | frame-shared per channel, frame-symmetric context | per frame (final widefield); 'shared' option |
+| background correction | off at the start, then frame-shared, coarse | per frame, per pixel (final widefield `learn_bg`), anchor + clamp |
+| FourPiSolve input | existing frame-shared W path, `W[n,4,3,P,P]` | per-frame `W[n,6,4,7,P,P]`: the same exact-W model in `readout_k` with a frame axis (one branch, no separate model); 'shared' uses the existing 5-D path |
+| covariance | sandwich x cs >= 1 | sandwich with learned per-(t, c, k) log-scales in [-1, 3] |
+| information term | v10pol's solve-aware loss `L_4pi` | none: with identity response, the anchor's log-det is the information in coefficient space; `L_4pi` can be added |
+
+On K: the information check (section 3.1) puts K = 3 (inc, cr, ci) at **+4-14 % z and +8-14 % x** over the pixel CRLB,
+slightly behind even v10's canonical four windows. The laptop note's expectation that K = 3 "should match or beat the previous
+design" rested on the old info4pi.py, which was not rerun. K = 7 is within 0.3-6 % (z) and 1-2 % (x). I keep K = 7. The
+laptop note's own fallback ("if only the edges fail, first try K = 6: + the shift components") points the same way.
+
+Points adopted from the laptop note:
+* the 'shared' weight option (frame-symmetric context) as the ablation of the per-frame default;
+* the measured photon-scale conversion check of Y[..., 0] against v10's mf on the same detections (section 5.2);
+* monitors: variance inflation S / S_Fisher per channel and read-out, and the mean log-weight on emitter cores against
+  background;
+* optional `L_4pi` (`emitter/fourpi.solve_loss` with this solve's W and L0) if the paired simulation shows a z-precision loss.
+
+Points not adopted, and why:
+* `learn_bg` off at the start. The final widefield design has `learn_bg` true with the anchor and clamp, which removed the
+  collapse. The per-frame background start here is the detection network's maps, and the bg term trains the correction.
+  `learn_bg false` stays a config option.
 
 ## 4. Pipeline integration (`simcode/processing/fourpi.py`)
 
@@ -221,8 +275,12 @@ detection network (`train6 --config det.json`, scene source `fourpi`) -> `bn_rec
 
 ## 7. Open points for the user
 
-1. K = 7 basis (default) vs the requested 4 templates (kept as an option). The information table above is the reason.
+1. K = 7 basis (default) vs the requested 4 templates and the laptop note's K = 3 (both options). The information table
+   above is the reason.
 2. Local joint solve (per target patch, neighbours as nuisance columns) instead of one field-wide system: exact window
    interface and patch memory. A field-wide variant can be added if the paired simulation shows neighbour leakage.
 3. Acceptance margins from the v5 bootstrap (section 5.4): confirm the rule.
 4. The PSF bank's coherence range widened to gamma x 0.75-1.4 (the real contrast is 1.3x the model).
+5. A per-angle (excitation-dependent) 4Pi PSF fit: supported by the code (section 3.2b), not fitted yet.
+6. Per-frame (default) vs frame-shared weights: the paired simulation decides; both are trained only if the user wants the
+   ablation.
