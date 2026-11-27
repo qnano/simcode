@@ -4,7 +4,8 @@ gradient on the full batch, for the losses of the three trainers:
     also the BatchNorm running statistics after the step = those of the full batch;
   * patch intensity network (train_pint): pint_loss with the ddp.Reducer (plain, joint + binned slope term), gradients summed by
     ddp.allreduce_grads;
-  * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, bg map, fraction, slope terms).
+  * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, bg map, fraction, slope terms; with and without the
+    solve anchor w_solve).
 The 2 ranks run on ONE GPU (gloo backend with CUDA tensors; NCCL refuses two ranks on one device), small models / batches: real live
 scenes of the m1809 recipe (live_v3.args.json) and the frozen base_v4 detection network for the intensity trainers.
 Run with CUDA_VISIBLE_DEVICES=<one GPU>; skipped without CUDA or the m1809 files."""
@@ -29,7 +30,7 @@ SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, unet_sh
 DET_CASES = [dict(), dict(bg_frames=6), dict(cov='full_xyz')]
 PINT_CASES = [(dict(ch=16, nblk=2, n_proj=4, hidden=32, bf16=False), dict()),
               (dict(ch=16, nblk=2, n_proj=4, hidden=32, bf16=False, joint=True, pos_refine=True), dict(w_slope=1., slope_bins=[0, 600], slope_min=5))]
-JS_CASES = [dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None)]
+JS_CASES = [dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None), dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None, w_solve=0.5)]
 JS_MODEL = dict(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False)
 
 
@@ -209,6 +210,11 @@ def _split_js(v, rank):
     return out
 
 
+def _js_out(o, ie):
+    """the loss input of train_jlearn (matched emitters)."""
+    return dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'], I_solve=o['I_solve'][ie], var_solve=o['var_solve'][ie])
+
+
 def _js_worker(rank, tmp):
     from simcode.v1net import ddp, joint_learned as JL
     ctx, D = _init(rank, tmp)
@@ -220,7 +226,7 @@ def _js_worker(rank, tmp):
         v = _split_js(D['v'], rank)
         o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], None, bg_t0=v['bg_t0'])
         ie = v['ie']
-        loss, _ = JL.jsolve_loss(dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap']), v['Ni'], v['bg_true'], red=red, **lk)
+        loss, _ = JL.jsolve_loss(_js_out(o, ie), v['Ni'], v['bg_true'], red=red, **lk)
         loss.backward()
         ddp.allreduce_grads(C.parameters())
         res.append(dict(loss=float(loss.detach()), n=len(ie), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
@@ -247,8 +253,8 @@ def test_jsolve_gradient_equals_full_batch():
         sd0 = {k: x.clone() for k, x in C.state_dict().items()}
         o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], None, bg_t0=v['bg_t0'])
         ie = v['ie']
-        loss, parts = JL.jsolve_loss(dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap']), v['Ni'], v['bg_true'], **lk)
-        assert 'slope' in parts and 'frac' in parts, parts
+        loss, parts = JL.jsolve_loss(_js_out(o, ie), v['Ni'], v['bg_true'], **lk)
+        assert 'slope' in parts and 'frac' in parts and (('solve' in parts) == (lk.get('w_solve', 0) > 0)), parts
         loss.backward()
         cases.append(dict(sd0=sd0, loss=float(loss.detach()), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
     keep = ('frames', 'head', 'feat', 'bgA', 'det', 'ie', 'Ni', 'rn2', 'bg_true', 'angle', 'bg_t0')
