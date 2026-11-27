@@ -113,16 +113,20 @@ def perturbed_states(st, n, rng, gamma_rng=(0.75, 1.1)):
 class MultiChannelAcquisitionSim:
     def __init__(self, psf_state, H=64, W=64, cells=None, n_psf=6, P=17, dev='cuda', seed=0, wsd=1.0, sub=2,
                  patterns=True, phase_field_deg=60.0, reg_shift_sd=0.0, reg_lin_sd=0.0, T=6, zlut=(-0.6, 0.6), work=None,
-                 gamma_rng=(0.75, 1.1)):
+                 gamma_rng=(0.75, 1.1), psf_state_angle1=None):
         """cells: list of CellSpec, or None: the 4Pi-SIMFLUX cells of the 4Pi work folder `work` (fourpi_sf_cells); T frames
         per window (patterns: 6); zlut: z range of the PSF tables; gamma_rng: coherence factor range of the PSF bank
-        (perturbed_states)"""
+        (perturbed_states); psf_state_angle1: the PSF of the second SIM angle (an excitation-angle dependent PSF; its bank uses
+        the same perturbation draws), None = one PSF for both angles"""
         if cells is None and not work: raise ValueError('MultiChannelAcquisitionSim: give cells, or work (the 4Pi work folder) for the 4Pi-SIMFLUX cells')
         if patterns and T != 6: raise ValueError('MultiChannelAcquisitionSim: the SIM pattern needs T = 6 (2 angles x 3 steps)')
         self.H, self.W, self.dev, self.P, self.wsd, self.T = H, W, dev, P, wsd, T
         self.g = torch.Generator(device=dev).manual_seed(seed)
         rng = np.random.default_rng(seed)
         self.luts = [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev) for s in perturbed_states(psf_state, n_psf, rng, gamma_rng)]
+        self.luts_a1 = None if psf_state_angle1 is None else \
+            [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev)
+             for s in perturbed_states(psf_state_angle1, n_psf, np.random.default_rng(seed), gamma_rng)]
         cells = fourpi_sf_cells(work) if cells is None else list(cells)
         self.spec = {c.name: c for c in cells}
         self.cells = [c.name for c in cells]
@@ -273,6 +277,8 @@ class MultiChannelAcquisitionSim:
                 okf = ok.float()
                 inc, cr, cim = (fourpi_component(lut, k, c, pos) for k in range(3))               # 3 components, once
                 for a in sorted(set(self.ang)):
+                    if a == 1 and self.luts_a1 is not None:      # the second angle's PSF
+                        inc, cr, cim = (fourpi_component(self.luts_a1[li], k, c, pos) for k in range(3))
                     ph = (Phi[idx] + (delta[sb[idx]] if a else 0.0))[:, None, None]
                     g = inc + torch.cos(ph) * cr - torch.sin(ph) * cim                                 # [m,P,P]
                     gs = g.sum((-1, -2)); gw = (g * w).sum((-1, -2))

@@ -28,6 +28,7 @@ Background nuisance: with o['Wsum'] [n,4,K] (window sums) and o['sb'] [n,4] (pri
 channel b_c, common to the T frames, is fitted: E[Y] += b_c Wsum[c, k], prior b_c ~ N(0, sb^2).
 The pattern is a 1D wave per angle (k along x / y) or, with self.k2 = ((kx, ky), (kx, ky)), the full 2D wave vectors.
 self.coh_scale scales the interference terms of the PSF model (real data: in-situ contrast).
+self.luts_angle (optional, per-frame windows only): one LUT per SIM angle (an excitation-angle dependent PSF); default: self.lut.
 
   FourPiSolve(lut, wins, wsd, P, k, delta, dev, ang, zr)   .build_table(), .solve(o, Phi0, doff, m, psi, mode, ...)
       plain 4Pi: FourPiSolve(lut, wins, k=None, delta=(0.0,), ang=(0,) * T, zr=...); m, psi are then ignored (None)
@@ -92,15 +93,20 @@ class FourPiSolve:
         W = (getattr(self, '_ctx', None) or {}).get('W')
         if W is not None and W.dim() == 6:   # per-frame windows W [n,T,4,K,P,P] (joint intensity solve) -> A [n,T,4,K,5] per FRAME
             kc = getattr(self, 'coh_scale', 1.0)
+            la = getattr(self, 'luts_angle', None)      # optional per-angle LUTs (excitation-angle dependent PSF)
             outt = [[] for _ in range(self.T)]
             for c in range(4):
                 pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
-                ev = [fourpi_component(self.lut, k, c, pc, True) for k in range(3)]
-                Kt = torch.stack([torch.stack([torch.einsum('ntkuv,nuv->ntk', W[:, :, c], e_) for e_ in ev_]) for ev_ in ev])  # [comp, 4, n, T, K]
-                Kt = Kt.permute(2, 3, 1, 0, 4)                                        # [n, T, 4 (val, dx, dy, dz), comp, K]
-                if kc != 1.0:
-                    Kt = torch.cat([Kt[..., :1, :], Kt[..., 1:, :] * kc], -2)
+                Kts = {}
+                for lut_ in ([self.lut] if la is None else list(la)):
+                    ev = [fourpi_component(lut_, k, c, pc, True) for k in range(3)]
+                    Kt = torch.stack([torch.stack([torch.einsum('ntkuv,nuv->ntk', W[:, :, c], e_) for e_ in ev_]) for ev_ in ev])  # [comp, 4, n, T, K]
+                    Kt = Kt.permute(2, 3, 1, 0, 4)                                    # [n, T, 4 (val, dx, dy, dz), comp, K]
+                    if kc != 1.0:
+                        Kt = torch.cat([Kt[..., :1, :], Kt[..., 1:, :] * kc], -2)
+                    Kts[len(Kts)] = Kt
                 for t in range(self.T):
+                    Kt = Kts[0 if la is None else self.ang[t]]
                     ph = Phi + self.delta[self.ang[t]]
                     cP, sP = torch.cos(ph)[:, None, None], torch.sin(ph)[:, None, None]
                     Kq = Kt[:, t]

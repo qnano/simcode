@@ -1,6 +1,7 @@
 """Live 4Pi-SIMFLUX scenes as 6-frame-window batches for the SIMCODE detection network (V1Net) and the 4Pi joint intensity solve:
 the Sim6 interface (simcode.v1net.sim6) on the full-scene multichannel simulator (simcode.simulate.multichannel.MultiChannelAcquisitionSim).
 
+Optional "psf_angle1": the PSF of the second SIM angle (excitation-angle dependent 4Pi PSF; default: "psf" for both angles).
 Live args json (the 4Pi counterpart of the widefield live args; one wide preset, every scene draws all variations):
   {"scene": "fourpi", "psf": <4Pi PSF json or name>, "work": <4Pi work folder with smlm/reg/reg_insitu_{MT,NPC}.json>,
    "input": "sum" | "stacked", "min_on": 1.0,
@@ -66,8 +67,9 @@ class Sim4Pi6:
         sim = dict(a.get('sim', {}))
         for k in ('gamma_rng', 'zlut'):
             if k in sim: sim[k] = tuple(sim[k])
+        pa1 = fourpi_state(a['psf_angle1'], a.get('work')) if a.get('psf_angle1') else None      # excitation-angle dependent PSF
         self.sim = MultiChannelAcquisitionSim(fourpi_state(a['psf'], a.get('work')), H=side, W=side, seed=self.seed, dev=device,
-                                              work=a['work'], **sim)
+                                              work=a['work'], psf_state_angle1=pa1, **sim)
         self.smp = {k: (tuple(v) if isinstance(v, list) else v) for k, v in a.get('sample', {}).items()}
         self.n_planes = W*(4 if self.input == 'stacked' else 1)
 
@@ -212,12 +214,15 @@ class Sim4Pi6:
             for c in range(C):
                 rx, ry = torch.round(lx[k, c]), torch.round(ly[k, c])
                 pos = torch.stack([lx[k, c] - rx, ly[k, c] - ry, z[k]], 1)
-                inc, cr, cim = (fourpi_component(lut, q, c, pos) for q in range(3))
+                comps = {0: [fourpi_component(lut, q, c, pos) for q in range(3)]}
+                if sim.luts_a1 is not None:
+                    comps[1] = [fourpi_component(sim.luts_a1[li], q, c, pos) for q in range(3)]
                 sx = (ctr[k, c, 0] - rx.long())[:, None] + o[None] + hl; sy = (ctr[k, c, 1] - ry.long())[:, None] + o[None] + hl
                 vx = (sx >= 0) & (sx < Pl); vy = (sy >= 0) & (sy < Pl)
                 ix = (torch.arange(len(k), device=dev)[:, None, None], sy.clamp(0, Pl - 1)[:, :, None], sx.clamp(0, Pl - 1)[:, None, :])
                 msk = (vy[:, :, None] & vx[:, None, :]).float()
                 for a in sorted(set(sim.ang)):
+                    inc, cr, cim = comps[a if a in comps else 0]
                     ph = (G['Phi'][gi][k] + (G['delta'][gi][k] if a else 0.0))[:, None, None]
                     gimg = (inc + torch.cos(ph)*cr - torch.sin(ph)*cim)[ix]*msk
                     for t in [t for t in range(T_) if sim.ang[t] == a]:

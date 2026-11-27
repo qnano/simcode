@@ -1,0 +1,410 @@
+"""4Pi joint intensity solve with learned weights (DESIGN_4PI_v2 section 3): the SIMCODE joint intensity solve for the four 4Pi
+interference channels, with an output interface that FourPiSolve (simcode/solve/fourpi.py) models exactly.
+
+Per detection j (every detection of the window is a target; the detection network's positions are fixed) and channel c, on the native
+P x P channel patch at the mapped centre ctr_jc (ChannelFront.patches geometry; the emitter sits at dxy_j + doff_jc from the patch
+centre, z_j), per frame t, a local joint weighted least-squares fit:
+
+    y_tc(q) - b~_tc(q) ~ sum_k a_tck B_jck(q) + sum_{i in nb(j)} sum_l e_tcil B_icl(q - s_ijc) + d_tc0 + d_tc1 u + d_tc2 v
+
+  * target basis B_jc (basis, default ('inc', 'cr', 'ci', 'dx', 'dy', 'dz')): the incoherent 4Pi channel PSF, the two interference
+    quadratures and the x, y, z derivatives of the incoherent PSF at the detection's position, from the 4Pi LUT exactly as FourPiSolve
+    evaluates it; all divided by sum_patch inc, so a_tc,inc = the incoherent photons of the channel patch (v10's 'mf' scale: the
+    pipeline's photon cut, pattern / phase-field seeds and kinetics starts read Y[..., 0]); 'dz' per 0.1 um.
+  * neighbours: up to M other detections of the window with ch0 L_inf distance < P / 2 + 4 px, with the basis nb_basis
+    (default inc, cr, ci) on their own grid, shifted by the integer centre difference s_ijc (nuisance columns).
+  * affine background (1, u, v) on the patch; 'flat' in `export` = the constant term's coefficient (the local background, whose
+    window sum is 1; the target rows are orthogonal to constants, Wsum = 0).
+  Solution a = (G^T W G)^-1 G^T W (y - b~): the exported read-outs Y [n,T,C,K] are the rows of the target basis (+ flat), with their
+  EFFECTIVE WINDOWS W_eff [n,T,C,K,P,P] (= rows of (G^T W G)^-1 G^T W; response to the own templates = identity for any weights),
+  so E[Y] = W_eff . (true image) and FourPiSolve's window model (o['W'] per frame) is exact; the 24 (t, c) blocks are independent.
+  Sandwich covariance S_tc = W_eff diag(mu1 + vread) W_eff^T (K x K), mu1 = the fitted model.
+
+Per-angle PSFs (excitation-angle dependent 4Pi PSF, e.g. photoselection per SIM angle): luts_angle = [LUT angle 0, LUT angle 1] evaluates
+the templates of every frame with its angle's PSF (7 templates per (frame, channel)); None (default): one LUT for all frames.
+Learned parts (zero-initialised: step 0 = the Poisson-weighted solve):
+  * pass 0 (no gradient): the same fit with W = 1 / (mu + vread), n_irls0 iterations from mu = b0 -> mu0 (patch), own-model field.
+  * weight / background network on the native channel fields (channels as batch + channel one-hot; frames, b0, pass-0 own-model field,
+    pass-0 weighted residual) -> per pixel, frame and channel: log-weight m (clamp +-logw_clamp) and background correction eta
+    (learn_bg): W = exp(m) / (mu0 + vread), b~ = b0 + eta sqrt(b0 + 1).
+  * per-detection covariance head (patch trunk on the target's 24 patches: frames, weighted residual, model of the others; own
+    template; scalars) -> Lb_tc = chol(D S_tc D + 1e-3 diag(S_tc)), D = diag(exp(a_t + a_ck)), a in [-1, 3]. The coefficients are NOT
+    rescaled (their windows are what FourPiSolve models).
+Loss (fourpi_jsolve_loss): r = Y - Y*, Y* = W_eff . mu* (the matched emitter's noiseless own image in its patches); NLL(r; Lb) / (T C K)
++ w_solve NLL(r; chol(S) detached) / (T C K) (the solve anchor) + w_bg mean (b~ - b_true)^2 / (b_true + 1) + w_slope x binned
+(slope - 1)^2 of the SIM-frame fractions and of the interference-channel fractions of n_tc = sum_q (target-basis model).
+"""
+import math
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from simcode.layers.blocks import ResBlock, norm_photons
+from simcode.psf import fourpi_component
+from .joint_learned import spd_solve, PatchTrunk
+
+BASIS = ('inc', 'cr', 'ci', 'dx', 'dy', 'dz')
+EXPORT = BASIS + ('flat',)
+VREAD = 1.14**2 + 0.2**2
+
+
+# ------------------------------------------------------------------------------------------------ geometry
+def gather_patches(field, b, ctr, P):
+    """field [B, T, C, H, W], b [n], ctr [n, C, 2] (x, y, long) -> patches [n, T, C, P, P] (zero outside), valid [n, C, P, P]"""
+    B, T, C, H, W = field.shape
+    h = P//2; o = torch.arange(P, device=field.device) - h
+    X = ctr[:, :, 0, None] + o[None, None]; Y = ctr[:, :, 1, None] + o[None, None]           # [n, C, P]
+    vx = (X >= 0) & (X < W); vy = (Y >= 0) & (Y < H)
+    valid = (vy[:, :, :, None] & vx[:, :, None, :])
+    Xc, Yc = X.clamp(0, W - 1), Y.clamp(0, H - 1)
+    n = len(b)
+    ch = torch.arange(C, device=field.device)
+    tt = torch.arange(T, device=field.device)
+    out = field[b[:, None, None, None, None], tt[None, :, None, None, None], ch[None, None, :, None, None],
+                Yc[:, None, :, :, None], Xc[:, None, :, None, :]]
+    return out*valid[:, None].to(out.dtype), valid
+
+
+def paint(field_shape, b, ctr, patches, dev):
+    """sum of patches [n, T, C, P, P] at ctr into a field [B, T, C, H, W] (clipped)"""
+    B, T, C, H, W = field_shape
+    n, _, _, P, _ = patches.shape
+    out = torch.zeros(field_shape, device=dev)
+    if n == 0: return out
+    h = P//2; o = torch.arange(P, device=dev) - h
+    X = ctr[:, :, 0, None] + o[None, None]; Y = ctr[:, :, 1, None] + o[None, None]
+    ok = ((Y >= 0) & (Y < H))[:, :, :, None] & ((X >= 0) & (X < W))[:, :, None, :]           # [n, C, P, P]
+    bb = b[:, None, None, None, None].expand(n, T, C, P, P)
+    tt = torch.arange(T, device=dev)[None, :, None, None, None].expand(n, T, C, P, P)
+    cc = torch.arange(C, device=dev)[None, None, :, None, None].expand(n, T, C, P, P)
+    yy = Y.clamp(0, H - 1)[:, None, :, :, None].expand(n, T, C, P, P); xx = X.clamp(0, W - 1)[:, None, :, None, :].expand(n, T, C, P, P)
+    out.index_put_((bb.reshape(-1), tt.reshape(-1), cc.reshape(-1), yy.reshape(-1), xx.reshape(-1)),
+                   (patches*ok[:, None]).reshape(-1), accumulate=True)
+    return out
+
+
+def neighbours(b, x, y, M=6, r=11.5):
+    """up to M other detections of the same window with L_inf ch0 distance < r -> idx [n, M] (long, -1 = none)"""
+    n = len(b)
+    if n == 0 or M == 0:
+        return torch.full((n, M), -1, dtype=torch.long, device=b.device)
+    from scipy.spatial import cKDTree
+    pts = np.stack([x.detach().cpu().numpy() + b.cpu().numpy()*100000.0, y.detach().cpu().numpy()], 1)
+    d, q = cKDTree(pts).query(pts, k=min(M + 1, n), p=np.inf, distance_upper_bound=r)
+    d = d.reshape(n, -1); q = q.reshape(n, -1)
+    self_ = q == np.arange(n)[:, None]
+    ok = np.isfinite(d) & ~self_
+    out = np.full((n, M), -1, np.int64)
+    for j in range(n):
+        v = q[j][ok[j]][:M]; out[j, :len(v)] = v
+    return torch.as_tensor(out, device=b.device)
+
+
+def native_bg_start(bgreg, grids, frames, stacked=False):
+    """registered per-frame background maps of the detection network bgreg [B, T, H, W] (sum; or [B, T*C, H, W] stacked) ->
+    native per-channel start b0 [B, T, C, H, W]: bilinear at each native pixel's ch0 position (grids [B, C, H, W, 2], forward
+    map), x the channel share s_tc = median(frame t, c) / sum_c median (stacked: the channel's own map, no share)."""
+    B, T, C, H, W = frames.shape
+    out = torch.zeros(B, T, C, H, W, device=frames.device)
+    if stacked:
+        bg = bgreg.reshape(B, T, C, *bgreg.shape[-2:])
+        for c in range(C):
+            out[:, :, c] = F.grid_sample(bg[:, :, c].float(), grids[:, c], mode='bilinear', padding_mode='border', align_corners=True)
+        return out
+    med = frames.reshape(B, T, C, -1).median(-1).values.clamp(min=1e-3)
+    share = med/med.sum(2, keepdim=True)
+    for c in range(C):
+        out[:, :, c] = F.grid_sample(bgreg.float(), grids[:, c], mode='bilinear', padding_mode='border', align_corners=True)*share[:, :, c, None, None]
+    return out
+
+
+def model_image(a, G):
+    """sum_k a_k G_k: a [n, T, C, k], G [n, Tg, C, k, Q] (Tg = 1 or T) -> [n, T, C, Q]"""
+    return (a[..., None]*G).sum(3)
+
+
+# ------------------------------------------------------------------------------------------------ module
+class JointFourPi(nn.Module):
+    def __init__(self, T=6, C=4, P=15, basis=BASIS, export_flat=True, nb_basis=('inc', 'cr', 'ci'), M=6, nb_r=11.5, n_irls0=3,
+                 wch=48, wblk=4, ch=64, nblk=4, hidden=192, logw_clamp=1.5, learn_bg=True, ridge=1e-6, eps=1e-3, vread=VREAD,
+                 bf16=True, a_range=(-1.0, 3.0)):
+        super().__init__()
+        for k in tuple(basis) + tuple(nb_basis):
+            if k not in BASIS: raise ValueError(f'basis {k!r}: one of {BASIS}')
+        if basis[0] != 'inc': raise ValueError("basis[0] must be 'inc' (the photon read-out Y[..., 0])")
+        self.T, self.C, self.P, self.M, self.nb_r, self.n_irls0 = T, C, P, int(M), float(nb_r), int(n_irls0)
+        self.basis, self.nb_basis, self.export_flat = tuple(basis), tuple(nb_basis), bool(export_flat)
+        self.Kt, self.Kn = len(self.basis), len(self.nb_basis)
+        self.K = self.Kt + (1 if self.export_flat else 0)
+        self.ncol = self.Kt + self.M*self.Kn + 3
+        self.logw_clamp, self.learn_bg, self.ridge, self.eps, self.vread, self.bf16 = float(logw_clamp), bool(learn_bg), ridge, eps, float(vread), bf16
+        self.a_range = tuple(a_range)
+        cin = 4*T + C
+        self.wcin = nn.Conv2d(cin, wch, 3, padding=1)
+        self.wblk = nn.Sequential(*[ResBlock(wch, (1, 2, 4, 1, 2, 1)[i % 6]) for i in range(wblk)])
+        self.wout = nn.Conv2d(wch, T*(2 if self.learn_bg else 1), 1)
+        nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
+        cin_e = 3*T*C + C + 2
+        self.nsc = T*C + 7
+        self.head = PatchTrunk(cin_e, self.nsc, T + C*self.K, ch, nblk, hidden)
+        self.lut = None             # the 4Pi LUT (simcode.psf.fourpi_spline), set by the caller
+        self.luts_angle = None      # optional per-angle LUTs [angle0, angle1] (excitation-angle dependent PSF); None = self.lut for every frame
+        self.ang = (0, 0, 0, 1, 1, 1)[:T] if T == 6 else (0,)*T
+
+    def kwargs(self):
+        return dict(T=self.T, C=self.C, P=self.P, basis=list(self.basis), export_flat=self.export_flat, nb_basis=list(self.nb_basis), M=self.M,
+                    nb_r=self.nb_r, n_irls0=self.n_irls0, logw_clamp=self.logw_clamp, learn_bg=self.learn_bg, vread=self.vread, a_range=list(self.a_range))
+
+    # -------------------------------------------------------------- templates and design
+    def frame_luts(self):
+        """the LUT of every template group: [lut] (one PSF for all frames) or the per-frame LUTs of the per-angle PSFs"""
+        if self.luts_angle is None:
+            return [self.lut]
+        return [self.luts_angle[a] for a in self.ang]
+
+    @torch.no_grad()
+    def templates(self, dxy, z, doff, which):
+        """[n, Tg, C, len(which), P, P]: the basis functions at (dxy + doff_c, z), / sum_patch inc (dz per 0.1 um); Tg = 1 (one PSF)
+        or T (per-angle PSFs: every frame its excitation angle's LUT)"""
+        n = len(z); C, P = self.C, self.P
+        luts = self.frame_luts()
+        out = torch.zeros(n, len(luts), C, len(which), P, P, device=z.device)
+        if n == 0: return out
+        zc = z.clamp(-0.58, 0.58)
+        done = {}
+        for g, lut in enumerate(luts):
+            if id(lut) in done:
+                out[:, g] = out[:, done[id(lut)]]; continue
+            done[id(lut)] = g
+            for c in range(C):
+                pos = torch.stack([dxy[:, 0] + doff[:, c, 0], dxy[:, 1] + doff[:, c, 1], zc], 1)
+                v, gx, gy, gz = fourpi_component(lut, 0, c, pos, True)
+                s = v.sum((-1, -2), keepdim=True).clamp(min=1e-6)
+                cols = {'inc': v, 'dx': gx, 'dy': gy, 'dz': 0.1*gz}
+                if 'cr' in which: cols['cr'] = fourpi_component(lut, 1, c, pos)
+                if 'ci' in which: cols['ci'] = fourpi_component(lut, 2, c, pos)
+                out[:, g, c] = torch.stack([cols[k]/s for k in which], 1)
+        return out
+
+    @torch.no_grad()
+    def design(self, det, nbr):
+        """G [n, Tg, C, ncol, P*P] (target basis | M neighbours x nb_basis | 1, u, v) and the target basis Bt [n, Tg, C, Kt, P, P]
+        (Tg = 1, or T with per-angle PSFs)"""
+        n = len(det['z']); C, P, M = self.C, self.P, self.M
+        dev = det['z'].device
+        Bt = self.templates(det['dxy'], det['z'], det['doff'], self.basis)
+        Tg = Bt.shape[1]
+        cols = [Bt.reshape(n, Tg, C, self.Kt, P*P)]
+        if M:
+            ii = nbr.clamp(min=0)
+            have = (nbr >= 0)
+            if 'nb_tmpl' in det:     # neighbours given explicitly (pipeline subsets): their templates [n, M, Tg, C, Kn, P, P]
+                Bn_src = det['nb_tmpl']
+            else:
+                Bn_own = Bt[:, :, :, [self.basis.index(k) for k in self.nb_basis]] if set(self.nb_basis) <= set(self.basis) else \
+                    self.templates(det['dxy'], det['z'], det['doff'], self.nb_basis)
+                Bn_src = Bn_own[ii]                                                    # [n, M, Tg, C, Kn, P, P]
+            s = (det['nb_ctr'] if 'nb_ctr' in det else det['ctr'][ii]) - det['ctr'][:, None]   # [n, M, C, 2] integer shift
+            o = torch.arange(P, device=dev)
+            sx = o[None, None, None, :] - s[..., 0, None]; sy = o[None, None, None, :] - s[..., 1, None]   # source index [n, M, C, P]
+            vx = (sx >= 0) & (sx < P); vy = (sy >= 0) & (sy < P)
+            src = (sy.clamp(0, P - 1)[..., :, None]*P + sx.clamp(0, P - 1)[..., None, :]).reshape(n, M, 1, C, 1, P*P)
+            m = (vy[..., :, None] & vx[..., None, :]).reshape(n, M, 1, C, 1, P*P) & have[:, :, None, None, None, None]
+            Bs = torch.gather(Bn_src.reshape(n, M, Tg, C, self.Kn, P*P), 5, src.expand(-1, -1, Tg, -1, self.Kn, -1))*m
+            cols.append(Bs.permute(0, 2, 3, 1, 4, 5).reshape(n, Tg, C, M*self.Kn, P*P))
+        u = (torch.arange(P, device=dev, dtype=torch.float32) - P//2)/(P//2)
+        vv, uu = torch.meshgrid(u, u, indexing='ij')
+        poly = torch.stack([torch.ones_like(uu), uu, vv]).reshape(1, 1, 1, 3, P*P).expand(n, Tg, C, 3, P*P)
+        cols.append(poly)
+        return torch.cat(cols, 3), Bt
+
+    def ls(self, G, y, bt, Wp):
+        """per (n, t, c): a = (G W G^T)^-1 G W (y - bt); G [n, Tg, C, ncol, Q], y / bt / Wp [n, T, C, Q] -> a [n, T, C, ncol], L, GW"""
+        G = G.expand(-1, Wp.shape[1], -1, -1, -1)
+        Gw = G*Wp[:, :, :, None, :]                                                    # [n, T, C, ncol, Q]
+        A = torch.einsum('ntckq,ntcjq->ntckj', Gw, G)
+        r = torch.einsum('ntckq,ntcq->ntck', Gw, y - bt)
+        # unused neighbour slots (all-zero columns): identity rows
+        dA = A.diagonal(dim1=-2, dim2=-1)
+        empty = (dA <= 1e-12*dA.amax(-1, keepdim=True).clamp(min=1e-30)).to(A.dtype)
+        A = A + torch.diag_embed(empty*dA.amax(-1, keepdim=True).clamp(min=1e-12))
+        a, L = spd_solve(A, r, self.ridge)
+        return a, L, Gw
+
+    def rows(self):
+        """indices of the exported rows in the design (target basis, + the constant background column)"""
+        r = list(range(self.Kt))
+        if self.export_flat: r.append(self.ncol - 3)
+        return r
+
+    # -------------------------------------------------------------- forward pieces
+    @torch.no_grad()
+    def pass0(self, G, y, b0, valid):
+        """fixed-weight fit (n_irls0 IRLS iterations from mu = b0) -> mu0 [n, T, C, Q], a0 [n, T, C, ncol]"""
+        mu = b0.clamp(min=self.eps)
+        for _ in range(max(1, self.n_irls0)):
+            Wp = valid/(mu.clamp(min=self.eps) + self.vread)
+            a, _, _ = self.ls(G, y, b0, Wp)
+            mu = b0 + model_image(a, G)
+        return mu, a
+
+    def field_maps(self, frames, b0, own0, mu0f):
+        """weight / bg network on the native fields [B, T, C, H, W] -> m, eta [B, T, C, H, W] (eta = 0 without learn_bg)"""
+        B, T, C, H, W = frames.shape
+        wres = ((frames - mu0f)/(mu0f.clamp(min=self.eps) + self.vread).sqrt()).clamp(-8, 8)/2
+        x = torch.cat([norm_photons(frames), norm_photons(b0), norm_photons(own0), wres], 1)    # [B, 4T, C, H, W]
+        x = x.permute(0, 2, 1, 3, 4).reshape(B*C, 4*T, H, W)
+        oh = torch.eye(C, device=frames.device)[None].expand(B, C, C).reshape(B*C, C, 1, 1).expand(-1, -1, H, W)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
+            h = self.wblk(F.gelu(self.wcin(torch.cat([x, oh], 1))))
+        o = self.wout(h.float()).reshape(B, C, -1, H, W).permute(0, 2, 1, 3, 4)               # [B, T or 2T, C, H, W]
+        m = o[:, :T].clamp(-self.logw_clamp, self.logw_clamp)
+        eta = o[:, T:] if self.learn_bg else torch.zeros_like(m)
+        return m, eta
+
+    def solve(self, det, nbr, y, b0p, valid, m_p, eta_p, mu0p, a_head=None):
+        """the learned local solve from patches: y / b0p / mu0p / m_p / eta_p [n, T, C, P, P], valid [n, C, P, P] -> dict
+        (Y, W, Wsum, S, L0, Lb, a, mu1, Bt, ...); a_head [n, T + C K] (stored head output) skips the head."""
+        n, T, C, P, _ = y.shape
+        Q = P*P
+        G, Bt = self.design(det, nbr)
+        vf = valid[:, None].float().reshape(n, 1, C, Q)
+        Wp = torch.exp(m_p.reshape(n, T, C, Q))/(mu0p.reshape(n, T, C, Q).clamp(min=self.eps) + self.vread)*vf
+        bt = b0p.reshape(n, T, C, Q) + eta_p.reshape(n, T, C, Q)*(b0p.reshape(n, T, C, Q).clamp(min=0) + 1).sqrt()
+        yq = y.reshape(n, T, C, Q).float()
+        a, L, Gw = self.ls(G, yq, bt, Wp)
+        rows = self.rows()
+        Ainv = torch.cholesky_inverse(L)
+        Weff = torch.einsum('ntckj,ntcjq->ntckq', Ainv[..., rows, :], Gw)                  # [n, T, C, K, Q]
+        Y = a[..., rows]
+        with torch.no_grad():
+            mu1 = bt + model_image(a, G)
+            V = mu1.clamp(min=self.eps) + self.vread
+            Wd = Weff.detach()
+            S = torch.einsum('ntckq,ntcjq->ntckj', Wd*V[:, :, :, None], Wd)
+            S = S + 1e-6*torch.diag_embed(S.diagonal(dim1=-2, dim2=-1))          # per-entry relative jitter (the rows differ by 1e6 in scale)
+            L0 = torch.linalg.cholesky_ex(S)[0]
+            own = model_image(a[..., :self.Kt], G[:, :, :, :self.Kt])
+        out = dict(Y=Y, W=Weff.reshape(n, T, C, self.K, P, P), Wsum=Weff.sum(-1), S=S, L0=L0, a_all=a, mu1=mu1, bt=bt, Wp=Wp,
+                   Bt=Bt, own=own, G=G)
+        if a_head is None:
+            a_head = self.cov_head(det, nbr, yq, mu1, V, own, Bt, S) if n else torch.zeros(0, T + C*self.K, device=y.device)
+        out['a_head'] = a_head
+        out['Lb'] = self.chol_learned(S, a_head)
+        return out
+
+    def cov_head(self, det, nbr, yq, mu1, V, own, Bt, S):
+        n, T, C, Q = yq.shape; P = self.P
+        wres = ((yq - mu1)/V.sqrt()).clamp(-8, 8)/2
+        others = (mu1 - own).detach()
+        g = Bt[:, 0, :, 0]/Bt[:, 0, :, 0].amax((-1, -2), keepdim=True).clamp(min=1e-9)
+        of = torch.arange(P, device=yq.device, dtype=torch.float32) - P//2
+        ox = (of[None, None, :].expand(n, P, P)/(P//2))[:, None]; oy = (of[None, :, None].expand(n, P, P)/(P//2))[:, None]
+        x = torch.cat([norm_photons(yq).reshape(n, T*C, P, P), wres.reshape(n, T*C, P, P), norm_photons(others).reshape(n, T*C, P, P),
+                       g, ox, oy], 1)
+        dS = S.diagonal(dim1=-2, dim2=-1)[..., 0].clamp(min=1e-6).log().reshape(n, T*C)
+        nn_ = (nbr >= 0).float().sum(1, keepdim=True)/max(self.M, 1)
+        sc = torch.cat([dS/5, det['z'][:, None], torch.stack([det['sx'], det['sy'], det['sz']], 1).float().clamp(min=1e-4).log(),
+                        det['p'].float()[:, None], norm_photons(det['N'].float())[:, None]/5, nn_], 1)
+        return self.head(x, sc, self.bf16)
+
+    def chol_learned(self, S, a_head):
+        n, T, C, K, _ = S.shape
+        at = a_head[:, :T]; ack = a_head[:, T:].reshape(n, C, K)
+        a = (at[:, :, None, None] + ack[:, None]).clamp(*self.a_range)
+        D = torch.exp(a)
+        Sl = D[..., :, None]*S*D[..., None, :] + 1e-3*torch.diag_embed(S.diagonal(dim1=-2, dim2=-1))
+        L, info = torch.linalg.cholesky_ex(Sl)
+        if bool((info > 0).any()):
+            L, _ = torch.linalg.cholesky_ex(Sl + 1e-2*torch.diag_embed(S.diagonal(dim1=-2, dim2=-1)))
+        return L
+
+    def forward(self, frames, b0, det, nbr=None):
+        """frames / b0 [B, T, C, H, W] (native channel crops, e), det: b, dxy [n, 2], z, ctr [n, C, 2] (long), doff [n, C, 2], p, N, sx,
+        sy, sz (+ x, y ch0 for the neighbour search) -> solve() dict + m, eta fields, patches (y, b0p, mu0p, m_p, eta_p, valid), nbr."""
+        b = det['b'].long()
+        if nbr is None:
+            nbr = neighbours(b, det['x'], det['y'], self.M, self.nb_r)
+        P = self.P
+        y, valid = gather_patches(frames.float(), b, det['ctr'], P)
+        b0p, _ = gather_patches(b0.float(), b, det['ctr'], P)
+        n, T, C = y.shape[:3]
+        Q = P*P
+        G, Bt = self.design(det, nbr)
+        mu0, a0 = self.pass0(G, y.reshape(n, T, C, Q), b0p.reshape(n, T, C, Q), valid[:, None].float().reshape(n, 1, C, Q))
+        with torch.no_grad():
+            own0 = model_image(a0[..., :self.Kt], G[:, :, :, :self.Kt]).reshape(n, T, C, P, P)
+            ownf = paint(frames.shape, b, det['ctr'], own0, frames.device)
+            mu0f = b0 + ownf
+        m, eta = self.field_maps(frames.float(), b0.float(), ownf, mu0f)
+        m_p, _ = gather_patches(m, b, det['ctr'], P); eta_p, _ = gather_patches(eta, b, det['ctr'], P)
+        o = self.solve(det, nbr, y, b0p, valid, m_p, eta_p, mu0.reshape(n, T, C, P, P))
+        bgmap = b0 + eta*(b0.clamp(min=0) + 1).sqrt()
+        o.update(m=m, eta=eta, bgmap=bgmap, nbr=nbr, Y0=a0[..., :1], patches=dict(y=y, b0p=b0p, mu0p=mu0.reshape(n, T, C, P, P), m_p=m_p,
+                                                                                     eta_p=eta_p, valid=valid))
+        return o
+
+
+# ------------------------------------------------------------------------------------------------ loss
+def block_nll(r, L):
+    """sum over the (t, c) blocks of the Gaussian NLL of r [n, T, C, K] under the Cholesky factors L [n, T, C, K, K] -> [n]"""
+    z = torch.linalg.solve_triangular(L, r[..., None], upper=False)[..., 0]
+    return (0.5*z.pow(2).sum(-1) + L.diagonal(dim1=-2, dim2=-1).abs().clamp(min=1e-9).log().sum(-1)).sum((1, 2)), z
+
+
+def fraction_slope(fe, ft):
+    ftc = ft - ft.mean()
+    return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
+
+
+def slope_terms(nh, ns, bins, slope_min=20):
+    """binned slopes of the SIM-frame fractions and of the interference-channel fractions; nh / ns [n, T, C] estimated / true
+    per-(frame, channel) photons of the target-basis model -> (mean of (slope - 1)^2 over bins and families or None, parts)"""
+    parts, terms = {}, []
+    Ntot = ns.sum((1, 2))
+    e = list(bins) + [float('inf')]
+    for lo, hi in zip(e[:-1], e[1:]):
+        k = (Ntot >= lo) & (Ntot < hi) & (nh.sum((1, 2)) > 0.1*Ntot)
+        if int(k.sum()) < slope_min: continue
+        fe = nh[k].sum(2)/nh[k].sum((1, 2))[:, None]; ft = ns[k].sum(2)/ns[k].sum((1, 2))[:, None]
+        s1 = fraction_slope(fe.ravel(), ft.ravel())
+        ce = nh[k]/nh[k].sum(2, keepdim=True).clamp(min=1e-3); ct = ns[k]/ns[k].sum(2, keepdim=True).clamp(min=1e-3)
+        ok = (ns[k].sum(2) > 0.05*Ntot[k][:, None])[..., None].expand_as(ct)
+        s2 = fraction_slope(ce[ok], ct[ok])
+        terms += [(s1 - 1)**2, (s2 - 1)**2]
+        parts[f'slope_frame_{lo:g}'] = float(s1.detach()); parts[f'slope_chan_{lo:g}'] = float(s2.detach())
+    return (sum(terms)/len(terms) if terms else None), parts
+
+
+def target_photons(Yc, Bt):
+    """per-(frame, channel) photons of the target-basis model: sum_q sum_k Y_k B_k (Yc [n, T, C, >= Kt], Bt [n, Tg, C, Kt, P, P])"""
+    s = Bt.sum((-1, -2))                                                                  # [n, Tg, C, Kt]
+    return (Yc[..., :Bt.shape[3]]*s).sum(-1)
+
+
+def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_slope=10.0, slope_bins=(150, 400, 700, 1000, 1500, 2500, 4000),
+                       learn_bg=True):
+    """o = JointFourPi.forward output, ie [m] matched target indices, mu_star [m, T, C, P, P] their true own images -> loss, parts"""
+    n, T, C, K = o['Y'][ie].shape
+    W = o['W'][ie]
+    Ys = torch.einsum('ntckuv,ntcuv->ntck', W, mu_star)
+    r = o['Y'][ie] - Ys
+    nobs = T*C*K
+    nll, z = block_nll(r, o['Lb'][ie])
+    loss = nll.mean()/nobs
+    parts = dict(nll=float(loss.detach()), zsd=float(z.detach().std()))
+    if w_solve > 0:
+        ns_, _ = block_nll(r, o['L0'][ie].detach())
+        ls_ = ns_.mean()/nobs
+        loss = loss + w_solve*ls_; parts['solve'] = float(ls_.detach())
+    if bg_true is not None and w_bg > 0 and learn_bg:
+        lb = (((o['bgmap'] - bg_true)**2)/(bg_true + 1.)).mean()
+        loss = loss + w_bg*lb; parts['bg'] = float(lb.detach())
+    if w_slope > 0:
+        nh = target_photons(o['Y'][ie], o['Bt'][ie]); ns = target_photons(Ys, o['Bt'][ie])
+        st, sp = slope_terms(nh, ns.detach(), slope_bins)
+        parts.update(sp)
+        if st is not None:
+            loss = loss + w_slope*st
+    return loss, parts
