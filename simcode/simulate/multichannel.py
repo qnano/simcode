@@ -114,7 +114,7 @@ class MultiChannelAcquisitionSim:
     def __init__(self, psf_state, H=64, W=64, cells=None, n_psf=6, P=17, dev='cuda', seed=0, wsd=1.0, sub=2,
                  patterns=True, phase_field_deg=60.0, reg_shift_sd=0.0, reg_lin_sd=0.0, T=6, zlut=(-0.6, 0.6), work=None,
                  gamma_rng=(0.75, 1.1), psf_state_angle1=None):
-        """cells: list of CellSpec, or None: the 4Pi-SIMFLUX cells of the 4Pi work folder `work` (fourpi_sf_cells); T frames
+        """cells: list of CellSpec (or of cell names of the work folder), or None: the 4Pi-SIMFLUX cells of the 4Pi work folder `work` (fourpi_sf_cells); T frames
         per window (patterns: 6); zlut: z range of the PSF tables; gamma_rng: coherence factor range of the PSF bank
         (perturbed_states); psf_state_angle1: the PSF of the second SIM angle (an excitation-angle dependent PSF; its bank uses
         the same perturbation draws), None = one PSF for both angles"""
@@ -127,6 +127,9 @@ class MultiChannelAcquisitionSim:
         self.luts_a1 = None if psf_state_angle1 is None else \
             [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev)
              for s in perturbed_states(psf_state_angle1, n_psf, np.random.default_rng(seed), gamma_rng)]
+        if cells is not None and all(isinstance(c, str) for c in cells):     # names: the work folder's cells of these names
+            names = list(cells); cells = [c for c in fourpi_sf_cells(work) if c.name in names]
+            if len(cells) != len(names): raise ValueError(f'MultiChannelAcquisitionSim: cells {names} not all in {work}')
         cells = fourpi_sf_cells(work) if cells is None else list(cells)
         self.spec = {c.name: c for c in cells}
         self.cells = [c.name for c in cells]
@@ -152,7 +155,14 @@ class MultiChannelAcquisitionSim:
             n = int(torch.poisson(torch.tensor(float(dens[b]) * area * 1.6, device=self.dev), generator=self.g).item()) + 1
             kd = {'uniform': 0.1, 'filament': 0.5, 'ring': 0.75, 'pair': 0.9}.get(kind, None) if kind else None
             kind_u = self.u(1).item() if kd is None else kd
-            if kind_u < 0.35:      # uniform
+            if kind == 'npc':      # real NPC geometry: pores at 2.3 / um^2 (v5 NPC footprint), the ON emitters on random corners of them
+                npore = int(torch.poisson(torch.tensor(2.3 * area, device=self.dev), generator=self.g).item()) + 1
+                cx, cy, cz = self.u(npore, -2, W + 2), self.u(npore, -2, H + 2), self.u(npore, zr[0] + 0.03, zr[1] - 0.03)
+                k = torch.randint(0, 16, (n,), device=self.dev, generator=self.g); p = torch.randint(0, npore, (n,), device=self.dev, generator=self.g)
+                a = 2 * math.pi * (k % 8) / 8 + (k // 8) * 0.12 + 0.05 * torch.randn(n, device=self.dev, generator=self.g)
+                r = 0.0537 / 0.128
+                x = cx[p] + r * torch.cos(a); y = cy[p] + r * torch.sin(a); z = cz[p] + torch.where(k // 8 == 0, -0.025, 0.025)
+            elif kind_u < 0.35:      # uniform
                 x = self.u(n, -4, W + 4); y = self.u(n, -4, H + 4); z = self.u(n, *zr)
             elif kind_u < 0.65:    # filaments
                 nf = int(self.u(1, 1, 5).item())
@@ -196,9 +206,13 @@ class MultiChannelAcquisitionSim:
         return (torch.minimum(t[None] + 1, toff[:, None]) - torch.maximum(t[None], ton[:, None])).clamp(0, 1)
 
     def sample(self, B=8, dens=(0.01, 2.0), zr=(-0.4, 0.4), F_med=450.0, F_rng=(60.0, 6000.0), p_through=0.5,
-               rn=1.14, offerr=0.2, kind=None, delta_deg=None, ksum=1, F_sd=0.6, bg_rng=(0.5, 2.0), det=True, phase=None):
+               rn=1.14, offerr=0.2, kind=None, delta_deg=None, ksum=1, F_sd=0.6, bg_rng=(0.5, 2.0), det=True, phase=None,
+               delta_rng=None, bg_angle_lr=None, bg_angle_scale=(-0.5, 1.5)):
         """vectorised over scenes: one LUT evaluation per (PSF variant, channel, angle), one scatter per (channel, frame).
         bg_rng: range of the log-uniform factor on the cell's background levels; det=False: no detector input;
+        delta_rng (deg): uniform range of the per-scene 4Pi phase offset of angle 1 (default U(-16, -8); delta_deg fixes it);
+        bg_angle_lr (4 values, 2026-11-27): photoselected background, log(angle-1 / angle-0 level) per channel, scaled per scene by
+        U(bg_angle_scale) and split symmetrically (angle 0: exp(-a lr / 2), angle 1: exp(+a lr / 2)); None: the same level for both angles;
         phase = dict(phi_off (rad), cxy (4)): the same 4Pi phase field in every scene (simulated movies; drawn otherwise)"""
         dev, H, W, P, NC, T_ = self.dev, self.H, self.W, self.P, self.C, self.T
         h = P // 2; pad = h + 2
@@ -225,10 +239,17 @@ class MultiChannelAcquisitionSim:
         if phase is not None:
             cxy = torch.tensor(phase['cxy'], device=dev, dtype=torch.float32)[None].expand(B, 4).contiguous()
             phi_off = torch.full((B,), float(phase['phi_off']), device=dev)
-        delta = torch.deg2rad(self.u(B, -16, -8)) if delta_deg is None else torch.full((B,), math.radians(delta_deg), device=dev)
+        drng = (-16, -8) if delta_rng is None else tuple(delta_rng)
+        delta = torch.deg2rad(self.u(B, *drng)) if delta_deg is None else torch.full((B,), math.radians(delta_deg), device=dev)
         bgl = torch.stack([torch.tensor(s.bg, device=dev) for s in sp]) * self.lu(B * NC, *bg_rng).reshape(B, NC)
+        if bg_angle_lr is not None:     # per-angle channel levels [B, T, NC] (photoselected background)
+            asc = self.u(B, *bg_angle_scale)[:, None, None]*torch.tensor(bg_angle_lr, device=dev, dtype=torch.float32)[None, None]
+            sgn = torch.tensor([-0.5 if a == 0 else 0.5 for a in self.ang], device=dev)[None, :, None]
+            bgt = bgl[:, None, :]*torch.exp(sgn*asc)
+        else:
+            bgt = bgl[:, None, :].expand(B, T_, NC)
         if ksum != 1:   # K summed windows (real dense data by summing): K x background, sqrt(K) read noise, K x offset error
-            bgl = bgl * ksum; rn = rn * math.sqrt(ksum); offerr = offerr * ksum
+            bgl = bgl * ksum; bgt = bgt * ksum; rn = rn * math.sqrt(ksum); offerr = offerr * ksum
         # per emitter
         X, Y = x + ox[sb], y + oy[sb]
         if self.patterns:
@@ -290,7 +311,7 @@ class MultiChannelAcquisitionSim:
         a1, a2, a3 = self.u(B * NC, -0.3, 0.3).reshape(B, 1, NC, 1, 1), self.u(B * NC, 0, 2 * math.pi).reshape(B, 1, NC, 1, 1), self.u(B * NC, 0.3, 1.5).reshape(B, 1, NC, 1, 1)
         struct = 1 + a1 * torch.sin(2 * math.pi * a3 * xx + a2) * torch.cos(2 * math.pi * a3 * yy)
         fl = 1 + 0.05 * torch.randn(B, T_, NC, 1, 1, device=dev, generator=self.g)
-        lam = img + bgl[:, None, :, None, None] * struct * fl
+        lam = img + bgt[:, :, :, None, None] * struct * fl
         obs = torch.poisson(lam.clamp(min=0), generator=self.g) + rn * torch.randn(lam.shape, device=dev, generator=self.g) \
             + offerr * torch.randn(B, 1, NC, H, W, device=dev, generator=self.g)
         det_in = self.register_sum(obs, origin, ox, oy, cell) if det else None
@@ -301,7 +322,7 @@ class MultiChannelAcquisitionSim:
         scene = dict(k=k0, psi=psi, m=mdep, cxy=cxy, phi_off=phi_off, delta=delta, lut_i=lut_i)
         if not self.patterns: G['m'] = torch.zeros_like(G['m'])
         return dict(img=obs, mu=lam, origin=origin, ox=ox, oy=oy, cell=cell, det_in=det_in, gt=G, dens=dsc, bg=bgl, scene=scene,
-                    bgmap=bgl[:, None, :, None, None] * struct * fl)
+                    bgmap=bgt[:, :, :, None, None] * struct * fl)
 
     def candidate_patches(self, S, P=15, jit=0.35, min_photons=150.0, nb_r=7.0, max_n=None):
         """emitter-network training samples from a scene batch S (sample()): every GT emitter inside the scene with >=

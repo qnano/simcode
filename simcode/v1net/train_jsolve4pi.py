@@ -42,6 +42,14 @@ def lut_of(psf, work=None, dev='cuda'):
     return fourpi_spline(fourpi_state(psf, work), 15, z_range=(-0.6, 0.6), device=dev)
 
 
+def psf_use(psf):
+    """the processing settings a PSF json prescribes (its notes.use, e.g. the per-angle PSFs: delta_deg / coh), or None"""
+    try:
+        return json.loads(Path(psf).read_text()).get('notes', {}).get('use')
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def detections(A, frames, p_nb, calibration):
     """frozen detection network -> (rows: b, x, y, z, p, N, sx, sy, sz (tensors)), its registered per-frame background maps"""
     with torch.no_grad():
@@ -116,7 +124,8 @@ def main(argv=None):
         J.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
         print('resumed at step', start, flush=True)
     (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
-    meta = dict(model=J.kwargs(), base=cfg['base'], live=cfg['live'], psf=psf, psf_angle1=pa1, p_nb=cfg['p_nb'], p_joint=cfg['p_joint'],
+    use = psf_use(psf)
+    meta = dict(model=J.kwargs(), base=cfg['base'], live=cfg['live'], psf=psf, psf_angle1=pa1, psf_use=use, p_nb=cfg['p_nb'], p_joint=cfg['p_joint'],
                 sigma_scale=cfg.get('sigma_scale'), photon_label=cfg['photon_label'],
                 units='Y: basis coefficients per frame and channel (Y[..., 0] incoherent photons of the 15 x 15 patch); W effective windows')
     from torch.utils.tensorboard import SummaryWriter

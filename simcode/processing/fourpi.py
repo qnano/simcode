@@ -254,6 +254,11 @@ def context_joint(c):
     pat0 = json.load(open(f['pattern_ref'])) if f['pattern'] else None
     sv = FourPiSolve(J.lut, (('inc', 0.0),) * J.K, **setup_of(c).solve_kw(c, None)); sv.tab_lim = None; sv.coh_scale = f['coh']
     sv.luts_angle = J.luts_angle
+    use = M.get('psf_use') or {}
+    for k in ('delta_deg', 'coh'):     # the per-angle PSFs are only valid with their fitted 4Pi offset and coherence (notes.use)
+        if k in use and abs(float(f.get(k, use[k])) - float(use[k])) > 1e-3:
+            print(f"{c['name']}: WARNING fourpi.{k} = {f.get(k)} but the joint solve's PSF prescribes {use[k]} (its notes.use); "
+                  f"set fourpi.{k}={use[k]}", flush=True)
     return dict(front='joint', A=A, J=J, meta=M, calib=load_scale(cal) if cal else None, stacked=A.window == 4 * f['window'],
                 pat0=pat0, sv=sv, px_nm=c['optics']['pixel_um'] * 1000)
 
