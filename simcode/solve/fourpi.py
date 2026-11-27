@@ -289,6 +289,7 @@ class FourPiSolve:
                 H = torch.einsum('nmp,nmq->npq', J, J)
                 Hd = H + lam[:, None, None] * (torch.diagonal(H, dim1=1, dim2=2)[:, :, None] * eye + 1e-6 * eye)
                 st = torch.linalg.solve(Hd, g[..., None])[..., 0]
+                st = torch.nan_to_num(st, nan=0.0, posinf=0.0, neginf=0.0)     # a non-finite step is a rejected step (identity for finite steps)
                 tn = th + st
                 tn[:, 2] = tn[:, 2].clamp(z_lo, z_hi); tn[:, :2] = tn[:, :2].clamp(-3, 3)
                 if mode == 'kin':

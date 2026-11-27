@@ -15,8 +15,10 @@ bias of Y[..., 0], slope parts, low-signal share (sum Y0 / sum Y0* < 0.3), the l
 
 Config keys: live, base (detection network v1net.pt), seed, batch, size, label_min, photon_label, psf (4Pi PSF of the templates;
 default the live args' psf), psf_angle1 (optional per-angle PSF), model {JointFourPi kwargs}, steps, lr, weight_decay, warmup,
-decay_every, decay_gamma, grad_clip, w_bg, w_solve, w_slope, slope_bins, p_joint, p_nb, sigma_scale, val_batches, log_every,
-save_every, out, resume.
+decay_every, decay_gamma, grad_clip, w_bg, w_solve, w_slope, slope_bins, slope_chan ('linear' default | 'fraction' (the form
+before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
+2026-11-27: one joint system per window, frame and channel, as the widefield joint intensity solve; JointFourPi.forward_field) | 'local'
+(per-detection local systems, the comparison variant).
 Outputs: out/jsolve4pi.pt (state dict), out/jsolve4pi.json (model kwargs, base, live, psf, p_nb, p_joint, sigma_scale), last.ckpt,
 train.log, config.resolved.json, tb/.
 """
@@ -80,7 +82,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=16, size=64, halo=0, label_min=150., photon_label='detected', model={}, steps=40000, lr=2e-4,
                weight_decay=1e-4, warmup=500, decay_every=10000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_solve=1.0, w_slope=10.0,
-               slope_bins=[150, 400, 700, 1000, 1500, 2500, 4000], p_joint=0.5, p_nb=0.3, sigma_scale=None, psf=None, psf_angle1=None,
+               slope_bins=[150, 400, 700, 1000, 1500, 2500, 4000], slope_chan='linear', p_joint=0.5, p_nb=0.3, sigma_scale=None, psf=None, psf_angle1=None,
                val_batches=8, log_every=500, save_every=5000, resume=True)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
@@ -137,7 +139,7 @@ def main(argv=None):
                 if len(v['ie']) < 2: continue
                 o = run(v)
                 loss, parts = J4.fourpi_jsolve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
-                                                    cfg['slope_bins'], J.learn_bg)
+                                                    cfg['slope_bins'], J.learn_bg, cfg['slope_chan'])
                 ie = v['ie']
                 Ys = J4.project(o['W'][ie], v['mu_star']); r = o['Y'][ie] - Ys
                 _, zl = J4.block_nll(r, o['Lb'][ie]); _, z0 = J4.block_nll(r, o['L0'][ie])
@@ -169,7 +171,7 @@ def main(argv=None):
             continue
         o = run(v)
         loss, parts = J4.fourpi_jsolve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
-                                            cfg['slope_bins'], J.learn_bg)
+                                            cfg['slope_bins'], J.learn_bg, cfg['slope_chan'])
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
@@ -196,7 +198,7 @@ def load_jsolve4pi(weights, dev='cuda'):
     from .train_pint import load_base
     M = json.loads((Path(weights).parent/'jsolve4pi.json').read_text())
     A, _ = load_base(M['base'], dev)
-    J = J4.JointFourPi(**M['model']).to(dev)
+    J = J4.JointFourPi(**dict(dict(solve='local'), **M['model'])).to(dev)     # files written before the 'solve' key: the local solve
     J.load_state_dict(torch.load(weights, map_location=dev)); J.eval()
     live = json.loads(Path(M['live']).read_text()) if M.get('live') and Path(M['live']).exists() else {}
     J.lut = lut_of(M['psf'], live.get('work'), dev)

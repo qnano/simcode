@@ -67,8 +67,9 @@ def _scene(lut, nw=1, sep=1.6, seed=0, bg=2.0, noise=False, P=15, H=48):
 
 
 def _net(lut, **kw):
+    """the LOCAL variant (this file's tests); the field-wide default is tested in tests/test_fourpi_field.py"""
     from simcode.v1net.joint_fourpi import JointFourPi
-    J = JointFourPi(**kw).cuda(); J.lut = lut
+    J = JointFourPi(**dict(dict(solve='local'), **kw)).cuda(); J.lut = lut
     return J
 
 
