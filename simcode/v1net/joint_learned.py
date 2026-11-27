@@ -129,7 +129,7 @@ class JointLearnedNet(nn.Module):
     def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
                  bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False,
-                 learn_bg=True):
+                 learn_bg=True, logw_clamp=4.0):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
@@ -155,6 +155,9 @@ class JointLearnedNet(nn.Module):
         # per-frame maps, or its window map x f_t) plus the fitted per-window affine terms (bg_poly). A learned per-pixel correction can
         # form emitter-shaped bumps that absorb the flux of a few % of the emitters (the scale-floor oscillation of the bg_frames runs).
         self.learn_bg = bool(learn_bg)
+        # logw_clamp (2026-11-27): bound of the learned log-weights m (W = exp(m) / (mu0 + rn^2), relative to the pass-0 inverse Poisson
+        # variance); default 4 = the original range
+        self.logw_clamp = float(logw_clamp)
         self.nq = (T if bg_frames == 'per_frame' else 1) if self.learn_bg else 0
         self.wout = nn.Conv2d(wch, self.nw + self.nq, 1)
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
@@ -277,7 +280,7 @@ class JointLearnedNet(nn.Module):
             qc = F.adaptive_avg_pool2d(wo[:, self.nw:], (max(1, round(H/self.bg_coarse)), max(1, round(W/self.bg_coarse))))
             wo = torch.cat([wo[:, :self.nw], F.interpolate(qc, size=(H, W), mode='bilinear', align_corners=False)], 1)
         wo = wo.reshape(Bn, self.nw + self.nq, HW)
-        m = wo[:, :self.nw].clamp(-4, 4).expand(Bn, Tf, HW)
+        m = wo[:, :self.nw].clamp(-self.logw_clamp, self.logw_clamp).expand(Bn, Tf, HW)
         Wt = torch.exp(m)/(mu0.clamp(min=eps) + rn2v)
         if not self.learn_bg:
             bl = b0

@@ -242,3 +242,14 @@ def test_solve_anchor_loss(jf):
     torch.testing.assert_close(l2 - l0, 0.2*ref)
     C.zero_grad(); (l2 - l0).backward()
     assert C.wout.weight.grad.abs().sum() > 0
+
+
+def test_logw_clamp(jf):
+    """logw_clamp bounds the learned log-weights (default 4 = the original range)."""
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    for c in (4.0, 1.5):
+        C = net(learn_bg=False, logw_clamp=c) if c != 4.0 else net(learn_bg=False)
+        with torch.no_grad():
+            C.wout.weight.normal_(0, 3.0); C.wout.bias.normal_(0, 3.0)
+        o = C(fr, head, feat, bgA, det, jf, rn2=1.0)
+        assert float(o['logw'].abs().max()) == pytest.approx(c)
