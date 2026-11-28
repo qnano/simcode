@@ -156,14 +156,12 @@ class ImageSimMAP:
         return I_t, g, J, cx, cy
 
     def _weights_and_cost(self, frames, mu, bg, rn2, var_extra, theta, theta0, prior_prec, b):
-        """Pixel weights W [B, T, H, W] (with optional var_extra, cmult, asymmetric Huber) and per-window MAP cost [B]."""
+        """Pixel weights W [B, T, H, W] (Poisson + rn2 + optional var_extra + asymmetric Huber) and per-window MAP cost [B].
+        Note: correlated per-emitter-frame brightness noise cmult is applied via exact Woodbury rank-1 projection in the normal equations."""
         Bn, Tf, H, W = frames.shape
-        sig_img = (mu - bg).clamp(min=0.0)
         V = mu.clamp(min=self.eps) + rn2
         if var_extra is not None:
             V = V + var_extra
-        if self.cmult > 0:
-            V = V + (self.cmult * sig_img).square()
         res = frames - mu
         # Asymmetric Huber on positive excess residuals (unmodeled emitters / blinking background)
         if self.huber_tau > 0:
@@ -198,9 +196,23 @@ class ImageSimMAP:
         coef = torch.linalg.solve(A, rhs[..., None])[..., 0]                  # [B, T, K]
         return b0 + torch.einsum('btk,kq->btq', coef, Pk).reshape(Bn, Tf, H, W)
 
+    def _woodbury_cmult(self, g, J, Wp, rp, I_t):
+        """Exact per-emitter-frame Woodbury correction for correlated brightness noise Sigma_t += (c * I_t)^2 g g^T.
+        Returns (grad_corr [n, K], Hdiag_corr [n, K, K]) to SUBTRACT from (grad, Hdiag)."""
+        if self.cmult <= 0:
+            return None, None
+        c2I2 = (self.cmult * I_t.clamp(min=0.0)).square()                    # [n, T]
+        a = (Wp * g.square()).sum((2, 3))                                    # [n, T]
+        coef = c2I2 / (1.0 + c2I2 * a).clamp(min=1e-12)                      # [n, T]
+        gWr = (Wp * g * rp).sum((2, 3))                                      # [n, T]
+        JWg = torch.einsum('nktpq,ntpq->nkt', J, Wp * g)                     # [n, K, T]
+        g_corr = (JWg * (coef * gWr)[:, None, :]).sum(2)                     # [n, K]
+        H_corr = torch.einsum('nkt,nlt,nt->nkl', JWg, JWg, coef)             # [n, K, K]
+        return g_corr, H_corr
+
     @torch.no_grad()
     def solve(self, frames, b0, rn2, det, pt, init=None, var_extra=None, iters=6, fit_kin=False,
-              box_xy=1.5, damp0=1e-2, update_bg=True):
+              box_xy=1.5, damp0=1e-2, update_bg=True, prior_mode='guard', guard_xy=0.5, guard_z=0.35):
         """Joint multi-emitter image-domain SIM-MAP over a batch of B windows.
 
         frames: [B, T, H, W] photoelectrons
@@ -229,7 +241,16 @@ class ImageSimMAP:
         vx = var_extra.to(dt) if var_extra is not None else None
 
         x0 = det['x'].to(dt); y0 = det['y'].to(dt); z0 = det['z'].to(dt)
-        sx0 = det['sx'].to(dt).clamp(min=0.05); sy0 = det['sy'].to(dt).clamp(min=0.05); sz0 = det['sz'].to(dt).clamp(min=0.02)
+        if prior_mode == 'guard':
+            # Broad fringe-basin guard prior: avoids double-counting V1Net's data-derived (sx, sy) on top of the 6-frame image likelihood
+            # and frees z from V1Net's Uniform(0, 0.7) prior shrinkage.
+            sx0 = det['sx'].to(dt).clamp(min=float(guard_xy))
+            sy0 = det['sy'].to(dt).clamp(min=float(guard_xy))
+            sz0 = det['sz'].to(dt).clamp(min=float(guard_z))
+        elif prior_mode == 'full':
+            sx0 = det['sx'].to(dt).clamp(min=0.05); sy0 = det['sy'].to(dt).clamp(min=0.05); sz0 = det['sz'].to(dt).clamp(min=0.02)
+        else:
+            raise ValueError(f"prior_mode {prior_mode!r}: 'guard' or 'full'")
         theta0 = torch.stack([x0, y0, z0], 1)
         prior_prec = torch.stack([1.0 / sx0.square(), 1.0 / sy0.square(), 1.0 / sz0.square()], 1)
 
@@ -280,10 +301,13 @@ class ImageSimMAP:
             Wp = extract_patches(W_img, b, cy, cx, P) * valid[:, None].float()    # [n, T, P, P]
             rp = extract_patches(res, b, cy, cx, P)                               # [n, T, P, P]
 
-            # Per-emitter gradient [n, K] and diagonal Hessian [n, K, K]
+            # Per-emitter gradient [n, K] and diagonal Hessian [n, K, K] (+ exact Woodbury cmult correction)
             grad = torch.einsum('nktpq,ntpq->nk', J, Wp * rp)
-            grad[:, :3] -= prior_prec * (theta[:, :3] - theta0)
             Hdiag = torch.einsum('nktpq,nltpq,ntpq->nkl', J, J, Wp)
+            gc, hc = self._woodbury_cmult(g, J, Wp, rp, I_t)
+            if gc is not None:
+                grad = grad - gc; Hdiag = Hdiag - hc
+            grad[:, :3] -= prior_prec * (theta[:, :3] - theta0)
             Hdiag[:, 0, 0] += prior_prec[:, 0]
             Hdiag[:, 1, 1] += prior_prec[:, 1]
             Hdiag[:, 2, 2] += prior_prec[:, 2]
@@ -360,6 +384,9 @@ class ImageSimMAP:
         valid = ((py >= 0) & (py < H))[:, :, None] & ((px >= 0) & (px < W))[:, None, :]
         Wp = extract_patches(W_img, b, cy, cx, P) * valid[:, None].float()
         Hdiag = torch.einsum('nktpq,nltpq,ntpq->nkl', J, J, Wp)
+        _, hc = self._woodbury_cmult(g, J, Wp, torch.zeros_like(Wp), I_t)
+        if hc is not None:
+            Hdiag = Hdiag - hc
         Hdiag[:, 0, 0] += prior_prec[:, 0]; Hdiag[:, 1, 1] += prior_prec[:, 1]; Hdiag[:, 2, 2] += prior_prec[:, 2]
         pi, pj = _overlap_pairs(b, cx, cy, P)
         Hoff = _pair_hessian(J, W_img, b, cx, cy, pi, pj, H, W)

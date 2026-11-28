@@ -232,6 +232,9 @@ class V1AltFront(V1Front):
         o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, solve=self.jsolve_mode, extra=True, bg_t0=self._bg_t0)
         self.stats['n_unconverged'] += o['n_unconverged']
         I[ih] = o['I'].float(); L[ih] = o['L'].float(); bg_t[ih] = o['bg_t'].float()
+        if self.cfg.get('use_refined_z') and 'xyz' in o:
+            d['z'] = d['z'].clone()
+            d['z'][ih] = o['xyz'][:, 2].to(d['z'].dtype)
         if 'C' in o:
             d['C'] = L.new_zeros(n, T, 2)
             d['C'][ih] = o['C']

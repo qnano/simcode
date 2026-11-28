@@ -103,6 +103,7 @@ def build_parser():
                     'intensity covariance together with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2); '
                     'solve/brightness_noise_fit.estimate_scale; pattern_est.pt cov_scale, used by every solve); 0 = c only (default)')
     ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
+    ap.add_argument('--allow_neg_trough', type=int, default=-1, help='1: allow negative trough frames in pattern estimation (per-angle sum > 0); 0: require all I > 0; -1: auto from v1net_int json')
     ap.add_argument('--v1net_det_pass2', default='', help='json of the pass 2 with a pattern-aware detection network (model.json key '
                     'v1net_det_pass2; a V1Net model with v1net_int mode jsolve): {"v1net": weights (stage p2det), "sigma_scale": its '
                     'sigma rescale (optional), "prior": "base" (default: the base network\'s pattern-free position prior) | "net" '
@@ -288,8 +289,16 @@ def _run_stages(a, movie, log):
             t0 = time.time()
             if a.phot_scale != 1.0: say(f'pattern: rows in a photon convention {a.phot_scale:.3f} x model photons: min_phot {a.min_phot:g} -> '
                                         f'{a.min_phot * a.phot_scale:g}, photon weight cap / bins scaled alike')
+            allow_neg = (a.allow_neg_trough == 1)
+            if a.allow_neg_trough < 0 and a.v1net_int:
+                try:
+                    allow_neg = bool(json.load(open(a.v1net_int)).get('allow_neg_trough', False))
+                except Exception:
+                    allow_neg = False
+            if allow_neg:
+                say('pattern: allow_neg_trough=True (unbiased per-angle sum > 0 selection)')
             P, info, clean = estimate_pattern(R, movie.shape, nn_min=a.nn_min, min_phot=a.min_phot * a.phot_scale, verbose=say, clean_rows=True,
-                                              phot_scale=a.phot_scale)
+                                              phot_scale=a.phot_scale, allow_neg_trough=allow_neg)
             t_pat = time.time() - t0; t0 = time.time()
             # the dataset's brightness noise c on the same clean emitter-windows (pattern_estimation step 6); every solve of the
             # run (pass 1, pass 2) uses it (solve.pattern_cal)
