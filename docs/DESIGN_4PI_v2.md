@@ -391,6 +391,8 @@ paired simulation (gates of 5.2; the NPC rerun starts only if all pass) -> 38-fi
 files 5 / 12 / 20 (GPU 0 alone) -> v5 scoring (post_w4pi, select_curve_npc, si_4pi prep_npc, si_4pi_frc compute --only npc,
 `bootstrap_v5.py --new`, si_4pi npc figure; new work dir `npc/work` with links, v5's classical table). Not automated: the local
 joint-solve variant (no idle GPU) and the SI simulation panels (si_4pi sim / sim_share: their sweep chain has no joint front).
+Status 2026-11-28 12:12: PAUSED by the user (GPU 1 needed for the widefield pass-2 detection network): chain disarmed, detection
+network stopped at its step-2000 checkpoint (resumable; NOTES.md has the two resume routes).
 
 **Joint-solve trainer speed (2026-11-28, profile `analysis/fourpi_final/profile_jsolve4pi.py` and the trainer's `profile` option, GPU
 shared with the detection-network training):** the step was CPU-bound (Python / kernel launches; cpu time = wall time): at batch 16
