@@ -94,7 +94,7 @@ def main(argv=None):
     ap.add_argument('--steps', type=int); ap.add_argument('--out', type=Path)
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
-               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, w_solve=0., p_joint=0.5,
+               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, w_solve=0., w_ve=0., p_joint=0.5,
                val_batches=16, log_every=500, save_every=5000, resume=True, psf_template='mean', prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps

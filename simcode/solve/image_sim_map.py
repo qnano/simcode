@@ -172,7 +172,7 @@ class ImageSimMAP:
         self.bg_poly = int(bg_poly)
         self.eps = float(eps)
 
-    def _eval_emitters(self, x, y, z, B, ton, toff, pt, angle, H, W, fit_kin=False):
+    def _eval_emitters(self, x, y, z, B, ton, toff, pt, angle, H, W, fit_kin=False, fixed_mask=None, fixed_I=None):
         """Evaluate per-emitter I_t [n, T], stamps g [n, Tg, P, P], and Jacobian J [n, K, T, P, P]."""
         n = len(x)
         Tf = pt.shape[1]
@@ -200,6 +200,10 @@ class ImageSimMAP:
             Jtoff = (B[:, None] * il * doff)[:, :, None, None] * g
             cols += [Jton, Jtoff]
         J = torch.stack(cols, 1)                                          # [n, K, T, P, P]
+        if fixed_mask is not None and bool(fixed_mask.any()):
+            if fixed_I is not None:
+                I_t = torch.where(fixed_mask[:, None], fixed_I, I_t)
+            J = torch.where(fixed_mask[:, None, None, None, None], torch.zeros_like(J), J)
         return I_t, g, J, cx, cy
 
     def _weights_and_cost(self, frames, mu, bg, rn2, var_extra, theta, theta0, prior_prec, b):
@@ -262,7 +266,8 @@ class ImageSimMAP:
 
     @torch.no_grad()
     def solve(self, frames, b0, rn2, det, pt, init=None, var_extra=None, iters=6, fit_kin=False,
-              box_xy=1.5, damp0=1e-2, update_bg=True, prior_mode='guard', guard_xy=0.5, guard_z=0.35):
+              box_xy=1.5, damp0=1e-2, update_bg=True, prior_mode='soft', guard_xy=0.5, guard_z=0.35,
+              prior_scale=1.5, fixed_mask=None, fixed_I=None):
         """Joint multi-emitter image-domain SIM-MAP over a batch of B windows.
 
         frames: [B, T, H, W] photoelectrons
@@ -291,16 +296,19 @@ class ImageSimMAP:
         vx = var_extra.to(dt) if var_extra is not None else None
 
         x0 = det['x'].to(dt); y0 = det['y'].to(dt); z0 = det['z'].to(dt)
-        if prior_mode == 'guard':
-            # Broad fringe-basin guard prior: avoids double-counting V1Net's data-derived (sx, sy) on top of the 6-frame image likelihood
-            # and frees z from V1Net's Uniform(0, 0.7) prior shrinkage.
+        if prior_mode == 'soft':
+            # Calibrated soft lateral basin guard (prior_scale * sx_net) + broad z guard to prevent fringe jumps without double-counting
+            sx0 = (float(prior_scale) * det['sx'].to(dt)).clamp(min=0.12, max=float(guard_xy))
+            sy0 = (float(prior_scale) * det['sy'].to(dt)).clamp(min=0.12, max=float(guard_xy))
+            sz0 = det['sz'].to(dt).clamp(min=float(guard_z))
+        elif prior_mode == 'guard':
             sx0 = det['sx'].to(dt).clamp(min=float(guard_xy))
             sy0 = det['sy'].to(dt).clamp(min=float(guard_xy))
             sz0 = det['sz'].to(dt).clamp(min=float(guard_z))
         elif prior_mode == 'full':
             sx0 = det['sx'].to(dt).clamp(min=0.05); sy0 = det['sy'].to(dt).clamp(min=0.05); sz0 = det['sz'].to(dt).clamp(min=0.02)
         else:
-            raise ValueError(f"prior_mode {prior_mode!r}: 'guard' or 'full'")
+            raise ValueError(f"prior_mode {prior_mode!r}: 'soft', 'guard' or 'full'")
         theta0 = torch.stack([x0, y0, z0], 1)
         prior_prec = torch.stack([1.0 / sx0.square(), 1.0 / sy0.square(), 1.0 / sz0.square()], 1)
 
@@ -323,11 +331,13 @@ class ImageSimMAP:
         # Per-frame pattern angle (for per_angle PSFTemplate)
         angle = PAT.angle_index(pt) if self.tmpl.mode == 'per_angle' else None
         K = 6 if fit_kin else 4
-        lo_x = (x - box_xy).clamp(min=0.0); hi_x = (x + box_xy).clamp(max=W - 1.0)
-        lo_y = (y - box_xy).clamp(min=0.0); hi_y = (y + box_xy).clamp(max=H - 1.0)
+        lo_x = (x - box_xy).clamp(min=-0.5); hi_x = (x + box_xy).clamp(max=W - 0.5)
+        lo_y = (y - box_xy).clamp(min=-0.5); hi_y = (y + box_xy).clamp(max=H - 0.5)
 
         bg = b0.clone()
-        I_t, g, J, cx, cy = self._eval_emitters(x, y, z, B_em, ton, toff, pt, angle, H, W, fit_kin=fit_kin)
+        fmask = fixed_mask.to(dev, dtype=torch.bool) if fixed_mask is not None else None
+        fI = fixed_I.to(dev, dtype=dt) if fixed_I is not None else None
+        I_t, g, J, cx, cy = self._eval_emitters(x, y, z, B_em, ton, toff, pt, angle, H, W, fit_kin=fit_kin, fixed_mask=fmask, fixed_I=fI)
         mu = _scatter_model(bg, b, cx, cy, I_t, g, H, W)
         theta = torch.stack([x, y, z, B_em, ton, toff], 1) if fit_kin else torch.stack([x, y, z, B_em], 1)
         W_img, res, cost = self._weights_and_cost(frames, mu, bg, rn2m, vx, theta, theta0, prior_prec, b)
@@ -345,6 +355,10 @@ class ImageSimMAP:
         win_idx = [torch.nonzero(b == bi)[:, 0] for bi in range(Bn)]
 
         for it in range(iters):
+            if it == 2 and update_bg and self.bg_poly > 0:
+                bg = self._update_bg_plane(frames, mu - bg, bg, W_img)
+                mu = _scatter_model(bg, b, cx, cy, I_t, g, H, W)
+                W_img, res, cost = self._weights_and_cost(frames, mu, bg, rn2m, vx, theta, theta0, prior_prec, b)
             # Extract per-emitter W and res patches
             py = cy[:, None] + o_px[None]; px = cx[:, None] + o_px[None]
             valid = ((py >= 0) & (py < H))[:, :, None] & ((px >= 0) & (px < W))[:, None, :]
@@ -361,6 +375,10 @@ class ImageSimMAP:
             Hdiag[:, 0, 0] += prior_prec[:, 0]
             Hdiag[:, 1, 1] += prior_prec[:, 1]
             Hdiag[:, 2, 2] += prior_prec[:, 2]
+            if fmask is not None and bool(fmask.any()):
+                grad = torch.where(fmask[:, None], torch.zeros_like(grad), grad)
+                eyeK = torch.eye(K, device=dev, dtype=dt)[None]
+                Hdiag = torch.where(fmask[:, None, None], eyeK, Hdiag)
 
             # Exact off-diagonal Hessian blocks for overlapping pairs
             pi, pj = _overlap_pairs(b, cx, cy, P)
@@ -395,7 +413,7 @@ class ImageSimMAP:
                 ton_n, toff_n = ton, toff
                 tn_c = torch.stack([xn, yn, zn, Bn_], 1)
 
-            I_n, g_n, J_n, cx_n, cy_n = self._eval_emitters(xn, yn, zn, Bn_, ton_n, toff_n, pt, angle, H, W, fit_kin=fit_kin)
+            I_n, g_n, J_n, cx_n, cy_n = self._eval_emitters(xn, yn, zn, Bn_, ton_n, toff_n, pt, angle, H, W, fit_kin=fit_kin, fixed_mask=fmask, fixed_I=fI)
             mu_n = _scatter_model(bg, b, cx_n, cy_n, I_n, g_n, H, W)
             W_n, res_n, cost_n = self._weights_and_cost(frames, mu_n, bg, rn2m, vx, tn_c, theta0, prior_prec, b)
 
@@ -424,6 +442,8 @@ class ImageSimMAP:
         if hc is not None:
             Hdiag = Hdiag - hc
         Hdiag[:, 0, 0] += prior_prec[:, 0]; Hdiag[:, 1, 1] += prior_prec[:, 1]; Hdiag[:, 2, 2] += prior_prec[:, 2]
+        if fmask is not None and bool(fmask.any()):
+            Hdiag = torch.where(fmask[:, None, None], torch.eye(K, device=dev, dtype=dt)[None], Hdiag)
         pi, pj = _overlap_pairs(b, cx, cy, P)
         Hoff = _pair_hessian(J, Wp, cx, cy, pi, pj)
         Hm, _, slot, Nmax = _assemble_batched(Hdiag, Hoff, None, b, pi, pj, win_idx, Bn, K)

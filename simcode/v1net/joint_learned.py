@@ -404,7 +404,8 @@ class JointLearnedNet(nn.Module):
             v_base = mu0.clamp(min=eps) + rn2v
             v_scale = v_base.mean(1, keepdim=True) if self.nw == 1 else v_base
             raw_ve = F.softplus(wo[:, :self.nw]).square()
-            var_extra = (50.0 * v_scale * torch.tanh(raw_ve / 50.0)).expand(Bn, Tf, HW)
+            ve_ratio = 20.0 * torch.tanh(raw_ve / 20.0)
+            var_extra = (v_scale * ve_ratio).expand(Bn, Tf, HW)
             V0 = v_base + var_extra
             if self.huber_tau > 0:
                 # Frame-symmetric Huber weight on window-mean excess residual (protects against OOD persistent outliers)
@@ -553,6 +554,7 @@ class JointLearnedNet(nn.Module):
             out.update(C=coupling, L_cond=conditional, L=marginal, sig=marginal.norm(dim=-1))
         if var_extra is not None:
             out['var_extra'] = var_extra[:, :1].reshape(Bn, 1, H, W)
+            out['ve_ratio'] = ve_ratio
         if extra:
             out.update(Wt=Wt.detach(), fitted_bg=rs(fitted_bg), mu=mu1, V=V, N=N, slot=slot)
         return out
@@ -609,7 +611,7 @@ def fraction_slope_t(I, Ig, min_frac=0.1, red=None):
     return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
 
 
-def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, slope_min=20, w_solve=0., red=None):
+def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, slope_min=20, w_solve=0., w_ve=0., red=None):
     """nll_full / 6 (+ w_bg x the per-pixel bg term of the learned map, + w_frac x the per-frame fraction error, + w_solve x the
     per-frame Gaussian NLL / 6 of the solve's own I_solve under its sandwich variance var_solve: o needs I_solve / var_solve) -> loss, parts.
     red (simcode.v1net.ddp.Reducer, data-parallel training; default None = unchanged): every mean (emitters, bg pixels) over all ranks."""
@@ -635,6 +637,9 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
     parts.update(sp)
     if st is not None:
         loss = loss + st
+    if w_ve > 0 and 've_ratio' in o:
+        l_ve = torch.log1p(o['ve_ratio']).mean()
+        loss = loss + w_ve * l_ve; parts['ve'] = float(l_ve.detach())
     return loss, parts
 
 
