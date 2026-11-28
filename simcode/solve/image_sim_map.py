@@ -48,6 +48,64 @@ def _scatter_model(bg, b, cx, cy, I_t, g, H, W):
     return mu
 
 
+def _assemble_batched(Hdiag, Hoff, grad, b, pi, pj, win_idx, Bn, K):
+    """Pack per-window Hessians H [Bn, Nmax*K, Nmax*K] and gradients g [Bn, Nmax*K] with identity padding."""
+    dev, dt = Hdiag.device, Hdiag.dtype
+    n = len(b)
+    n_per = [len(idx) for idx in win_idx]
+    Nmax = max(n_per) if n_per else 0
+    D = Nmax * K
+    slot = torch.zeros(n, dtype=torch.long, device=dev)
+    for idx in win_idx:
+        if len(idx):
+            slot[idx] = torch.arange(len(idx), device=dev)
+    Hb = torch.zeros(Bn, Nmax, K, Nmax, K, device=dev, dtype=dt)
+    gb = torch.zeros(Bn, Nmax, K, device=dev, dtype=dt) if grad is not None else None
+    if n:
+        Hb[b, slot, :, slot, :] = Hdiag
+        if gb is not None:
+            gb[b, slot] = grad
+    if len(pi):
+        pb = b[pi]; si = slot[pi]; sj = slot[pj]
+        Hb[pb, si, :, sj, :] = Hoff
+        Hb[pb, sj, :, si, :] = Hoff.transpose(-1, -2)
+    Hm = Hb.reshape(Bn, D, D)
+    Hm = 0.5 * (Hm + Hm.transpose(-1, -2))
+    # Identity on padded slots
+    pad = torch.ones(Bn, Nmax, device=dev, dtype=torch.bool)
+    if n:
+        pad[b, slot] = False
+    pad_d = pad[:, :, None].expand(Bn, Nmax, K).reshape(Bn, D)
+    Hm = Hm + torch.diag_embed(pad_d.to(dt))
+    return Hm, (gb.reshape(Bn, D) if gb is not None else None), slot, Nmax
+
+
+def _safe_cholesky_inv_diag(Hm, Hdiag, b, slot, Bn, Nmax, K):
+    """Batched SPD Cholesky inverse diagonal with escalating ridge fallback (never crashes cuSOLVER eigh)."""
+    dev, dt = Hm.device, Hm.dtype
+    D = Nmax * K
+    dH = Hm.diagonal(dim1=-2, dim2=-1).clamp(min=1e-6)
+    eye = torch.eye(D, device=dev, dtype=dt)[None]
+    L, info = torch.linalg.cholesky_ex(Hm + 1e-6 * torch.diag_embed(dH))
+    for r in (1e-4, 1e-2, 1e-1):
+        bad = (info != 0)
+        if not bool(bad.any()):
+            break
+        L2, info2 = torch.linalg.cholesky_ex(Hm[bad] + r * torch.diag_embed(dH[bad]) + r * eye)
+        L[bad] = L2; info[bad] = info2
+    ok = (info == 0)
+    var = torch.zeros(Bn, Nmax, K, device=dev, dtype=dt)
+    if bool(ok.any()):
+        cov_ok = torch.cholesky_inverse(L[ok])
+        var[ok] = cov_ok.diagonal(dim1=-2, dim2=-1).reshape(-1, Nmax, K).clamp(min=0.0)
+    out = var[b, slot]
+    if bool((~ok).any()):
+        bad_e = (~ok)[b]
+        # Safe diagonal fallback for degenerate windows
+        out[bad_e] = 1.0 / Hdiag[bad_e].diagonal(dim1=-2, dim2=-1).clamp(min=1e-6)
+    return out[:, :3].clamp(min=0.0).sqrt()
+
+
 def _overlap_pairs(b, cx, cy, P):
     """All unordered emitter pairs (i < j) in the same window with |cx_i - cx_j| < P and |cy_i - cy_j| < P."""
     n = len(b)
@@ -316,34 +374,12 @@ class ImageSimMAP:
             pi, pj = _overlap_pairs(b, cx, cy, P)
             Hoff = _pair_hessian(J, W_img, b, cx, cy, pi, pj, H, W)               # [np, K, K]
 
-            # Assemble and solve per-window coupled LM step
-            step = torch.zeros_like(theta)
-            pair_b = b[pi] if len(pi) else torch.empty(0, dtype=torch.long, device=dev)
-            # Map global emitter index -> local slot in its window
-            slot = torch.zeros(n, dtype=torch.long, device=dev)
-            for bi, idx in enumerate(win_idx):
-                if len(idx):
-                    slot[idx] = torch.arange(len(idx), device=dev)
-
-            for bi, idx in enumerate(win_idx):
-                nb = len(idx)
-                if nb == 0:
-                    continue
-                Hb = torch.zeros(nb, K, nb, K, device=dev, dtype=dt)
-                ar = torch.arange(nb, device=dev)
-                Hb[ar, :, ar, :] = Hdiag[idx]
-                if len(pi):
-                    pm = (pair_b == bi)
-                    if bool(pm.any()):
-                        si = slot[pi[pm]]; sj = slot[pj[pm]]; ho = Hoff[pm]
-                        Hb[si, :, sj, :] = ho
-                        Hb[sj, :, si, :] = ho.transpose(-1, -2)
-                Hm = Hb.reshape(nb * K, nb * K)
-                gb = grad[idx].reshape(nb * K)
-                dH = Hm.diagonal().clamp(min=1e-6)
-                Hd = Hm + torch.diag(lam[bi] * dH + 1e-6)
-                dp = torch.nan_to_num(torch.linalg.solve_ex(Hd, gb[:, None])[0][:, 0])
-                step[idx] = dp.reshape(nb, K)
+            # Batched per-window coupled LM solve (one GPU solve across all B windows)
+            Hm, gb, slot, Nmax = _assemble_batched(Hdiag, Hoff, grad, b, pi, pj, win_idx, Bn, K)
+            dH = Hm.diagonal(dim1=-2, dim2=-1).clamp(min=1e-6)
+            Hd = Hm + torch.diag_embed(lam[:, None] * dH + 1e-6)
+            dp = torch.nan_to_num(torch.linalg.solve_ex(Hd, gb[..., None])[0][..., 0]).reshape(Bn, Nmax, K)
+            step = dp[b, slot]
 
             # Apply clamped trial step
             tn = theta + step
@@ -390,31 +426,8 @@ class ImageSimMAP:
         Hdiag[:, 0, 0] += prior_prec[:, 0]; Hdiag[:, 1, 1] += prior_prec[:, 1]; Hdiag[:, 2, 2] += prior_prec[:, 2]
         pi, pj = _overlap_pairs(b, cx, cy, P)
         Hoff = _pair_hessian(J, W_img, b, cx, cy, pi, pj, H, W)
-        pair_b = b[pi] if len(pi) else torch.empty(0, dtype=torch.long, device=dev)
-        slot = torch.zeros(n, dtype=torch.long, device=dev)
-        for bi, idx in enumerate(win_idx):
-            if len(idx):
-                slot[idx] = torch.arange(len(idx), device=dev)
-
-        sig_xyz = torch.zeros(n, 3, device=dev, dtype=dt)
-        for bi, idx in enumerate(win_idx):
-            nb = len(idx)
-            if nb == 0:
-                continue
-            Hb = torch.zeros(nb, K, nb, K, device=dev, dtype=dt)
-            ar = torch.arange(nb, device=dev)
-            Hb[ar, :, ar, :] = Hdiag[idx]
-            if len(pi):
-                pm = (pair_b == bi)
-                if bool(pm.any()):
-                    si = slot[pi[pm]]; sj = slot[pj[pm]]; ho = Hoff[pm]
-                    Hb[si, :, sj, :] = ho
-                    Hb[sj, :, si, :] = ho.transpose(-1, -2)
-            Hm = Hb.reshape(nb * K, nb * K)
-            Hm = Hm + 1e-6 * torch.diag(Hm.diagonal().clamp(min=1e-6))
-            L, info = torch.linalg.cholesky_ex(Hm)
-            cov = torch.cholesky_inverse(L) if int(info) == 0 else torch.linalg.pinv(Hm, hermitian=True)
-            sig_xyz[idx] = cov.diagonal().reshape(nb, K)[:, :3].clamp(min=0.0).sqrt()
+        Hm, _, slot, Nmax = _assemble_batched(Hdiag, Hoff, None, b, pi, pj, win_idx, Bn, K)
+        sig_xyz = _safe_cholesky_inv_diag(Hm, Hdiag, b, slot, Bn, Nmax, K)
 
         return dict(x=x, y=y, z=z, B=B_em, t_on=ton, t_off=toff,
                     sx=sig_xyz[:, 0], sy=sig_xyz[:, 1], sz=sig_xyz[:, 2],

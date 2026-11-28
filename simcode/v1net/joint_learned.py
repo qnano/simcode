@@ -401,8 +401,11 @@ class JointLearnedNet(nn.Module):
             wo = torch.cat([wo[:, :self.nw], self.bg_qmax*torch.tanh(wo[:, self.nw:]/self.bg_qmax)], 1)
         var_extra = None
         if self.weight_mode == 'var_extra':
-            var_extra = F.softplus(wo[:, :self.nw]).square().expand(Bn, Tf, HW)
-            V0 = mu0.clamp(min=eps) + rn2v + var_extra
+            v_base = mu0.clamp(min=eps) + rn2v
+            v_scale = v_base.mean(1, keepdim=True) if self.nw == 1 else v_base
+            raw_ve = F.softplus(wo[:, :self.nw]).square()
+            var_extra = (50.0 * v_scale * torch.tanh(raw_ve / 50.0)).expand(Bn, Tf, HW)
+            V0 = v_base + var_extra
             if self.huber_tau > 0:
                 # Frame-symmetric Huber weight on window-mean excess residual (protects against OOD persistent outliers)
                 rmean = ((yv - mu0) / V0.detach().sqrt()).mean(1, keepdim=True).abs()
@@ -448,23 +451,27 @@ class JointLearnedNet(nn.Module):
         # ---- learned solve
         G, slot, mask = JI.design(g, b, cx, cy, Bn, H, W)                        # [B, Tg, N, HW]
         N = G.shape[2]
-        Gf = torch.cat([G.expand(Bn, Tf, N, HW), Pk[None, None].expand(Bn, Tf, K, HW)], 2)
-        pad = torch.cat([1 - mask, torch.zeros(Bn, K, device=dev)], 1)[:, None].expand(Bn, Tf, N + K)
+        # In var_extra mode, anchor the affine plane to pass 0 (Poisson weights over all background pixels)
+        # so the learned variance map cannot unanchor Pk by down-weighting background pixels.
+        K_solve = 0 if self.weight_mode == 'var_extra' else K
+        bl_solve = (bl + poly0) if self.weight_mode == 'var_extra' else bl
+        Gf = torch.cat([G.expand(Bn, Tf, N, HW), Pk[None, None].expand(Bn, Tf, K_solve, HW)], 2) if K_solve else G.expand(Bn, Tf, N, HW)
+        pad = (torch.cat([1 - mask, torch.zeros(Bn, K_solve, device=dev)], 1) if K_solve else (1 - mask))[:, None].expand(Bn, Tf, N + K_solve)
         Gw = Gf*Wt[:, :, None]
         A = torch.einsum('btiq,btjq->btij', Gw, Gf)
-        r = torch.einsum('btiq,btq->bti', Gw, yv - bl)
+        r = torch.einsum('btiq,btq->bti', Gw, yv - bl_solve)
         keep = 1 - pad
         A = A*keep[..., :, None]*keep[..., None, :] + torch.diag_embed(pad)
         r = r*keep
         dA = A.diagonal(dim1=-2, dim2=-1)
-        emit = torch.cat([mask, torch.zeros(Bn, K, device=dev)], 1)[:, None].expand(Bn, Tf, N + K) > 0
+        emit = (torch.cat([mask, torch.zeros(Bn, K_solve, device=dev)], 1) if K_solve else mask)[:, None].expand(Bn, Tf, N + K_solve) > 0
         n_unconverged = o0['n_unconverged']
         if solve == 'nnls':
             with torch.no_grad():
-                cons = torch.cat([torch.ones(N, dtype=torch.bool, device=dev), torch.zeros(K, dtype=torch.bool, device=dev)])
-                u, free, converged = JI.nnls(A.reshape(Bn*Tf, N + K, N + K), r.reshape(Bn*Tf, -1), cons, ridge=self.ridge)
+                cons = torch.cat([torch.ones(N, dtype=torch.bool, device=dev), torch.zeros(K_solve, dtype=torch.bool, device=dev)]) if K_solve else torch.ones(N, dtype=torch.bool, device=dev)
+                u, free, converged = JI.nnls(A.reshape(Bn*Tf, N + K_solve, N + K_solve), r.reshape(Bn*Tf, -1), cons, ridge=self.ridge)
                 n_unconverged += int((~converged).sum())
-                u = u.reshape(Bn, Tf, N + K)
+                u = u.reshape(Bn, Tf, N + K_solve)
                 Afin = A
                 _, Lf = spd_solve(Afin, r, self.ridge)
         else:
@@ -480,7 +487,7 @@ class JointLearnedNet(nn.Module):
         # ---- solve statistics (no gradient)
         with torch.no_grad():
             ud = u.detach()
-            mu1 = bl.detach() + torch.einsum('btj,btjq->btq', ud, Gf.detach())
+            mu1 = bl_solve.detach() + torch.einsum('btj,btjq->btq', ud, Gf.detach())
             V = mu1.clamp(min=eps) + rn2v + (var_extra.detach() if var_extra is not None else 0.0)
             Ainv = torch.cholesky_inverse(Lf.detach())
             Wd = Wt.detach()
@@ -491,7 +498,7 @@ class JointLearnedNet(nn.Module):
             vif = (Ainv.diagonal(dim1=-2, dim2=-1)*dAd)[b, :, slot]
             Aoff = A.detach()[..., :N, :N].abs().sum(-1) - dAd[..., :N]
             ovl = (Aoff/dAd[..., :N].clamp(min=1e-30))[b, :, slot]
-            polyc = torch.einsum('btk,kq->btq', ud[..., N:], Pk) if K else torch.zeros_like(mu1)
+            polyc = torch.einsum('btk,kq->btq', ud[..., N:], Pk) if K_solve else (poly0 if self.weight_mode == 'var_extra' else torch.zeros_like(mu1))
             model1 = mu1 - bl.detach() - polyc
             wres1 = ((yv - mu1)/V.sqrt()).clamp(-8, 8)
             pix = (cy.clamp(0, H - 1)*W + cx.clamp(0, W - 1))
