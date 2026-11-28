@@ -20,9 +20,15 @@ bound).
 Config keys: live, base (detection network v1net.pt), seed, batch, size, label_min, photon_label, psf (4Pi PSF of the templates;
 default the live args' psf), psf_angle1 (optional per-angle PSF), model {JointFourPi kwargs}, steps, lr, weight_decay, warmup,
 decay_every, decay_gamma, grad_clip, w_bg, w_solve (default 0 since 2026-11-28 = jsolve_v4b: no solve anchor; 1.0 before), w_slope, slope_bins, slope_chan ('linear' default | 'fraction' (the form
-before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window' | 'frames'), val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
+before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window' | 'frames'), prefetch (default 2: scene simulation and prepare in that many
+worker processes ahead of the trainer, the same per-step scene stream; 0 = in process), profile (per-stage timings in the log), val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
 2026-11-27: one joint system per window, frame and channel, as the widefield joint intensity solve; JointFourPi.forward_field) | 'local'
 (per-detection local systems, the comparison variant).
+Data-parallel (2026-11-28, simcode.v1net.ddp, as train_jlearn): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jsolve4pi
+--config run.json: per-rank scenes (seed + rank x RANK_SEED_STRIDE), ddp_batch 'split' (the config batch is global), every
+emitter / pixel mean and the slope terms of the loss from global sums (fourpi_jsolve_loss red), gradients summed over the ranks
+(allreduce_grads), a step skipped on all ranks when the global matched count < 2 or a rank has none; validation, logs, checkpoints rank 0
+(bare state dict: resumes at any world size).
 Outputs: out/jsolve4pi.pt (state dict), out/jsolve4pi.json (model kwargs, base, live, psf, p_nb, p_joint, sigma_scale), last.ckpt,
 train.log, config.resolved.json, tb/.
 """
@@ -39,6 +45,7 @@ from .sim4pi import Sim4Pi6
 from . import patch_int as PI
 from . import joint_learned as JL
 from . import joint_fourpi as J4
+from . import ddp
 
 
 def lut_of(psf, work=None, dev='cuda'):
@@ -88,6 +95,58 @@ def prepare(S, A, sc, cfg, calibration):
                 n_det=len(det['z']), n_gt=len(lab['x']))
 
 
+def _prefetch_worker(cfg, seed, batch, device, start, steps, w, nw, q):
+    """scene simulation + prepare (labels, frozen detection network, native geometry, background start, matching, own images) of the
+    steps start + w, start + w + nw, ... in a separate process (CUDA tensors to the trainer through q); the per-step scene seeds make the
+    stream identical to the in-process one"""
+    torch.cuda.set_device(device)
+    torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
+    from .train_pint import load_base
+    from .sigma_scale import load as load_scale
+    A, _ = load_base(cfg['base'], 'cuda')
+    calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
+    S = Sim4Pi6(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    for step in range(start + w, steps, nw):
+        sc = next(iter(S.training_scenes(1, step)))
+        q.put((step, prepare(S, A, sc, cfg, calibration)))
+    q.put(None)
+    import time as _t
+    while True:          # stay alive: the trainer may still hold the shared CUDA tensors of the last steps (terminated by Prefetch.close)
+        _t.sleep(60)
+
+
+class Prefetch:
+    """nw worker processes (_prefetch_worker) that simulate and prepare the training steps ahead of the trainer; get(step) -> the
+    prepared batch of that step (in order). Bounded queues (depth per worker)."""
+    def __init__(self, cfg, seed, batch, start, steps, nw=1, depth=2):
+        import torch.multiprocessing as mp
+        mc = mp.get_context('spawn')
+        dev = torch.cuda.current_device()
+        self.q = [mc.Queue(depth) for _ in range(nw)]
+        self.p = [mc.Process(target=_prefetch_worker, args=(cfg, seed, batch, dev, start, steps, w, nw, self.q[w]), daemon=True)
+                  for w in range(nw)]
+        for p in self.p: p.start()
+        self.start, self.nw = start, nw
+
+    def get(self, step):
+        import queue
+        q, p = self.q[(step - self.start) % self.nw], self.p[(step - self.start) % self.nw]
+        while True:
+            try:
+                item = q.get(timeout=60)
+                break
+            except queue.Empty:
+                if not p.is_alive():
+                    raise RuntimeError(f'scene prefetch worker died (exit code {p.exitcode})')
+        if item is None or item[0] != step:
+            raise RuntimeError(f'scene prefetch: expected step {step}, got {None if item is None else item[0]}')
+        return item[1]
+
+    def close(self):
+        for p in self.p:
+            p.terminate(); p.join(10)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--config', type=Path, required=True)
@@ -96,12 +155,14 @@ def main(argv=None):
     cfg = dict(seed=20261127, batch=16, size=64, halo=0, label_min=150., photon_label='detected', model={}, steps=40000, lr=2e-4,
                weight_decay=1e-4, warmup=500, decay_every=10000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_solve=0.0, w_slope=10.0,
                slope_bins=[150, 400, 700, 1000, 1500, 2500, 4000], slope_chan='linear', p_joint=0.5, p_nb=0.3, sigma_scale=None, psf=None, psf_angle1=None,
-               bg_start='auto', val_batches=8, log_every=500, save_every=5000, resume=True)
+               bg_start='auto', val_batches=8, log_every=500, save_every=5000, resume=True, prefetch=2)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
+    ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
-    set_title('v1-jsolve4pi', run_tag(cfg['out']))
+    if ctx.main:
+        set_title('v1-jsolve4pi', run_tag(cfg['out']))
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
@@ -117,26 +178,33 @@ def main(argv=None):
     if pa1:
         J.luts_angle = [J.lut, lut_of(pa1, live.get('work'), dev)]
     kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
-    S = Sim4Pi6(cfg['live'], cfg['seed'], cfg['batch'], **kw)
+    S = Sim4Pi6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), **kw)
     from .sigma_scale import load as load_scale
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
-    Sv = Sim4Pi6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
-    V = [prepare(Sv, A, sc, cfg, calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
+    V = []
+    if ctx.main:        # validation: rank 0 only, the config batch
+        Sv = Sim4Pi6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
+        V = [prepare(Sv, A, sc, cfg, calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
     opt = torch.optim.AdamW([p for p in J.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
     if cfg['resume'] and ck.exists():
         s = torch.load(ck, map_location=dev)
         J.load_state_dict(s['net']); opt.load_state_dict(s['opt']); start = s['step']
-        print('resumed at step', start, flush=True)
-    (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
+        if ctx.main: print('resumed at step', start, flush=True)
+    if ctx.on:
+        ddp.broadcast_module(J)
+    red = ddp.Reducer() if ctx.on else None
+    if ctx.main:
+        (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend(), **({'ddp': ctx.info(cfg)} if ctx.on else {})), indent=1))
     use = psf_use(psf)
     meta = dict(model=J.kwargs(), base=cfg['base'], live=cfg['live'], psf=psf, psf_angle1=pa1, psf_use=use, p_nb=cfg['p_nb'], p_joint=cfg['p_joint'],
                 bg_start=cfg['bg_start'],
                 sigma_scale=cfg.get('sigma_scale'), photon_label=cfg['photon_label'],
                 units='Y: basis coefficients per frame and channel (Y[..., 0] incoherent photons of the 15 x 15 patch); W effective windows')
-    from torch.utils.tensorboard import SummaryWriter
-    tbw = SummaryWriter(str(out/'tb'), purge_step=start)
-    log = open(out/'train.log', 'a')
+    if ctx.main:
+        from torch.utils.tensorboard import SummaryWriter
+        tbw = SummaryWriter(str(out/'tb'), purge_step=start)
+        log = open(out/'train.log', 'a')
 
     def emit(d):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
@@ -177,36 +245,80 @@ def main(argv=None):
         tbw.flush()
         return res
 
-    emit(dict(step=start, params=sum(p.numel() for p in J.parameters()), config=cfg, **validate(start)))
+    if ctx.main:
+        emit(dict(step=start, params=sum(p.numel() for p in J.parameters()), config=cfg, **validate(start)))
     J.train()
     t0, runl, nem = time.time(), [], []
-    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
+    prof = Profile(bool(cfg.get('profile')))      # optional per-stage timing (cuda-synchronised), logged with every log line
+    npf = int(cfg.get('prefetch') or 0)
+    if npf > 0:      # scene simulation + prepare in worker processes, ahead of the trainer (identical stream)
+        pf = Prefetch(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg), start, cfg['steps'], npf)
+    else:
+        it = iter(S.training_scenes(cfg['steps'] - start, start))
+    for step in range(start, cfg['steps']):
+        prof.tic()
+        if npf > 0:
+            v = pf.get(step); prof.lap('prefetch_wait')
+        else:
+            sc = next(it); prof.lap('scenes')
+            v = prepare(S, A, sc, cfg, calibration); prof.lap('prepare')
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
-        v = prepare(S, A, sc, cfg, calibration)
-        if len(v['ie']) < 2:
+        n_em, n_min = ctx.counts(len(v['ie']))          # DDP: the global matched count (and the smallest rank's)
+        if n_em < 2 or n_min < 1:
             continue
-        o = run(v)
+        o = run(v); prof.lap('forward')
         loss, parts = J4.fourpi_jsolve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
-                                            cfg['slope_bins'], J.learn_bg, cfg['slope_chan'])
+                                            cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], **({'red': red} if red else {}))
+        prof.lap('loss')
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if ctx.on:
+            ddp.allreduce_grads(J.parameters())       # the global-batch gradient (sum of the ranks' shares)
         gn = torch.nn.utils.clip_grad_norm_(J.parameters(), cfg['grad_clip'])
-        opt.step()
-        runl.append(float(loss.detach())); nem.append(len(v['ie']))
+        opt.step(); prof.lap('backward')
+        runl.append(float(loss.detach())); nem.append(n_em)
+        if not ctx.main:
+            continue
         if (step + 1) % 100 == 0:
             tbw.add_scalar('train/loss', float(np.mean(runl[-100:])), step + 1); tbw.add_scalar('train/lr', opt.param_groups[0]['lr'], step + 1)
         if (step + 1) % cfg['log_every'] == 0:
             emit(dict(step=step + 1, train_loss=float(np.mean(runl)), lr=opt.param_groups[0]['lr'], matched_per_step=float(np.mean(nem)),
                       grad_norm=float(gn), s_per_step=(time.time() - t0)/len(runl), mem_gb=torch.cuda.max_memory_allocated()/1e9,
-                      **validate(step + 1)))
+                      **prof.report(), **validate(step + 1)))
             runl, nem, t0 = [], [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=J.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
-    torch.save(J.state_dict(), out/'jsolve4pi.pt')
-    (out/'jsolve4pi.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+    if npf > 0:
+        pf.close()
+    if ctx.main:
+        torch.save(J.state_dict(), out/'jsolve4pi.pt')
+        (out/'jsolve4pi.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+    ctx.close()
+
+
+class Profile:
+    """per-stage wall time of the training step (torch.cuda.synchronize at each lap); off: no synchronisation, empty report"""
+    def __init__(self, on):
+        self.on, self.acc, self.n = on, {}, 0
+
+    def tic(self):
+        if self.on:
+            torch.cuda.synchronize(); self.t = time.perf_counter(); self.n += 1
+
+    def lap(self, name):
+        if self.on:
+            torch.cuda.synchronize(); t = time.perf_counter()
+            self.acc[name] = self.acc.get(name, 0.0) + t - self.t; self.t = t
+
+    def report(self):
+        if not self.on or not self.n:
+            return {}
+        r = {f'prof_{k}_s': v/self.n for k, v in self.acc.items()}
+        self.acc, self.n = {}, 0
+        return r
 
 
 def load_jsolve4pi(weights, dev='cuda'):

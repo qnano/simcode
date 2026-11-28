@@ -430,7 +430,11 @@ def main(argv=None):
         rd = S.reader(c, S.movie_file(c, fi))
         fr = S.front(c, fi, dev)
         nfr = c['fourpi']['nframes'] or rd.n
+        torch.cuda.reset_peak_memory_stats()
         out, fld, summ = process_file(rd, fr, ctx, st, fi, nfr)
+        import resource      # cost of the file (2026-11-28, front comparison): peak GPU memory of this file, peak RSS of the process so far
+        summ.update(gpu_peak_gb=torch.cuda.max_memory_allocated() / 1e9, cpu_maxrss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
+                    front=c['fourpi'].get('front', 'v10'))
         fo = U.save(fi, **out, **fld)
         U.record(fi, summ); merge_summary(U, files, fs)
         print(f'{st.cell} {fi}: good {summ["good_frac"]:.3f}, kinetics {summ["kin_frac"]:.3f}, chi2/dof median {summ["chi2_dof_median"]:.2f}, sigma 2-4k e {np.round(summ["sig_med_nm_2_4k"], 2).tolist()} nm, total {summ["t_total"]:.0f}s -> {fo}', flush=True)

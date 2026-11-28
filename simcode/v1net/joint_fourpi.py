@@ -825,17 +825,25 @@ def block_nll(r, L):
     return (0.5*z.pow(2).sum(-1) + L.diagonal(dim1=-2, dim2=-1).abs().clamp(min=1e-9).log().sum(-1)).sum((1, 2)), z
 
 
-def fraction_slope(fe, ft):
+def fraction_slope(fe, ft, red=None):
+    """OLS slope of fe on ft; red (ddp.Reducer, data-parallel training): over the entries of all ranks from the global sums n, sum fe,
+    sum ft, sum fe ft, sum ft^2 (float64)"""
+    if red is not None:
+        fe, ft = fe.double(), ft.double()
+        n = max(red.count(fe.numel()), 1.)
+        sx, sy, sxy, syy = red.sum(fe), red.sum(ft), red.sum(fe*ft), red.sum(ft*ft)
+        return ((sxy - sx*sy/n)/(syy - sy*sy/n).clamp(min=1e-12)).float()
     ftc = ft - ft.mean()
     return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
 
 
-def slope_terms(nh, ns, bins, slope_min=20, chan='fraction'):
+def slope_terms(nh, ns, bins, slope_min=20, chan='fraction', red=None):
     """binned slopes of the SIM-frame fractions and of the interference-channel fractions; nh / ns [n, T, C] estimated / true
     per-(frame, channel) photons of the target-basis model -> (mean of (slope - 1)^2 over bins and families or None, parts).
     chan: 'fraction' = n_tc / sum_c n_tc (estimated denominators: a ratio of noisy sums, unstable when sum_c n_tc is poorly determined,
     e.g. the field-wide solve on close pairs at step 0); 'linear' = (n_tc - mean_c n_tc) / sum_c n*_tc (true denominators: linear in
-    the estimate, so read-out noise does not bias the slope; the same contrast-compression measure)."""
+    the estimate, so read-out noise does not bias the slope; the same contrast-compression measure).
+    red (ddp.Reducer): bin counts and slopes over the emitters of all ranks (the single-process value of the global batch)."""
     if chan not in ('fraction', 'linear'):
         raise ValueError(f"slope chan {chan!r}: 'fraction' or 'linear'")
     parts, terms = {}, []
@@ -843,16 +851,16 @@ def slope_terms(nh, ns, bins, slope_min=20, chan='fraction'):
     e = list(bins) + [float('inf')]
     for lo, hi in zip(e[:-1], e[1:]):
         k = (Ntot >= lo) & (Ntot < hi) & (nh.sum((1, 2)) > 0.1*Ntot)
-        if int(k.sum()) < slope_min: continue
+        if (int(k.sum()) if red is None else red.count(int(k.sum()))) < slope_min: continue
         fe = nh[k].sum(2)/nh[k].sum((1, 2))[:, None]; ft = ns[k].sum(2)/ns[k].sum((1, 2))[:, None]
-        s1 = fraction_slope(fe.ravel(), ft.ravel())
+        s1 = fraction_slope(fe.ravel(), ft.ravel(), red)
         if chan == 'fraction':
             ce = nh[k]/nh[k].sum(2, keepdim=True).clamp(min=1e-3); ct = ns[k]/ns[k].sum(2, keepdim=True).clamp(min=1e-3)
         else:
             den = ns[k].sum(2, keepdim=True).clamp(min=1e-3)
             ce = (nh[k] - nh[k].mean(2, keepdim=True))/den; ct = (ns[k] - ns[k].mean(2, keepdim=True))/den
         ok = (ns[k].sum(2) > 0.05*Ntot[k][:, None])[..., None].expand_as(ct)
-        s2 = fraction_slope(ce[ok], ct[ok])
+        s2 = fraction_slope(ce[ok], ct[ok], red)
         terms += [(s1 - 1)**2, (s2 - 1)**2]
         parts[f'slope_frame_{lo:g}'] = float(s1.detach()); parts[f'slope_chan_{lo:g}'] = float(s2.detach())
     return (sum(terms)/len(terms) if terms else None), parts
@@ -865,25 +873,29 @@ def target_photons(Yc, Bt):
 
 
 def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_slope=10.0, slope_bins=(150, 400, 700, 1000, 1500, 2500, 4000),
-                       learn_bg=True, slope_chan='fraction'):
-    """o = JointFourPi.forward output, ie [m] matched target indices, mu_star [m, T, C, P, P] their true own images -> loss, parts"""
+                       learn_bg=True, slope_chan='fraction', red=None):
+    """o = JointFourPi.forward output, ie [m] matched target indices, mu_star [m, T, C, P, P] their true own images -> loss, parts.
+    red (simcode.v1net.ddp.Reducer, data-parallel training; default None = unchanged): every mean over emitters / background pixels and
+    the slope terms from global sums over the ranks (loss value = the single-process loss of the global batch; the local gradients sum
+    to its gradient)."""
+    mean = (lambda x: x.mean()) if red is None else red.mean
     n, T, C, K = o['Y'][ie].shape
     Ys = project(o['W'][ie], mu_star)
     r = o['Y'][ie] - Ys
     nobs = T*C*K
     nll, z = block_nll(r, o['Lb'][ie])
-    loss = nll.mean()/nobs
+    loss = mean(nll)/nobs
     parts = dict(nll=float(loss.detach()), zsd=float(z.detach().std()))
     if w_solve > 0:
         ns_, _ = block_nll(r, o['L0'][ie].detach())
-        ls_ = ns_.mean()/nobs
+        ls_ = mean(ns_)/nobs
         loss = loss + w_solve*ls_; parts['solve'] = float(ls_.detach())
     if bg_true is not None and w_bg > 0 and learn_bg:
-        lb = (((o['bgmap'] - bg_true)**2)/(bg_true + 1.)).mean()
+        lb = mean(((o['bgmap'] - bg_true)**2)/(bg_true + 1.))
         loss = loss + w_bg*lb; parts['bg'] = float(lb.detach())
     if w_slope > 0:
         nh = target_photons(o['Y'][ie], o['Bt'][ie]); ns = target_photons(Ys, o['Bt'][ie])
-        st, sp = slope_terms(nh, ns.detach(), slope_bins, chan=slope_chan)
+        st, sp = slope_terms(nh, ns.detach(), slope_bins, chan=slope_chan, red=red)
         parts.update(sp)
         if st is not None:
             loss = loss + w_slope*st

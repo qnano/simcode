@@ -49,7 +49,12 @@ HEAD = os.environ.get('SI4PI_HEAD', 'v10')             # emitter-network tag of 
 NETDESC = {'v10': dict(net='det4pi detector, emitter network v10', coh='1.56', psf='the bead-fitted 4Pi PSF', reg='one registration map for the whole series'),
            'v10pol': dict(net='det4pi detector and emitter network v10, both retrained on the polarisation-resolved bead PSF (NPC_pol: Jones model of the '
                               'polarisation-split detection)', coh='1.3', psf='the bead-fitted polarisation-resolved 4Pi PSF NPC_pol (the same PSF as 4Pi-SIMCODE)',
-                          reg='an in-situ channel registration map per file (the same maps for both pipelines)')}
+                          reg='an in-situ channel registration map per file (the same maps for both pipelines)'),
+           'joint': dict(net='the SIMCODE detection network (one window background) and the 4Pi joint intensity solve (field-wide, K = 7 read-outs, '
+                             'learned weights and background on the window background x per-(frame, channel) fraction start), the final SIMCODE setup',
+                         coh='1.2209', psf='the excitation-angle dependent 4Pi PSF (NPC_pol with one photoselected emission-dipole tensor per SIM angle, '
+                                           '4Pi offset +2.846 deg)',
+                         reg='an in-situ channel registration map per file (the same maps for both pipelines)')}
 ND = lambda: NETDESC.get(HEAD, NETDESC['v10'])
 PX = 128.0                                              # 4Pi pixel (nm), out/4pi/PROCESSING_STATUS.md 'Optics facts'
 FPF = 18000                                             # frames per file (6-frame windows: 3000 per file)

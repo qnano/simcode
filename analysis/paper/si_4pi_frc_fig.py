@@ -6,7 +6,7 @@ mpl.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
-OUT = os.path.expanduser('~/simcode2/out/paper_figs_v2')
+OUT = os.environ.get('SI4PI_OUT') or os.path.expanduser('~/simcode2/out/paper_figs_v2')   # SI4PI_OUT as si_4pi / si_4pi_frc
 NAME = 'si_4pi_frc_vs_frames'
 COL = dict(net='#2a78d6', cl='#eb6834')
 LAB = dict(net='4Pi-SIMCODE', cl='4Pi-SIMFLUX')
