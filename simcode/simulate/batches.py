@@ -299,8 +299,11 @@ class TrainingBatches:
         med = lu(*det_em, nb)
         em = rs.emitters(nb, dens=d, tau=tau, bright=med, pair_frac=pair_frac, pair_sep=pair_sep, pair_curr=pair_curr)
         N = len(em['fov'])
-        if mix == 'paper':
-            em['bright'] = paper_bright(pre, nb, em['fov'], em['z'], rs, med0=QMED[pre], sd=0.45)
+        if mix in ('paper', 'emitter'):
+            # 'emitter' (2026-11-28): emitter_batch's paper draw (PAPER_MED x the per-window jitter, sd PAPER_SD), the photon
+            # distribution of the pass-1 V1Net scenes (simcode.v1net.sim6); 'paper': the brighter pass-2 mix (QMED, sd 0.45)
+            em['bright'] = (paper_bright(pre, nb, em['fov'], em['z'], rs) if mix == 'emitter' else
+                            paper_bright(pre, nb, em['fov'], em['z'], rs, med0=QMED[pre], sd=0.45))
             if self.bright_tail and bright_tail is not None and bright_tail[0] > 0:
                 sel = torch.rand(N, device=dev) < bright_tail[0]
                 bt = lu(bright_tail[1], bright_tail[2], N) / 6.0 * rs.tirf_factor(em['z'])

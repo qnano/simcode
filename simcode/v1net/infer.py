@@ -66,6 +66,14 @@ def load_model(weights, meta=None, dev='cuda', allow_base=False):
         net = V1NetP2(**M['model']).to(dev)
         net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
         return net, M
+    if M.get('stage') == 'p2det':    # the pattern-aware detection network (forward(images, illum)); like a base V1Net: no Ni
+        if not allow_base:
+            raise ValueError(f'{weights}: a pattern-aware detection network (stage p2det) gives no per-frame intensities: only with '
+                             'another intensity read-out (processing/v1net_alt_front.py)')
+        from .model_d2 import V1NetD2
+        net = V1NetD2(**M['model']).to(dev)
+        net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
+        return net, M
     if M.get('stage') == 'base' and allow_base:
         from .model import V1Net
         net = V1Net(**M['model']).to(dev)

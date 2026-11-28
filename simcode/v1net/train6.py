@@ -7,7 +7,12 @@ mix_presets (base only, default 1): subgroups per training batch. Use 4 for futu
 and modulation draws in each BatchNorm update while keeping the configured total batch size.
 stage: 'base' (V1Net, window 6: p, x, y, z, bg, total N) | 'int' (V1NetI: + the preprint intensity U-Net, N_0..N_5 per frame) | 'p2' (stage 3, pass 2: V1NetP2 = V1NetI whose intensity U-Net also gets
 the per-frame illumination pattern (true pattern + estimation error, generic patterns, as the pass-2 training of the SIMCODE emitters; pert_model),
-zero-initialised from the stage-2 V1NetI 'init', base frozen),
+zero-initialised from the stage-2 V1NetI 'init', base frozen) | 'p2det' (2026-11-28: the pattern-aware detection network V1NetD2
+(simcode.v1net.model_d2) = a V1Net whose shared per-frame U-Net also gets the estimated illumination of its frame through a zero-initialised
+input path; initialised from the stage-1 V1Net 'init' (= that V1Net exactly at step 0), nothing frozen; illumination scenes as 'p2'; lr = the
+new input path's lr, base_lr = the V1Net modules' lr (default null = lr for all)),
+illum_mix (stages 'p2' / 'p2det': photon mix of the illumination scenes, simcode.v1net.sim6.Sim6; default null = 'paper', the pass-2 mix;
+'emitter' = the stage-1 scenes' photon draw), title (optional process title, e.g. 'v1-p2 det m1809'; default v1-<stage>),
 calib (PSF zip for the CRLB scalars), init (state_dict .pt: for 'int' a stage-1 V1Net .pt (base init) or a V1NetI .pt), freeze_base (stage 'int': base frozen, BN eval),
 lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, val_batches, save_every, log_every, resume,
 base_lr (stages 'int' / 'p2' with an unfrozen base: lr of the base modules (shared U-Net, combiner, main head); the rest uses lr; same schedule;
@@ -40,6 +45,7 @@ import torch
 
 from .model import V1Net
 from .model_i import V1NetI, V1NetP2
+from .model_d2 import V1NetD2
 from .sim6 import Sim6
 from .sim4pi import scene_source
 from .train import lr_at, run_tag, torch_backend
@@ -50,8 +56,9 @@ from . import prefetch
 
 def make_sim(cfg, seed, batch):
     """the scene source of the config (Sim6, or Sim4Pi6 for a 4Pi live args json; training: the rank's seed and batch; validation: seed + 7, the config batch)"""
-    return scene_source(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], illum=cfg['stage'] == 'p2', pert_model=cfg.get('pert_model', 'real'),
-                label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    ilk = dict(illum_mix=cfg['illum_mix']) if cfg.get('illum_mix') else {}      # stages 'p2' / 'p2det': photon mix of the illumination scenes
+    return scene_source(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], illum=cfg['stage'] in ('p2', 'p2det'), pert_model=cfg.get('pert_model', 'real'),
+                label_min=cfg['label_min'], photon_label=cfg['photon_label'], **ilk)
 
 
 def prefetch_source(cfg, seed, batch, steps):
@@ -65,6 +72,8 @@ def prefetch_source(cfg, seed, batch, steps):
 def build(cfg, dev='cuda'):
     if cfg['stage'] == 'base':
         return V1Net(**cfg['model']).to(dev)
+    if cfg['stage'] == 'p2det':
+        return V1NetD2(**cfg['model']).to(dev)
     return (V1NetP2 if cfg['stage'] == 'p2' else V1NetI)(**cfg['model']).to(dev)
 
 
@@ -85,11 +94,15 @@ def main(argv=None):
     from simcode.util.proctitle import set_title
     bgT = int(cfg['model'].get('bg_frames', 1))
     if ctx.main:
-        set_title(f"v1-{cfg['stage']}" + (str(bgT) if bgT > 1 else ''), run_tag(cfg['out']))
+        if cfg.get('title'):
+            set_title(*cfg['title'].split(' ', 1))
+        else:
+            set_title(f"v1-{cfg['stage']}" + (str(bgT) if bgT > 1 else ''), run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     if cfg['mix_presets'] != 1 and cfg['stage'] != 'base':
         raise ValueError('mix_presets is supported for base training')
     p2 = cfg['stage'] == 'p2'
+    det2 = cfg['stage'] == 'p2det'
     inten = cfg['stage'] in ('int', 'p2')
     S = make_sim(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg))
     call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
@@ -109,6 +122,8 @@ def main(argv=None):
         sd = sd.get('net', sd)
         if p2:
             print('pass-1 init:', net.load_pass1(sd), flush=True)
+        elif det2:
+            print('V1Net init:', net.load_base(sd).missing_keys, flush=True)
         elif inten and not any(k.startswith('unet_intensity') for k in sd):
             print('base init:', net.load_base(sd).missing_keys[:3], '...', flush=True)
         else:
@@ -125,7 +140,7 @@ def main(argv=None):
         net, dnet = ddp.wrap_detection(net, ctx, cfg.get('ddp_find_unused', False))
     loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight'], bg_loss_weight=cfg['bg_loss_weight']).to(dev)
     from lion_pytorch import Lion
-    if inten and cfg['base_lr'] is not None:
+    if (inten or det2) and cfg['base_lr'] is not None:
         bp = {id(p) for n in net.present_base_modules() for p in getattr(net, n).parameters()}
         groups = [dict(params=[p for p in net.parameters() if p.requires_grad and id(p) not in bp], lr_scale=1.),
                   dict(params=[p for p in net.parameters() if p.requires_grad and id(p) in bp], lr_scale=cfg['base_lr']/cfg['lr'])]
@@ -207,7 +222,9 @@ def main(argv=None):
         (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], stage=cfg['stage'], steps=cfg['steps'],
                   units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum'
                         + (', bg_t per frame (photoelectrons / px / frame)' if bgT > 1 else ''),
-                  photon_label=cfg['photon_label'])))
+                  photon_label=cfg['photon_label'],
+                  **(dict(illumination=dict(pert_model=cfg.get('pert_model', 'real'), illum_mix=cfg.get('illum_mix') or 'paper', init=cfg['init']))
+                     if det2 else {}))))
     ctx.close()
 
 

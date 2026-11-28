@@ -53,7 +53,7 @@ def scene_source(a, gen, emitter=False):
         nonlocal index
         if a.illum:
             options = dict(pair_curr=True, pert_model=a.pert_model) if emitter else dict(pair_sep=(0.3, 3.0))
-            mix = 'paper' if emitter or index % 2 == 0 else 'det'
+            mix = getattr(a, 'illum_mix', None) or ('paper' if emitter or index % 2 == 0 else 'det')
             index += 1
             o = gen.illumination_batch(n, mix=mix, **options, **ranges)
             if a.no_illum: o = dict(o, illum_input=torch.zeros_like(o['illum_input']))

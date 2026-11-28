@@ -140,7 +140,9 @@ def calibration_batches(source, nb, seed, dev, net, plain, label_min):
         from .sim4pi import Sim4Pi6
         for sc in source.scenes(nb, seed=seed):
             fr = sc['frames'] if isinstance(source, Sim4Pi6) else sc['frames'][:, source.mid*6:(source.mid+1)*6]
-            yield fr.float().to(dev), source.labels(sc)
+            f = fr.float().to(dev)
+            # illumination scenes (a pattern-aware detection network, stage p2det): (frames, illumination input)
+            yield ((f, source.illumination(sc).to(dev)) if getattr(source, 'illum', False) else f), source.labels(sc)
 
 
 def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=108.33):
@@ -153,7 +155,10 @@ def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=1
     for f6, labels in calibration_batches(S6, nb, seed, dev, net, plain, label_min):
         lab = {k: v.cpu().numpy() for k, v in labels.items()}
         with torch.no_grad():
-            d = infer.window_rows(net(f6), p_min=p_min, model=net, rule='v1' if plain else None, raw_th=.05 if plain else .1)
+            d = infer.window_rows(net(*f6) if isinstance(f6, tuple) else net(f6), p_min=p_min, model=net, rule='v1' if plain else None,
+                                  raw_th=.05 if plain else .1)
+        if isinstance(f6, tuple):
+            f6 = f6[0]
         d = {k: v.float().cpu().numpy() if hasattr(v, 'cpu') else v for k, v in d.items()}
         B = f6.shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
         for w in range(B):
@@ -291,7 +296,9 @@ def main(argv=None):
         from examples.baselines.decode_replay import Live
         S6 = Live(a.live, a.seed, 16, size=40, halo=0)
     else:
-        S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
+        IL = meta.get('illumination') if meta.get('stage') == 'p2det' else None     # pattern-aware detection network: its illumination scenes
+        S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'),
+                  **(dict(illum=True, pert_model=IL['pert_model'], illum_mix=IL['illum_mix']) if IL else {}))
     zr = tuple(float(v) for v in (a.zr or ('-0.45,0.45' if fourpi else '0,0.45')).split(','))
     edges = [float(v) for v in a.edges.split(',')] if a.edges else list(FOURPI_EDGES if fourpi else DEFAULT_EDGES)
     pxn = 128.0 if fourpi else 108.33

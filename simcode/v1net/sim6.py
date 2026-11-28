@@ -25,8 +25,15 @@ W = 6
 
 class Sim6:
     def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', illum=False, pert_model='real', label_min=None,
-                 photon_label='model'):
-        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected' (module doc)"""
+                 photon_label='model', illum_mix=None):
+        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected' (module doc);
+        illum_mix (illumination scenes only): None = the pass-2 photon mix 'paper' (unchanged) | 'emitter' = the pass-1 scenes' photon
+        draw (simcode.simulate.batches.TrainingBatches.illumination_batch mix)"""
+        if illum_mix not in (None, 'paper', 'emitter'):
+            raise ValueError(f"illum_mix {illum_mix!r}: None, 'paper' or 'emitter'")
+        if illum_mix and not illum:
+            raise ValueError('illum_mix needs illum=True')
+        self.illum_mix = illum_mix
         if photon_label not in ('model', 'detected'):
             raise ValueError(f"photon_label {photon_label!r}: 'model' or 'detected'")
         self.photon_label = photon_label
@@ -63,7 +70,7 @@ class Sim6:
                               photon_scale=float(a.get('photon_scale', 1.)), bright_tail=not a.get('no_bright_tail', False))
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=1, no_illum=0,
                             med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
-                            pert_model=self.pert_model, bnoise=a.get('bnoise', ''))
+                            pert_model=self.pert_model, bnoise=a.get('bnoise', ''), illum_mix=self.illum_mix)
         L.gen = gen; L.source = scene_source(e, gen, emitter=True)
         import torch
         torch.manual_seed(L.generator_seed)
@@ -196,8 +203,9 @@ class Sim6:
         if intensities:
             t = build_targets_i(act, xyz, p['bg'], p['N'], p['Ni'])
             f = (frames, self.illumination(scene)) if self.illum else frames
-        else:
-            t, f = build_targets(act, xyz, p['bg'], p['N']), frames
+        else:      # base targets; illumination scenes: + the illumination input (the pattern-aware detection network, V1NetD2)
+            t = build_targets(act, xyz, p['bg'], p['N'])
+            f = (frames, self.illumination(scene)) if self.illum else frames
         if bg_frames > 1:
             t = (t, self.supervised_grid(self.bg_frames(scene)))
         return f, t
