@@ -25,27 +25,25 @@ T = 6
 
 
 def _scatter_model(bg, b, cx, cy, I_t, g, H, W):
-    """Add sum_j I_{j,t} * g_{j,t} onto bg [B, T, H, W] -> mu [B, T, H, W].
+    """Add sum_j I_{j,t} * g_{j,t} onto bg [B, T, H, W] -> mu [B, T, H, W] (sync-free).
     I_t [n, T], g [n, 1 or T, P, P]."""
     Bn, Tf = bg.shape[:2]
     n = len(b)
-    mu = bg.clone()
     if n == 0:
-        return mu
+        return bg.clone()
     P = g.shape[-1]
     o = torch.arange(P, device=bg.device) - P // 2
-    py = cy[:, None] + o[None]
-    px = cx[:, None] + o[None]
-    vy = (py >= 0) & (py < H)
-    vx = (px >= 0) & (px < W)
-    valid = vy[:, :, None] & vx[:, None, :]
-    jj, sy_i, sx_i = torch.nonzero(valid, as_tuple=True)
-    flat_idx = b[jj] * (H * W) + py[jj, sy_i] * W + px[jj, sx_i]
+    py = cy[:, None] + o[None]                                           # [n, P]
+    px = cx[:, None] + o[None]                                           # [n, P]
+    valid = ((py >= 0) & (py < H))[:, :, None] & ((px >= 0) & (px < W))[:, None, :]
+    flat_idx = (b[:, None, None] * (H * W)
+                + py.clamp(0, H - 1)[:, :, None] * W
+                + px.clamp(0, W - 1)[:, None, :]).reshape(-1)            # [n*P*P]
     g_exp = g.expand(n, Tf, P, P)
-    contrib = I_t[jj] * g_exp[jj, :, sy_i, sx_i]                         # [nnz, T]
-    mu_flat = mu.permute(0, 2, 3, 1).reshape(Bn * H * W, Tf)
+    contrib = (I_t[:, :, None, None] * g_exp * valid[:, None].to(g.dtype)).permute(0, 2, 3, 1).reshape(-1, Tf)
+    mu_flat = bg.permute(0, 2, 3, 1).contiguous().reshape(Bn * H * W, Tf)
     mu_flat.index_add_(0, flat_idx, contrib)
-    return mu
+    return mu_flat.reshape(Bn, H, W, Tf).permute(0, 3, 1, 2).contiguous()
 
 
 def _assemble_batched(Hdiag, Hoff, grad, b, pi, pj, win_idx, Bn, K):
@@ -118,43 +116,34 @@ def _overlap_pairs(b, cx, cy, P):
     return torch.nonzero(same & near & upper, as_tuple=True)
 
 
-def _pair_hessian(J, W_img, b, cx, cy, pi, pj, H, W):
-    """Exact off-diagonal blocks H_{ij} = sum_{t, q in overlap} J_i^T W_t(q) J_j [np, K, K].
-    J [n, K, T, P, P], W_img [B, T, H, W]."""
+def _pair_hessian(J, Wp, cx, cy, pi, pj, chunk=2048):
+    """Fully vectorized exact off-diagonal blocks H_{ij} = sum_{t, q in overlap} J_i^T W_t(q) J_j [np, K, K].
+    Uses already-extracted valid-masked Wp [n, T, P, P] and a single zero-padded gather + cuBLAS bmm (zero Python shift loops)."""
     npairs = len(pi)
     K, Tf, P = J.shape[1], J.shape[2], J.shape[3]
     if npairs == 0:
         return torch.zeros(0, K, K, device=J.device, dtype=J.dtype)
-    dx = cx[pj] - cx[pi]       # shift of j relative to i in pixels
+    dev, dt = J.device, J.dtype
+    P2 = P * P
+    # Weighted Jacobian of i on i's patch: [n, K, T*P2]
+    Jw = (J * Wp[:, None]).reshape(-1, K, Tf * P2)
+    # Zero-padded flattened J of j: [n, K*T, P2 + 1] (last slot = 0 for out-of-overlap pixels)
+    Jf = J.reshape(-1, K * Tf, P2)
+    Jf_pad = torch.cat([Jf, torch.zeros(Jf.shape[0], K * Tf, 1, device=dev, dtype=dt)], dim=2)
+    u = torch.arange(P, device=dev)
+    dx = cx[pj] - cx[pi]
     dy = cy[pj] - cy[pi]
-    h = P // 2
-    out = torch.zeros(npairs, K, K, device=J.device, dtype=J.dtype)
-    # Group pairs by (dy, dx) shift or loop over unique shifts (at most (2P-1)^2, typically ~30-80 unique shifts)
-    shift_key = (dy + P) * (2 * P) + (dx + P)
-    uniq, inv = torch.unique(shift_key, return_inverse=True)
-    for u_idx in range(len(uniq)):
-        m = (inv == u_idx)
-        kval = int(uniq[u_idx])
-        sdy = kval // (2 * P) - P
-        sdx = kval % (2 * P) - P
-        # Overlap slices inside patch i and patch j: pixel (yi + y - h) == (yj + yj_ - h) => yj_ = y - sdy
-        yi0 = max(0, sdy); yi1 = min(P, P + sdy)
-        xi0 = max(0, sdx); xi1 = min(P, P + sdx)
-        yj0 = yi0 - sdy; yj1 = yi1 - sdy
-        xj0 = xi0 - sdx; xj1 = xi1 - sdx
-        if yi1 <= yi0 or xi1 <= xi0:
-            continue
-        ii = pi[m]; jj = pj[m]
-        Ji = J[ii, :, :, yi0:yi1, xi0:xi1]                               # [m, K, T, oh, ow]
-        Jj = J[jj, :, :, yj0:yj1, xj0:xj1]
-        # Gather W_img at the overlapping global coordinates
-        oy = cy[ii, None] + torch.arange(yi0 - h, yi1 - h, device=J.device)[None]   # [m, oh]
-        ox = cx[ii, None] + torch.arange(xi0 - h, xi1 - h, device=J.device)[None]   # [m, ow]
-        valid = ((oy >= 0) & (oy < H))[:, :, None] & ((ox >= 0) & (ox < W))[:, None, :]
-        Wp = W_img[b[ii][:, None, None], :, oy.clamp(0, H - 1)[:, :, None], ox.clamp(0, W - 1)[:, None, :]]
-        # Wp shape after advanced indexing: [m, oh, ow, T] -> permute to [m, T, oh, ow]
-        Wp = Wp.permute(0, 3, 1, 2) * valid[:, None].float()
-        out[m] = torch.einsum('mktpq,mltpq,mtpq->mkl', Ji, Jj, Wp)
+    out = torch.empty(npairs, K, K, device=dev, dtype=dt)
+    for s in range(0, npairs, chunk):
+        e = min(s + chunk, npairs)
+        ii = pi[s:e]; jj = pj[s:e]
+        yj = u[None, :] - dy[s:e, None]                                  # [c, P]
+        xj = u[None, :] - dx[s:e, None]                                  # [c, P]
+        inb = ((yj >= 0) & (yj < P))[:, :, None] & ((xj >= 0) & (xj < P))[:, None, :]
+        idx = torch.where(inb, yj[:, :, None] * P + xj[:, None, :], P2).reshape(e - s, P2)
+        # Gather J_j shifted into i's patch coordinates: [c, K*T, P2] -> [c, K, T*P2]
+        Jj_s = Jf_pad[jj].gather(2, idx[:, None, :].expand(-1, K * Tf, -1)).reshape(e - s, K, Tf * P2)
+        out[s:e] = torch.bmm(Jw[ii], Jj_s.transpose(1, 2))
     return out
 
 
@@ -215,22 +204,25 @@ class ImageSimMAP:
 
     def _weights_and_cost(self, frames, mu, bg, rn2, var_extra, theta, theta0, prior_prec, b):
         """Pixel weights W [B, T, H, W] (Poisson + rn2 + optional var_extra + asymmetric Huber) and per-window MAP cost [B].
-        Note: correlated per-emitter-frame brightness noise cmult is applied via exact Woodbury rank-1 projection in the normal equations."""
+        Uses exact shifted-Poisson deviance V - (y + v_off) ln V (gradient == -(y - mu)/V, unbiased even for y < 0)
+        with asymmetric Huber clipping for positive excess residuals z_pos > huber_tau."""
         Bn, Tf, H, W = frames.shape
-        V = mu.clamp(min=self.eps) + rn2
-        if var_extra is not None:
-            V = V + var_extra
-        res = frames - mu
-        # Asymmetric Huber on positive excess residuals (unmodeled emitters / blinking background)
+        v_off = rn2 if var_extra is None else (rn2 + var_extra)
+        mu_c = mu.clamp(min=self.eps)
+        V = mu_c + v_off
+        res = frames - mu_c
+        # Shifted-Poisson deviance: exact gradient dL/dmu = -(y - mu)/V, zero at mu = y
+        y_s = frames + v_off
+        vy = y_s.clamp(min=self.eps)
+        pois_dev = (V - vy) - y_s * (V.log() - vy.log())
         if self.huber_tau > 0:
             z_pos = res / V.sqrt()
             over = z_pos > self.huber_tau
             whub = torch.where(over, self.huber_tau / z_pos.clamp(min=1e-6), torch.ones_like(z_pos))
-            # Exact Huber loss: 0.5 r^2/V for z <= tau, tau*(z - 0.5*tau) for z > tau
-            pix_loss = torch.where(over, self.huber_tau * (z_pos - 0.5 * self.huber_tau), 0.5 * res.square() / V)
+            pix_loss = torch.where(over, self.huber_tau * (z_pos - 0.5 * self.huber_tau), pois_dev)
         else:
             whub = torch.ones_like(V)
-            pix_loss = 0.5 * res.square() / V
+            pix_loss = pois_dev
         W_img = whub / V
         data_cost = pix_loss.sum((1, 2, 3))                               # [B]
         # Prior cost on (x, y, z)
@@ -372,7 +364,7 @@ class ImageSimMAP:
 
             # Exact off-diagonal Hessian blocks for overlapping pairs
             pi, pj = _overlap_pairs(b, cx, cy, P)
-            Hoff = _pair_hessian(J, W_img, b, cx, cy, pi, pj, H, W)               # [np, K, K]
+            Hoff = _pair_hessian(J, Wp, cx, cy, pi, pj)               # [np, K, K]
 
             # Batched per-window coupled LM solve (one GPU solve across all B windows)
             Hm, gb, slot, Nmax = _assemble_batched(Hdiag, Hoff, grad, b, pi, pj, win_idx, Bn, K)
@@ -381,8 +373,16 @@ class ImageSimMAP:
             dp = torch.nan_to_num(torch.linalg.solve_ex(Hd, gb[..., None])[0][..., 0]).reshape(Bn, Nmax, K)
             step = dp[b, slot]
 
-            # Apply clamped trial step
-            tn = theta + step
+            # Per-iteration trust-region step clamp so one noisy emitter cannot blow up a window
+            step_c = step.clone()
+            step_c[:, 0] = step_c[:, 0].clamp(-0.35, 0.35)
+            step_c[:, 1] = step_c[:, 1].clamp(-0.35, 0.35)
+            step_c[:, 2] = step_c[:, 2].clamp(-0.15, 0.15)
+            step_c[:, 3] = torch.maximum(torch.minimum(step_c[:, 3], theta[:, 3]), -0.5 * theta[:, 3])
+            if fit_kin:
+                step_c[:, 4] = step_c[:, 4].clamp(-1.0, 1.0)
+                step_c[:, 5] = step_c[:, 5].clamp(-1.0, 1.0)
+            tn = theta + step_c
             xn = torch.maximum(torch.minimum(tn[:, 0], hi_x), lo_x)
             yn = torch.maximum(torch.minimum(tn[:, 1], hi_y), lo_y)
             zn = tn[:, 2].clamp(*self.zr)
@@ -425,7 +425,7 @@ class ImageSimMAP:
             Hdiag = Hdiag - hc
         Hdiag[:, 0, 0] += prior_prec[:, 0]; Hdiag[:, 1, 1] += prior_prec[:, 1]; Hdiag[:, 2, 2] += prior_prec[:, 2]
         pi, pj = _overlap_pairs(b, cx, cy, P)
-        Hoff = _pair_hessian(J, W_img, b, cx, cy, pi, pj, H, W)
+        Hoff = _pair_hessian(J, Wp, cx, cy, pi, pj)
         Hm, _, slot, Nmax = _assemble_batched(Hdiag, Hoff, None, b, pi, pj, win_idx, Bn, K)
         sig_xyz = _safe_cholesky_inv_diag(Hm, Hdiag, b, slot, Bn, Nmax, K)
 
