@@ -39,6 +39,9 @@ camera.offset_map, optics.pixel_um, channels, registration):
                 joint intensity solve): joint_solve (jsolve4pi.pt), detection_network (v1net.pt; default the joint solve's base),
                 sigma_scale (z-only json; default the joint solve's), p_nb (detections entering the solves as neighbours), joint_batch
                 (windows per joint-solve batch); fourpi.emitter / detector are then not used
+  pattern_depth 'median' (default: the median single-window 3-step depth of the bright isolated candidates) | 'cross' (2026-11-28: the
+                two-window cross-cycle estimate of the same candidates in consecutive windows, as the widefield fit_depth; the single-window
+                median is biased upward by noise for dim emitters; fourpi_pattern_phase.repattern_xy)
   files         file numbers to process (null: all);  nframes  frames per file (0: all)
   and the processing settings of simcode/processing/fourpi.py (chunk, p_min, tile, tblk, dnll, chi2_max, coh, iters,
   batch, min_photons, nphi, regions, tag; claim / redo / order / min_free_gb of the file driver)
@@ -58,7 +61,8 @@ DEFAULTS = dict(frame_dt_s=5.575e-3, xlim=[55, 305], patch=15, window=6, pattern
                 pattern_ref=None, detector=None, emitter=None, files=None, nframes=0,
                 chunk=600, p_min=0.5, tile=12.0, tblk=50, dnll=9.21, chi2_max=2.5, coh=1.0, iters=15, batch=1500,
                 min_photons=300.0, regions='', nphi=60000, tag='', claim=0, redo=0, order='fwd', min_free_gb=10.0,
-                front='v10', joint_solve=None, detection_network=None, sigma_scale=None, p_nb=0.3, joint_batch=4)
+                front='v10', joint_solve=None, detection_network=None, sigma_scale=None, p_nb=0.3, joint_batch=4,
+                pattern_depth='median')
 
 
 def file_index(fn, field=-1):

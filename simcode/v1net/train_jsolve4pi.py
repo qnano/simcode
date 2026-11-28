@@ -5,18 +5,22 @@ python -m simcode.v1net.train_jsolve4pi --config RUN/run.json [--steps N --out D
 Per step: a batch of 4Pi scenes (simcode.v1net.sim4pi.Sim4Pi6: the detection network's live args, size, label_min, photon_label),
 the detection network (eval mode, no gradients) -> its detections (rule 'merge', infer.DEFAULT_RULE_KW; p >= p_nb; z-only sigma
 calibration 'sigma_scale'); native geometry per detection (Sim4Pi6.native_centres: the channel-crop patch centre and sub-pixel rest of
-the candidate pixel, as ChannelFront.patches); background start = the network's per-frame registered maps warped into each channel x the
-channel share (joint_fourpi.native_bg_start). ALL detections are targets and neighbours of the local solves; the loss uses the
+the candidate pixel, as ChannelFront.patches); background start (bg_start, joint_fourpi.bg_start): 'auto' (default) = for the final
+setup's bg_frames 1 detection network its window bg map warped into each channel x the (frame, channel) share f_tc of the crop medians
+(the widefield jsolve_v4b start; native_bg_start_window), for a bg_frames 6 network its per-frame registered maps warped into each
+channel x the channel share (native_bg_start); 'window' / 'frames' force one of them. ALL detections are targets and neighbours of the local solves; the loss uses the
 detections with p >= p_joint matched to labels (tb.match's Hungarian rule, 1 px / 0.5 um): Y* = W_eff . (the emitter's noiseless own
 image in its patches, Sim4Pi6.own_images). Loss: joint_fourpi.fourpi_jsolve_loss (NLL / (T C K) + w_solve anchor + w_bg background
 term over the native pixels + w_slope binned slope terms on the SIM-frame and the interference-channel fractions).
 Validation: val_batches fixed held-out batches (seed + 7): NLL, per-read-out z-score sd under Lb and under the sandwich (L0), relative
-bias of Y[..., 0], slope parts, low-signal share (sum Y0 / sum Y0* < 0.3), the learned log-scales a (median), recall.
+bias of Y[..., 0], slope parts, low-signal share (sum Y0 / sum Y0* < 0.3), the learned log-scales a (median), recall, and the collapse
+monitors (joint_fourpi.collapse_monitors: bg-correction bump core / ring at the matched detections, log-weight median and share at the
+bound).
 
 Config keys: live, base (detection network v1net.pt), seed, batch, size, label_min, photon_label, psf (4Pi PSF of the templates;
 default the live args' psf), psf_angle1 (optional per-angle PSF), model {JointFourPi kwargs}, steps, lr, weight_decay, warmup,
-decay_every, decay_gamma, grad_clip, w_bg, w_solve, w_slope, slope_bins, slope_chan ('linear' default | 'fraction' (the form
-before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
+decay_every, decay_gamma, grad_clip, w_bg, w_solve (default 0 since 2026-11-28 = jsolve_v4b: no solve anchor; 1.0 before), w_slope, slope_bins, slope_chan ('linear' default | 'fraction' (the form
+before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window' | 'frames'), val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
 2026-11-27: one joint system per window, frame and channel, as the widefield joint intensity solve; JointFourPi.forward_field) | 'local'
 (per-detection local systems, the comparison variant).
 Outputs: out/jsolve4pi.pt (state dict), out/jsolve4pi.json (model kwargs, base, live, psf, p_nb, p_joint, sigma_scale), last.ckpt,
@@ -51,11 +55,12 @@ def psf_use(psf):
 
 
 def detections(A, frames, p_nb, calibration):
-    """frozen detection network -> (rows: b, x, y, z, p, N, sx, sy, sz (tensors)), its registered per-frame background maps"""
+    """frozen detection network -> (rows: b, x, y, z, p, N, sx, sy, sz (tensors)), its output out (the background start:
+    joint_fourpi.bg_start(A, out, ...))"""
     with torch.no_grad():
         out = A(frames)
     r = PI.calibrated_rows(out, A, p_nb, calibration)
-    return r, JL.a_bg_frames(A, out)
+    return r, out
 
 
 def det_native(S, sc, r):
@@ -69,10 +74,10 @@ def det_native(S, sc, r):
 
 def prepare(S, A, sc, cfg, calibration):
     lab = S.labels(sc)
-    r, bgreg = detections(A, sc['frames'].float(), cfg['p_nb'], calibration)
+    r, out = detections(A, sc['frames'].float(), cfg['p_nb'], calibration)
     det = det_native(S, sc, r)
     grids = S.native_grids(sc)
-    b0 = J4.native_bg_start(bgreg, grids, sc['img'].float(), stacked=S.input == 'stacked')
+    b0 = J4.bg_start(A, out, grids, sc['img'].float(), stacked=S.input == 'stacked', mode=cfg.get('bg_start', 'auto'))
     ie, ig = PI.match_rows(r, lab)
     ie = torch.as_tensor(ie, device=det['z'].device, dtype=torch.long); ig = torch.as_tensor(ig, device=det['z'].device, dtype=torch.long)
     k = det['p'][ie] >= cfg['p_joint']
@@ -89,9 +94,9 @@ def main(argv=None):
     ap.add_argument('--steps', type=int); ap.add_argument('--out', type=Path)
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=16, size=64, halo=0, label_min=150., photon_label='detected', model={}, steps=40000, lr=2e-4,
-               weight_decay=1e-4, warmup=500, decay_every=10000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_solve=1.0, w_slope=10.0,
+               weight_decay=1e-4, warmup=500, decay_every=10000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_solve=0.0, w_slope=10.0,
                slope_bins=[150, 400, 700, 1000, 1500, 2500, 4000], slope_chan='linear', p_joint=0.5, p_nb=0.3, sigma_scale=None, psf=None, psf_angle1=None,
-               val_batches=8, log_every=500, save_every=5000, resume=True)
+               bg_start='auto', val_batches=8, log_every=500, save_every=5000, resume=True)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -126,6 +131,7 @@ def main(argv=None):
     (out/'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend()), indent=1))
     use = psf_use(psf)
     meta = dict(model=J.kwargs(), base=cfg['base'], live=cfg['live'], psf=psf, psf_angle1=pa1, psf_use=use, p_nb=cfg['p_nb'], p_joint=cfg['p_joint'],
+                bg_start=cfg['bg_start'],
                 sigma_scale=cfg.get('sigma_scale'), photon_label=cfg['photon_label'],
                 units='Y: basis coefficients per frame and channel (Y[..., 0] incoherent photons of the 15 x 15 patch); W effective windows')
     from torch.utils.tensorboard import SummaryWriter
@@ -155,14 +161,15 @@ def main(argv=None):
                 agg['nll'].append(parts['nll']); agg['zl'].append(zl.reshape(-1, J.K).cpu()); agg['z0'].append(z0.reshape(-1, J.K).cpu())
                 agg['Y0'].append(o['Y'][ie][..., 0].sum((1, 2)).cpu()); agg['Y0s'].append(Ys[..., 0].sum((1, 2)).cpu())
                 agg['a'].append(o['a_head'][ie].cpu())
-                parts_all.append(parts); nm += len(ie); ng += v['n_gt']
+                parts_all.append(dict(parts, **J4.collapse_monitors(o, v['det'], ie, v['b0'], J.logw_clamp)))
+                nm += len(ie); ng += v['n_gt']
         J.train()
         c = torch.cat
         zl, z0, Y0, Y0s = c(agg['zl']), c(agg['z0']), c(agg['Y0']), c(agg['Y0s'])
         res = dict(val_nll=float(np.mean(agg['nll'])), zsd_Lb=zl.std(0).numpy().round(3).tolist(), zsd_sandwich=z0.std(0).numpy().round(3).tolist(),
                    Y0_rel_bias=float(((Y0 - Y0s).sum()/Y0s.sum())), low_signal_share=float((Y0 < 0.3*Y0s).float().mean()),
                    a_median=float(c(agg['a']).median()), matched=nm, recall=nm/max(ng, 1))
-        for k in sorted({k for p in parts_all for k in p if k.startswith('slope')}):
+        for k in sorted({k for p in parts_all for k in p if k.startswith(('slope', 'q_', 'logw_'))}):
             res[k] = float(np.mean([p[k] for p in parts_all if k in p]))
         for k, v_ in res.items():
             if isinstance(v_, float): tbw.add_scalar('validation/' + k, v_, step)

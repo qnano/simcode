@@ -28,8 +28,12 @@ for every frame, W [n,C,K,P,P] (FourPiSolve's frame-shared window path; with one
 Learned parts (zero-initialised: step 0 = the Poisson-weighted solve):
   * pass 0 (no gradient): the same fit with W = 1 / (mu + vread), n_irls0 iterations from mu = b0 -> mu0 (patch), own-model field.
   * weight / background network on the native channel fields (channels as batch + channel one-hot; frames, b0, pass-0 own-model field,
-    pass-0 weighted residual) -> per pixel, frame and channel: log-weight m (clamp +-logw_clamp) and background correction eta
-    (learn_bg): W = exp(m) / (mu0 + vread), b~ = b0 + eta sqrt(b0 + 1).
+    pass-0 weighted residual) -> per pixel, frame and channel: log-weight m (hard clamp +-logw_clamp, default 4 as jsolve_v4b; options
+    logw_soft / logw_center) and background correction eta (learn_bg; option bg_qmax): W = exp(m) / (mu0 + vread), b~ = b0 + eta sqrt(b0 + 1).
+  * background start b0 (bg_start): the final setup (jsolve_v4b, 2026-11-28) uses a bg_frames 1 detection network: its window bg map
+    warped into each channel x f_tc, the (frame, channel) share of the crop medians (native_bg_start_window); a bg_frames 6 network's
+    per-frame maps x the channel share (native_bg_start) stay available. The fitted affine plane per window / frame / channel absorbs
+    the smooth start error, the learned correction the rest.
   * per-detection covariance head (patch trunk on the target's 24 patches: frames, weighted residual, model of the others; own
     template; scalars) -> Lb_tc = chol(D S_tc D + 1e-3 diag(S_tc)), D = diag(exp(a_t + a_ck)), a in [-1, 3]. The coefficients are NOT
     rescaled (their windows are what FourPiSolve models).
@@ -217,6 +221,50 @@ def native_bg_start(bgreg, grids, frames, stacked=False):
     return out
 
 
+def frame_channel_fractions(frames):
+    """per-(frame, channel) share f_tc [B, T, C] of the window background (sums to 1 over the T x C frame / channel crops): the median of
+    each native frame / channel crop (photons) over the whole crop / tile, / its sum over the window's frames and channels. The 4Pi form
+    of patch_int.frame_fractions (widefield jsolve_v4b start); non-positive levels -> clamped at 1e-3."""
+    B, T, C = frames.shape[:3]
+    lv = frames.float().reshape(B, T, C, -1).median(-1).values.clamp(min=1e-3)
+    return lv/lv.sum((1, 2), keepdim=True)
+
+
+def native_bg_start_window(bgA, grids, frames):
+    """window background map of the detection network bgA [B, H, W] (registered geometry; the window sum over frames (and channels:
+    the registered channel sum, or the 24 stacked planes) of a bg_frames 1 network) -> native start b0 [B, T, C, H, W] =
+    bilinear at each native pixel's ch0 position (grids [B, C, H, W, 2], forward map) x f_tc (frame_channel_fractions): the widefield
+    jsolve_v4b start (A's window bg x the frame's share of the FOV median), per frame AND channel."""
+    B, T, C, H, W = frames.shape
+    f = frame_channel_fractions(frames)
+    out = torch.zeros(B, T, C, H, W, device=frames.device)
+    for c in range(C):
+        wc = F.grid_sample(bgA.float()[:, None], grids[:, c], mode='bilinear', padding_mode='border', align_corners=True)   # [B, 1, H, W]
+        out[:, :, c] = wc*f[:, :, c, None, None]
+    return out
+
+
+BG_STARTS = ('auto', 'frames', 'window')
+
+
+def bg_start(A, out, grids, frames, stacked=False, mode='auto'):
+    """background start of the 4Pi joint intensity solve from the detection network A's output (out = A(frames_registered)):
+    mode 'auto' (default): A's per-frame maps x the channel share (native_bg_start) for a bg_frames > 1 network, else A's window
+    bg map x f_tc (native_bg_start_window; the jsolve_v4b start, the final setup's bg_frames 1 network); 'frames': the per-frame path
+    (requires a bg_frames > 1 network); 'window': A's window bg map x f_tc for any network (a bg_frames > 1 network's window map is the
+    sum of its per-frame maps)."""
+    from .joint_learned import a_bg_frames
+    if mode not in BG_STARTS:
+        raise ValueError(f'bg_start {mode!r}: one of {BG_STARTS}')
+    bgreg = a_bg_frames(A, out)
+    if mode == 'frames' and bgreg is None:
+        raise ValueError("bg_start 'frames': the detection network has no per-frame background maps (bg_frames 1)")
+    if bgreg is not None and mode in ('auto', 'frames'):
+        return native_bg_start(bgreg, grids, frames, stacked=stacked)
+    bgA = bgreg.sum(1) if bgreg is not None else out[:, 0, 4]
+    return native_bg_start_window(bgA, grids, frames)
+
+
 def model_image(a, G):
     """sum_k a_k G_k: a [n, T, C, k], G [n, Tg, C, k, Q] (Tg = 1 or T) -> [n, T, C, Q]"""
     return (a[..., None]*G).sum(3)
@@ -225,8 +273,8 @@ def model_image(a, G):
 # ------------------------------------------------------------------------------------------------ module
 class JointFourPi(nn.Module):
     def __init__(self, T=6, C=4, P=15, basis=BASIS, export_flat=True, nb_basis=('inc', 'cr', 'ci'), M=6, nb_r=11.5, n_irls0=3,
-                 wch=48, wblk=4, ch=64, nblk=4, hidden=192, logw_clamp=1.5, learn_bg=True, ridge=1e-6, eps=1e-3, vread=VREAD,
-                 bf16=True, a_range=(-1.0, 3.0), w_frames='per_frame', solve='field'):
+                 wch=48, wblk=4, ch=64, nblk=4, hidden=192, logw_clamp=4.0, learn_bg=True, ridge=1e-6, eps=1e-3, vread=VREAD,
+                 bf16=True, a_range=(-1.0, 3.0), w_frames='per_frame', solve='field', logw_soft=False, logw_center=False, bg_qmax=0.0):
         super().__init__()
         if w_frames not in ('per_frame', 'shared'):
             raise ValueError(f"w_frames {w_frames!r}: 'per_frame' or 'shared'")
@@ -243,6 +291,14 @@ class JointFourPi(nn.Module):
         self.ncol = self.Kt + self.M*self.Kn + 3
         self.logw_clamp, self.learn_bg, self.ridge, self.eps, self.vread, self.bf16 = float(logw_clamp), bool(learn_bg), ridge, eps, float(vread), bf16
         self.a_range = tuple(a_range)
+        # log-weight bound (2026-11-28): logw_clamp default 4 = the widefield jsolve_v4b bound (hard clamp; was 1.5, the m1809 final-run
+        # stabiliser, which every config / jsolve4pi.json written before states explicitly). logw_soft: m = c tanh(raw / c) (keeps the
+        # gradient beyond the bound); logw_center: raw minus its pixel mean per (window, frame, channel) map before the bound (a common
+        # offset of a map is irrelevant to its (t, c) WLS block: the null direction along which the m25 / m1809 weights drifted into the
+        # clamp). bg_qmax > 0: soft bound of the learned bg correction, eta = qmax tanh(eta_raw / qmax). All off by default
+        # (joint_learned's options of the same names).
+        self.logw_soft, self.logw_center, self.bg_qmax = bool(logw_soft), bool(logw_center), float(bg_qmax)
+        if self.bg_qmax < 0: raise ValueError('bg_qmax must be >= 0')
         self.nw = T if w_frames == 'per_frame' else 1          # 'shared': frame-symmetric input, one weight / bg map for all frames
         cin = 4*self.nw + C
         self.wcin = nn.Conv2d(cin, wch, 3, padding=1)
@@ -258,7 +314,8 @@ class JointFourPi(nn.Module):
 
     def kwargs(self):
         return dict(T=self.T, C=self.C, P=self.P, w_frames=self.w_frames, solve=self.solve_mode, basis=list(self.basis), export_flat=self.export_flat, nb_basis=list(self.nb_basis), M=self.M,
-                    nb_r=self.nb_r, n_irls0=self.n_irls0, logw_clamp=self.logw_clamp, learn_bg=self.learn_bg, vread=self.vread, a_range=list(self.a_range))
+                    nb_r=self.nb_r, n_irls0=self.n_irls0, logw_clamp=self.logw_clamp, learn_bg=self.learn_bg, vread=self.vread, a_range=list(self.a_range),
+                    logw_soft=self.logw_soft, logw_center=self.logw_center, bg_qmax=self.bg_qmax)
 
     # -------------------------------------------------------------- templates and design
     def frame_luts(self):
@@ -373,8 +430,13 @@ class JointFourPi(nn.Module):
             h = self.wblk(F.gelu(self.wcin(torch.cat([x, oh], 1))))
         o = self.wout(h.float()).reshape(B, C, -1, H, W).permute(0, 2, 1, 3, 4)               # [B, nw or 2 nw, C, H, W]
         nw = self.nw
-        m = o[:, :nw].clamp(-self.logw_clamp, self.logw_clamp)
+        mr = o[:, :nw]
+        if self.logw_center:
+            mr = mr - mr.mean((-1, -2), keepdim=True)
+        m = self.logw_clamp*torch.tanh(mr/self.logw_clamp) if self.logw_soft else mr.clamp(-self.logw_clamp, self.logw_clamp)
         eta = o[:, nw:] if self.learn_bg else torch.zeros_like(m)
+        if self.learn_bg and self.bg_qmax > 0:
+            eta = self.bg_qmax*torch.tanh(eta/self.bg_qmax)
         return m.expand(B, T, C, H, W), eta.expand(B, T, C, H, W)
 
     def solve(self, det, nbr, y, b0p, valid, m_p, eta_p, mu0p, a_head=None):
@@ -826,6 +888,32 @@ def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_sl
         if st is not None:
             loss = loss + w_slope*st
     return loss, parts
+
+
+@torch.no_grad()
+def collapse_monitors(o, det, ie, b0, logw_clamp, ring=(4.0, 6.0)):
+    """validation monitors of the two collapse routes of the widefield final runs (m25_collapse / gmmcov RESULT.md), on the matched
+    detections ie: (1) the learned bg correction forming emitter-shaped bumps: q = b~ - b0 (photons / px, mean over frames and
+    channels) at the detection's patch-centre pixel vs the mean over the ring 4-6 px around it -> q_core / q_ring medians and the share
+    with q_core - q_ring > 1 photon / px; (2) the log-weights drifting into the hard clamp: median of m over all pixels and the share of
+    pixels with |m| >= 0.999 logw_clamp (1 = frozen plain Poisson weights). The low-signal share (sum Y0 < 0.3 sum Y0*) is the
+    trainer's."""
+    res = {}
+    m = o['m']
+    res['logw_median'] = float(m.median())
+    res['logw_at_bound'] = float((m.abs() >= 0.999*logw_clamp).float().mean())
+    if len(ie):
+        P = 15
+        q = (o['bgmap'] - b0).float()
+        qp, _ = gather_patches(q, det['b'][ie].long(), det['ctr'][ie], P)                  # [m, T, C, P, P]
+        qp = qp.mean((1, 2))
+        h = P//2
+        yy, xx = torch.meshgrid(torch.arange(P, device=q.device) - h, torch.arange(P, device=q.device) - h, indexing='ij')
+        rr = (xx**2 + yy**2).float().sqrt()
+        rm = (rr >= ring[0]) & (rr <= ring[1])
+        core, rng = qp[:, h, h], qp[:, rm].mean(1)
+        res.update(q_core=float(core.median()), q_ring=float(rng.median()), q_bump_share=float(((core - rng) > 1.0).float().mean()))
+    return res
 
 
 # ------------------------------------------------------------------------------------------------ pipeline: re-solve from stored patches

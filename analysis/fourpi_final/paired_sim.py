@@ -136,13 +136,13 @@ class JointFront:
         from simcode.solve.fourpi import FourPiSolve
         if a.jsolve:
             _, self.J, M = load_jsolve4pi(a.jsolve, dev); use = M.get('psf_use') or {}
-            psf = M['psf']
+            psf = M['psf']; self.bg_start = M.get('bg_start', 'auto')
         else:          # untrained: the Poisson-weighted solve (smoke test), the live args' PSFs
             self.J = J4.JointFourPi(solve=a.solve).to(dev).eval()
             self.J.lut = lut_of(live['psf'], live.get('work'), dev)
             if live.get('psf_angle1'):
                 self.J.luts_angle = [self.J.lut, lut_of(live['psf_angle1'], live.get('work'), dev)]
-            use = psf_use(live['psf']) or {}; psf = live['psf']
+            use = psf_use(live['psf']) or {}; psf = live['psf']; self.bg_start = 'auto'
         self.A, _ = load_base(a.det, dev)
         self.cal = load_scale(a.sigma_scale) if a.sigma_scale else None
         delta = a.delta_deg if a.delta_deg is not None else use.get('delta_deg', -13.9)
@@ -158,11 +158,11 @@ class JointFront:
         from simcode.v1net.train_jsolve4pi import detections, det_native
         from simcode.v1net import joint_fourpi as J4
         h = P//2; H = sc['img'].shape[-1]
-        r, bgreg = detections(self.A, sc['frames'].float(), self.p_nb, self.cal)
+        r, out = detections(self.A, sc['frames'].float(), self.p_nb, self.cal)
         if len(r['p']) == 0:
             return None
         det = det_native(S, sc, r)
-        b0 = J4.native_bg_start(bgreg, S.native_grids(sc), sc['img'].float(), stacked=S.input == 'stacked')
+        b0 = J4.bg_start(self.A, out, S.native_grids(sc), sc['img'].float(), stacked=S.input == 'stacked', mode=self.bg_start)
         o = self.J(sc['img'].float(), b0, det)
         cx, cy = torch.round(det['x']).long(), torch.round(det['y']).long()
         valid = o['patches']['valid'].reshape(len(cx), -1).all(1)

@@ -147,7 +147,8 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, orientation_keys=(), HW
     # ---- B: pattern
     if a.pattern:
         selp = (mI * 6 > 1500) & (R['nn'] > 6) & (I.min(1) > 0.25 * mI)
-        patf = PP.repattern_xy(I, Xp, pat0, selp)
+        pdm = getattr(a, 'pattern_depth', 'median')
+        patf = PP.repattern_xy(I, Xp, pat0, selp, depth=pdm, w=R['w'] if pdm == 'cross' else None)
         psi, m, _ = PP.pattern_psi(patf, cx, cy, dev)
         sv.k2 = tuple(tuple(patf[f'angle{i}']['k']) for i in range(2))
     else:   # plain 4Pi: pattern factor 1 (the solve ignores m, psi)
@@ -174,7 +175,7 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, orientation_keys=(), HW
     f, diag = PP.phase_field(Xp[cand, 0], Xp[cand, 1], R['w'][cand], phi, gphi / np.maximum(sphi, 0.05) ** 2, tile=a.tile, tblk=a.tblk, H=H, Wd=W)
     Phi0 = torch.tensor(f(Xp[:, 0], Xp[:, 1], R['w']), device=dev, dtype=torch.float32)
     tC = time.time() - t0 - tA
-    pmsg = (f'pattern psi {[np.round(patf[f"angle{i}"]["psi_deg"], 1).tolist() for i in range(2)]} m {patf["angle0"]["m_median"]:.2f}/{patf["angle1"]["m_median"]:.2f}'
+    pmsg = (f'pattern psi {[np.round(patf[f"angle{i}"]["psi_deg"], 1).tolist() for i in range(2)]} m {patf["angle0"].get("m", patf["angle0"]["m_median"]):.2f}/{patf["angle1"].get("m", patf["angle1"]["m_median"]):.2f}'
             f' R {patf["angle0"]["R"]:.2f}/{patf["angle1"]["R"]:.2f} ({int(selp.sum())} emitters); ') if a.pattern else ''
     print(f'{a.cell} {fi}: {pmsg}phase field R {diag["R"]:.3f} ({int(gphi.sum())} used), {tC:.0f}s', flush=True)
     if a.regions:   # keep only the candidates inside the boxes for the final solve
@@ -270,7 +271,7 @@ def process_file_joint(rd, fr, ctx, a, fi, nfr):
     the covariance-head output and the neighbours' geometry are kept in host RAM; stages B - D re-solve from them (solve_core).
     Field-wide solve (the joint solve's model.solve 'field'): a candidate's solve needs its whole window, so stage A keeps the solve
     outputs instead (Y, Lb, the per-frame windows on the patch as float16 with a float32 scale per row, Wsum; ~80 kB per candidate)."""
-    from simcode.v1net import patch_int as PI, joint_learned as JL, joint_fourpi as J4
+    from simcode.v1net import patch_int as PI, joint_fourpi as J4
     A, J, calib, stacked = ctx['A'], ctx['J'], ctx['calib'], ctx['stacked']
     P, XLIM, H, W, C = fr.P, fr.xlim, fr.H, fr.W, fr.C
     if P != J.P: raise ValueError(f'fourpi.patch {P} != the joint solve\'s patch {J.P}')
@@ -300,13 +301,12 @@ def process_file_joint(rd, fr, ctx, a, fi, nfr):
                 out = A(Rf)
                 r = PI.calibrated_rows(out, A, p_nb, calib)
                 if not len(r['p']): continue
-                bgreg = JL.a_bg_frames(A, out)
                 b = r['b'].long(); x, y = r['x'].float(), r['y'].float()
                 cx = torch.round(x).long().clamp(0, W - 1); cy = torch.round(y).long().clamp(0, H - 1)
                 _, ctr, doff = fr.native_centres(cy, cx)
                 det = dict(b=b, x=x, y=y, dxy=torch.stack([x - cx.float(), y - cy.float()], 1), z=r['z'].float(), ctr=ctr.long(), doff=doff,
                            p=r['p'].float(), N=r['N'].float(), sx=r['sx'].float(), sy=r['sy'].float(), sz=r['sz'].float())
-                b0 = J4.native_bg_start(bgreg, grids[None].expand(nb, -1, -1, -1, -1), Eb, stacked)
+                b0 = J4.bg_start(A, out, grids[None].expand(nb, -1, -1, -1, -1), Eb, stacked, mode=ctx['meta'].get('bg_start', 'auto'))
                 o = J(Eb, b0, det)
                 dd = nn_dist(b, cx, cy)
                 valid = o['patches']['valid'].reshape(len(b), -1).all(1)
