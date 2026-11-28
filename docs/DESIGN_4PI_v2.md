@@ -3,7 +3,10 @@
 Replaces the Codex note `~/simcode2/out/4pi_design_laptop/DESIGN_4PI.md` (2026-11-25, not approved). Status: **implemented behind
 a switch (`fourpi.front 'joint'`; the default front stays 'v10'); long trainings not started**. User decisions 2026-11-27: K = 7 read-outs,
 PSF-bank coherence range, per-frame weights, 120k detection-network steps (2-GPU data-parallel), the **field-wide** joint solve as the
-default (section 3.2), the **per-angle PSF Ct** (section 3.2b), the noise-aware acceptance rule (section 5.4). Machine qnano1, clone `~/simcode2/out/code/run_4pi_final`
+default (section 3.2), the **per-angle PSF Ct** (section 3.2b), the noise-aware acceptance rule (section 5.4). User decision
+2026-11-28: the final SIMCODE setup is the widefield **jsolve_v4b recipe**, and 4Pi-SIMCODE uses the same setup (one window background
+in the detection network, window bg x per-(frame, channel) fraction as the background start, learned correction + fitted plane, v4b
+log-weight bound, no solve anchor; sections 1, 3.3, 3.4, 7). Machine qnano1, clone `~/simcode2/out/code/run_4pi_final`
 (from simcode-dev master 14d9f45e). The private 4Pi polarisation PSF stays in the private repository.
 
 The widefield reference is `design/pdf/simcode_dataflow_2026-11-26.tex` plus the final m1809 chain
@@ -15,9 +18,10 @@ residual background. The new parts are the detection network and the joint inten
 ```
 raw 6-frame window (4 channel crops, ADU -> e)
  -> registered channel sum per frame [6, H, W]  (option: 24 registered planes)
- -> detection network (V1Net, window 6, bg_frames 6, diagonal covariance, BN-recalibrated)
+ -> detection network (V1Net, window 6, ONE window background (bg_frames 1, as base_v4), diagonal covariance, BN-recalibrated)
  -> offset-aware merge (decode_rules 'merge', infer.DEFAULT_RULE_KW); z-only sigma calibration of sz
  -> native channel geometry: per detection and channel the 15x15 patch centre and sub-pixel rest (as ChannelFront.patches)
+ -> background start b0_tc = window bg map warped into channel c x f_tc (share of the (frame, channel) crop median)
  -> joint intensity solve (field-wide joint weighted LS per window, frame and channel over all detections, K = 7 basis
     coefficients per detection, frame and channel; templates from the per-angle PSF of each frame)
  -> Y [n,6,4,7], per-frame windows W [n,6,4,7,15,15] (patch-restricted, exact for the model), Wsum, 7x7 Cholesky blocks Lb [n,6,4,7,7]
@@ -28,14 +32,18 @@ raw 6-frame window (4 channel crops, ADU -> e)
 ## 1. Detection network
 
 * **Input.** The default is the registered 4-channel sum of each frame, `[B, 6, H, W]`, which is the det4pi_pol input and the
-  widefield V1Net layout: `V1Net(window=6, bg_frames=6)`. In the sum the 4Pi interference largely cancels. The network sees the
+  widefield V1Net layout: `V1Net(window=6)` with one window background (bg_frames 1; until 2026-11-27 bg_frames 6). In the sum the 4Pi interference largely cancels. The network sees the
   incoherent (astigmatic) image and returns coarse z with sz. That is what the solve needs, because the fine z comes from the
   4Pi phase and the per-file phase field is unknown to a per-window network. The option `input: stacked` gives the 24
   registered channel planes (`V1Net(window=24, bg_frames=24)`, one background map per frame and channel). It is kept for an
   ablation, for example close pairs at different 4Pi phases. It is not the default: it has 4x the shared-U-Net work, and the
   extra phase information cannot be used without the field.
-* **Outputs and loss** are those of the final widefield network: p, x, y, z, N with diagonal sigmas, six per-frame background
-  maps (least-squares head, weight 340), count term 0.01, Lion 1e-4, halving every 30k. Labels are **detected photons**: the
+* **Outputs and loss** are those of the final widefield detection network base_v4 (the network of jsolve_v4b): p, x, y, z, N, bg with
+  diagonal sigmas, ONE window background in the GMM (bg_frames 1; the per-frame split is the joint solve's f_tc, section 3.3), count term
+  0.01, Lion 1e-4, halving every 30k, homogeneous batches (mix_presets 1). Until 2026-11-27 the 4Pi design followed the m1809 final
+  network (six per-frame background maps, least-squares head, weight 340); that network family is the one on which the widefield joint
+  solve collapsed (section 3.3), so it is dropped. Scenes: base_v4 was trained on live_v3 (two old presets, homogeneous batches); 4Pi
+  has one acquisition family, so the 4Pi wide preset of section 2 is kept unchanged (no conflict with the recipe). Labels are **detected photons**: the
   photons rendered into the four channel crops (`gt['T']`, the 17x17 render support), summed over frames and channels. The
   label cut is 150 detected photons per window and at least one frame of on-time (sum q >= 1). The background target is the
   registered sum of the true per-channel background maps of each frame.
@@ -231,15 +239,31 @@ The v10 path is unchanged (its isotropic NPC_pol, -13.9 deg, coh 1.3). Dipole or
 * **Pass 0** (no gradient): the fixed-weight fit with Poisson weights 1 / (mu + vread), 3 IRLS iterations, starting from
   V = b0 + vread (field-wide: the same field-wide system; local: per patch). It gives mu0, the pass-0 model of each target, and the
   weighted residual.
-* **Background start b0_tc**: the detection network's per-frame maps, warped into channel c's crop coordinates (forward
-  registration map, bilinear), times the channel share s_tc. s_tc is the median of frame (t, c) divided by the sum over
-  channels of the medians. With `input: stacked` the start is the per-(t, c) map itself. The affine terms of the fit absorb
-  share errors.
+* **Background start b0_tc** (default since 2026-11-28, `bg_start 'auto'` with the bg_frames 1 detection network; the jsolve_v4b
+  start): the detection network's WINDOW background map (the window sum, registered geometry), warped into channel c's crop
+  coordinates (forward registration map, bilinear), times f_tc = the median of frame / channel crop (t, c) divided by the sum of the
+  medians over the window's 6 x 4 frame / channel crops (`joint_fourpi.frame_channel_fractions`, the 4Pi form of widefield's
+  `patch_int.frame_fractions`; measured from the data, on the whole crop in the pipeline and on the 64 px tile in training).
+  sum_tc b0_tc = the window map. On the training scenes, with the true window map, this start has the same accuracy as the per-frame
+  path with the true per-frame maps (relative rms error vs the true native background 0.151 / 0.110 vs 0.148 / 0.108 on two
+  16-window batches); its per-(t, c) level errors (median share of dense frames) are what the fitted plane absorbs.
+  The previous start (a bg_frames 6 network's per-frame maps x the channel share s_tc = median(t, c) / sum_c median(t, c);
+  stacked input: the per-(t, c) map) stays available (`bg_start 'auto'` on a bg_frames 6 network, or 'frames'), bit-identical.
+* **Fitted plane**: the affine background (1, u, v) per window, frame and channel (field-wide: over the whole native crop; local: per
+  patch) absorbs the smooth start error; the learned correction (below) the rest.
 * **Weight / background network** (dense, on the native channel fields; channels as batch with a channel embedding).
   Inputs: the 6 frames, b0, the pass-0 own-model field (sum over targets), and the weighted residual. Output: per pixel,
-  per frame and per channel the log-weights m (clamped to +-1.5 = `logw_clamp`) and the background correction eta
-  (`learn_bg true`): W = exp(m) / (mu0 + vread), b~ = b0 + eta sqrt(b0 + 1). The output layer is zero-initialised, so step 0
-  is the Poisson-weighted solve.
+  per frame and per channel the log-weights m (hard clamp +-4 = `logw_clamp`, the v4b bound; 1.5 until 2026-11-27) and the
+  learned per-pixel, per-frame, per-channel background correction eta (`learn_bg true`): W = exp(m) / (mu0 + vread),
+  b~ = b0 + eta sqrt(b0 + 1). The output layer is zero-initialised, so step 0 is the Poisson-weighted solve.
+  Options (off by default, as in the widefield `joint_learned`, commit e56c3eee of the m25 fix line): `logw_soft` (m = c tanh(raw / c):
+  gradient beyond the bound), `logw_center` (raw minus its pixel mean per (window, frame, channel) map before the bound: a common offset
+  of a map is a null direction of its (t, c) WLS block, along which the widefield weights drifted into the clamp), `bg_qmax` (soft
+  bound of eta).
+* **Collapse monitors** (validation log, `joint_fourpi.collapse_monitors`): the bg-correction bump at the matched detections (q = b~ - b0,
+  mean over frames / channels, at the patch centre vs the 4-6 px ring; medians q_core / q_ring and the share with core - ring > 1
+  photon / px), the log-weight median and the share of pixels at the bound (`logw_at_bound`; 1 = frozen plain Poisson weights), with the
+  low-signal share (sum Y0 < 0.3 sum Y0*). These are the two widefield collapse routes (m25_collapse / gmmcov m1809 RESULT.md).
 * `w_frames`: 'per_frame' (default, as the final widefield solve) or 'shared'. 'shared' is v10pol's frame-symmetric
   principle: one log-weight and background map per channel from frame-mean context. It gives the same effective window for
   every frame, `W [n,4,K,P,P]`, for FourPiSolve's existing frame-shared path. With 'shared', the window of frame t is linear in
@@ -257,8 +281,8 @@ The v10 path is unchanged (its isotropic NPC_pol, -13.9 deg, coh 1.3). Dipole or
 * Target Y*_tck = W_eff,tck . mu*_tc: the noiseless own image of the matched emitter in its native patches (scene LUT incl.
   the PSF variant and the true position, phase and per-frame photons) through the actual effective windows. Residual
   r = Y - Y*: it contains noise, neighbour leakage and background error. Neighbours without a label still take flux.
-* NLL(r; Lb) / 168, plus the solve anchor `w_solve 1.0` x NLL(r; chol(S) detached) / 168. The anchor keeps the solve itself
-  honest under a learned inflation; it is the widefield anchor, here on the coefficients.
+* NLL(r; Lb) / 168. The solve anchor `w_solve` x NLL(r; chol(S) detached) / 168 is an option, default 0 since 2026-11-28 (jsolve_v4b has
+  no anchor and was stable without it on its window-background network; 1.0 was the stabiliser of the per-frame-background networks).
 * Background term `w_bg 0.1` x mean (b~ - b_true)^2 / (b_true + 1) over all native pixels.
 * Fraction-slope term `w_slope 10`, binned on the true window photons (edges 150, 400, 700, 1000, 1500, 2500, 4000; bins with
   >= 20 emitters). It is applied to two fraction families, from n_tc = sum_px of the target's fitted image in the patch, and
@@ -358,13 +382,38 @@ Points not adopted, and why:
 
 ## 6. Chain (`~/simcode2/out/4pi_final/chain/`)
 
+**Final chain (2026-11-28, jsolve_v4b setup): `run_chain_v4b.sh` + `post_det.sh`**, log `notes_chain.log`. The detection network
+(`det.json`, bg_frames 1, 120k, save_every 2000) started single-GPU on GPU 1 (global batch 16) while GPU 0 runs the widefield m25
+retrain; when GPU 0 is free of 'v1-' processes the chain waits for the next checkpoint, stops the run and resumes it with torchrun on
+GPUs 0 + 1 (2 x 8, same global batch; resume across the world size: `test_resume_single_to_ddp_bg1`). Then `post_det.sh`: BN recal ->
+z-only calibration -> field-wide joint intensity solve data-parallel on GPUs 0 + 1 (torchrun, 2 x 8, 2 prefetch workers per rank) ->
+paired simulation (gates of 5.2; the NPC rerun starts only if all pass) -> 38-file NPC rerun (2 workers) + a cost run of both fronts on
+files 5 / 12 / 20 (GPU 0 alone) -> v5 scoring (post_w4pi, select_curve_npc, si_4pi prep_npc, si_4pi_frc compute --only npc,
+`bootstrap_v5.py --new`, si_4pi npc figure; new work dir `npc/work` with links, v5's classical table). Not automated: the local
+joint-solve variant (no idle GPU) and the SI simulation panels (si_4pi sim / sim_share: their sweep chain has no joint front).
+
+**Joint-solve trainer speed (2026-11-28, profile `analysis/fourpi_final/profile_jsolve4pi.py` and the trainer's `profile` option, GPU
+shared with the detection-network training):** the step was CPU-bound (Python / kernel launches; cpu time = wall time): at batch 16
+scenes 0.34 s, prepare 0.22-0.29 s (own images 0.15, detection network + labels 0.09, geometry 0.04), forward 0.40-0.43 s (field solves
+0.16, pass 0 0.14, sandwich 0.08, geometry 0.06, templates 0.04, weight / bg network 0.01), loss 0.03, backward 0.23-0.37 s; 1.36 s/step.
+At batch 8 (one DDP rank): 0.79 s/step in process; with the scene simulation + prepare in 1 / 2 spawned worker processes (`prefetch`,
+identical scene stream, checked bit for bit) 0.63 / 0.43 s/step. DDP 2 x 8 with prefetch 2: ~0.45 s/step for the global batch 16
+(3x faster than 1.36), 40k steps ~5 h. Steps: 40k kept (jsolve_v4b schedule); 20k would halve it (the old v10pol emitter network
+trained 20k steps); not cut without the user's decision.
+
+**Cost of the fronts (for the comparison):** old front: det4pi_pol 20k steps 1.6 h + v10pol 20k steps 1.9 h (one GPU). New: detection
+network 120k steps (single GPU 0.45 s/step, DDP part faster) + joint solve 40k (~5 h on 2 GPUs). Inference per NPC file and peak GPU /
+CPU memory: `npc/cost_fronts.txt` (the pipeline's file summary now records t_total, gpu_peak_gb, cpu_maxrss_gb).
+
+Earlier (bg_frames 6) chain:
+
 `GPUS=0,1 bash run_chain.sh`: detection network (`train6 --config det.json`, scene source `fourpi`, 120k steps, data-parallel on
 GPUs 0 + 1: `torchrun --standalone --nproc_per_node 2`, global batch 16 = 8 per rank, same schedule) -> `bn_recal` -> z-only
 `sigma_scale` -> the two joint solves in parallel (field-wide `jsolve.json` on GPU 0, local `jsolve_local.json` on GPU 1; 40k
 steps each) -> `GPU=0 bash paired_sim.sh` -> SI simulations -> `GPUS=0,1 bash npc_rerun.sh` (field-wide, delta / coh of the
 per-angle PSF) -> v5 scoring -> `bootstrap_v5.py --new`. GPU 2 is never used (the scripts refuse it).
 
-## 7. Open points for the user
+## 7. Open points for the user and decision log
 
 1. K = 7 basis (default) vs the requested 4 templates and the laptop note's K = 3 (both options). The information table
    above is the reason.
@@ -373,11 +422,39 @@ per-angle PSF) -> v5 scoring -> `bootstrap_v5.py --new`. GPU 2 is never used (th
 4. DECIDED: coherence bank (0.75, 1.4) x coh / 1.3, now around the per-angle PSF's 1.2209: (0.704, 1.315).
 5. DECIDED: per-angle PSF Ct (section 3.2b). Orientation estimation: out of scope for this run.
 6. DECIDED: per-frame weights (default); 'shared' stays an option, not trained.
+8. DECIDED 2026-11-28 (user): the final SIMCODE setup is the jsolve_v4b recipe, and 4Pi uses the same setup. Reason (widefield,
+   `final/m25_collapse/RESULT.md`, `gmmcov/m1809/RESULT.md`): on per-frame-background (bg_frames 6) detection networks the learned
+   background correction of the joint solve forms emitter-shaped bumps on dim, low-p detections that absorb their flux (10-15 % of the
+   matched emitters cut out in m25), and the learned log-weights drift into the hard clamp (frozen = plain Poisson weights); the anchor
+   w_solve 1 + clamp 1.5 only contained it. The single window-background network + window bg x per-frame fraction start + learned
+   per-pixel per-frame correction + fitted plane (jsolve_v4b) was stable WITHOUT anchor and gave the best real-data result (1809/2).
+   4Pi changes: detection network bg_frames 1 (section 1); background start window bg x f_tc (3.3); logw_clamp 4 hard (3.3; soft /
+   centred bounds and bg_qmax available); w_solve 0 (3.4); collapse monitors (3.3). Kept: field-wide solve, K = 7, per-angle PSF Ct +
+   delta / coh, no orientation outputs, DDP for the detection network, the noise-aware acceptance rule with the v5 bootstrap.
+   Configs of the previous (bg_frames 6) setup: `runs/final/superseded_bg6_2026-11-27/`.
+9. Option 2026-11-28: SIM pattern depth estimate (`fourpi.pattern_depth`): 'median' (default; median single-window 3-step depth |Z| / B
+   of the bright isolated candidates, biased upward by noise for dim emitters) or 'cross' (two-window cross-cycle estimate
+   m^2 = sum Re(Z1 conj Z2) / sum B1 B2 over the same candidates in consecutive windows, the widefield `fit_depth`). Comparison on a real
+   NPC file: section 8.
 7. NEW: nearly coincident detections (two detections within ~0.5 px, a merge failure) make the field-wide system nearly singular:
    handled numerically (finite outputs, huge honest covariance; test_coincident), but such a pair should not reach the solve; the
    detection network's merge decides. Check the duplicate rate on the trained detection network before the NPC rerun.
 
-## 8. Implementation status (2026-11-27, qnano1)
+## 8. Implementation status (2026-11-27, qnano1; 2026-11-28 update below)
+
+**2026-11-28 (jsolve_v4b setup):** commits 7041c242 (logw_soft / logw_center / bg_qmax in joint_learned, cherry-pick of e56c3eee
+without bg_det_mask), b7458444 (window-bg start x f_tc, bg_start, JointFourPi bound options / default clamp 4, collapse monitors,
+trainer w_solve 0, pipeline / paired_sim on the solve's bg_start, pattern_depth option), 91b8b45d (DDP + prefetch + profile of
+train_jsolve4pi, DDP tests, cost logging). Tests: test_fourpi_v4b (5), test_fourpi_joint (8), test_fourpi_field (9), test_fourpi_ddp
+(single -> DDP resume, joint-solve DDP gradient = full batch), test_joint_learned (12): pass. Smokes: bg_frames 1 detection network
+(train6 300 steps, bn_recal, sigma_scale), joint-solve trainer field + local (bg_start auto on the window map; monitors logged), the
+joint front end-to-end on 600 real NPC frames with pattern_depth 'cross', trainer resume single -> torchrun.
+**Pattern depth on real NPC file 5 (v10 front, the pipeline's selection, 20927 candidates, 8487 window pairs;
+`out/4pi_final/pattern_depth/pattern_depth_005.json`):** single-window median 0.829 / 0.774 (angles 0 / 1; = v5's 0.829 / 0.774),
+cross-cycle 0.815 / 0.792; per window-photon bin the two agree within 0.01-0.02 in both directions (600-1500: 0.698 / 0.697 and
+0.621 / 0.606; relaxed selection > 600 photons: 0.812 / 0.813 and 0.750 / 0.788). The upward bias is real only for dim emitters (the
+synthetic test: 15-50 photons / frame 0.83 vs 0.80 true; >= 60 photons / frame < 0.005), and the pipeline's selection is bright, so
+the new estimator is not clearly better: the default stays 'median'; 'cross' is an option.
 
 Done (clone `run_4pi_final`): scene source `simcode/v1net/sim4pi.py` (+ train6 / bn_recal / sigma_scale switches; per-angle preset),
 `simcode/v1net/joint_fourpi.py` (field-wide default + local), trainer `simcode/v1net/train_jsolve4pi.py`, FourPiSolve per-frame windows
