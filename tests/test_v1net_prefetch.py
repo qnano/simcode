@@ -1,6 +1,7 @@
 """Scene prefetch of the v1net trainers (simcode.v1net.prefetch, config prefetch_workers):
   * the prefetched training stream = the in-process stream, bit for bit: the batches themselves (train6 base, mixed presets, pass-2
-    illumination scenes with the random pattern perturbation, a rank-1 seed; train_pint; train_jlearn; the plain trainer's sequential
+    illumination scenes with the random pattern perturbation, the illumination scenes of the pattern-aware detection network (stage
+    p2det, illum_mix default / 'emitter'), a rank-1 seed; train_pint; train_jlearn; the plain trainer's sequential
     stream), from a resume step, 2 workers;
   * end to end: every trainer (train6, train_pint, train_jlearn, train) with prefetch_workers 0 vs 2, 2 steps + a resume to 4, single
     process and torchrun (2 ranks on one GPU, gloo), deterministic CUDA kernels: identical weights and logged losses;
@@ -152,7 +153,8 @@ def _compare(source, local, start, stop, n=2, sequential=False):
 
 
 STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2), 'p2': dict(stage='p2'),
-            'base_rank1': dict(stage='base', seed=20261128 + 1000003), 'bg6': dict(stage='base', model=dict(T.SMALL_A, bg_frames=6))}
+            'base_rank1': dict(stage='base', seed=20261128 + 1000003), 'bg6': dict(stage='base', model=dict(T.SMALL_A, bg_frames=6)),
+            'p2det': dict(stage='p2det'), 'p2det_emitter': dict(stage='p2det', illum_mix='emitter')}
 
 
 @cuda
