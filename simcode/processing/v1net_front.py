@@ -12,6 +12,8 @@ total of the detector / emitter models (~V1_PHOT_RATIO x); the pattern estimatio
 Optional sigma rescale (model.json v1net_sigma_scale, simcode/v1net/sigma_scale.py): per-window-photon-bin factors of sx, sy, sz, sNi fitted
 on held-out simulated scenes, applied to the network outputs before the rows are formed.
 No pass 2 exists for this model type (no pattern-aware network): see processing/run_uncalibrated (the pass-2 files are the pass-1 solve).
+Exception (2026-11-28): a pattern-aware detection network (stage 'p2det', simcode.v1net.model_d2) with another intensity read-out
+(processing/v1net_alt_front.py, det_pass2) runs here with pass2=True: its illumination input is the estimated pattern of the run.
 """
 import time
 import numpy as np, torch
@@ -30,13 +32,17 @@ RAW_TH = 0.1          # rule 'v1' (DECODE nms): pixels with aggregated p above t
 class V1Front:
     ALLOW_BASE = False      # a base V1Net (no per-frame intensities) only with another intensity read-out (V1AltFront)
 
-    def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False, rule=None, sigma_scale=None):
-        """sigma_scale: json path / dict of simcode.v1net.sigma_scale (per-photon-bin factors of the network sigmas), None = none"""
+    def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False, rule=None, sigma_scale=None, illum_relmap=False):
+        """sigma_scale: json path / dict of simcode.v1net.sigma_scale (per-photon-bin factors of the network sigmas), None = none;
+        illum_relmap (pass 2 only, default off): the pattern's per-orientation intensity map (pattern_est.pt relmap) multiplies the
+        relative intensity of every frame's illumination input per pixel"""
         from simcode.v1net import infer, sigma_scale as SS
         self.net, self.meta = infer.load_model(weights, meta, dev, allow_base=self.ALLOW_BASE)
         self.SS = SS; self.sscale = SS.load(sigma_scale) if sigma_scale else None
-        self.pass2 = pass2
-        if pass2 != (self.meta.get('stage') == 'p2'):
+        self.pass2, self.illum_relmap = pass2, bool(illum_relmap)
+        if illum_relmap and not pass2:
+            raise ValueError('illum_relmap: pass 2 only')
+        if pass2 != (self.meta.get('stage') in ('p2', 'p2det')):
             raise ValueError(f'{weights}: stage {self.meta.get("stage")!r}; pass {2 if pass2 else 1} needs a stage {"p2" if pass2 else "int"} model')
         self.infer, self.dev, self.raw_th, self.px_nm = infer, dev, raw_th, px_nm
         self.rule, self.rule_kw = infer.parse_rule(rule)        # detection rule (simcode.v1net.decode_rules); 'v1' = the previous raw_th + 3 x 3 rule
@@ -87,7 +93,10 @@ class V1Front:
             t_ = time.time()
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
             if self.pass2:
-                il = IL.illum_maps(torch.stack([PF[s0:s0 + T] for s0 in st]), S, S)
+                pw = torch.stack([PF[s0:s0 + T] for s0 in st])
+                il = IL.illum_maps(pw, S, S)
+                if self.illum_relmap and pattern.get('relmap') is not None:
+                    il = relmap_illum(il, pw, pattern['relmap'], X0, Y0)
                 out = self.net(x, il)
             else:
                 out = self.net(x)
@@ -115,7 +124,9 @@ class V1Front:
             bgf = d['bg_t'].mean(1) if d.get('bg_t') is not None else d['bg'] / T
             r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=(d['z'] - zfocus) * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
                      phot=I.sum(1), phot_t=I, I=I, sI=L.square().sum(-1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
-                     out=out, tc=tc, frame=fabs, x_det=gx, y_det=gy, N_net=d['N'], sN_net=d['sN'])
+                     out=out, tc=tc, frame=fabs, x_det=d.get('x_det', d['x']) + X0, y_det=d.get('y_det', d['y']) + Y0, N_net=d['N'], sN_net=d['sN'])
+            if 'p2_only' in d:      # pass 2 with a pattern-aware detection network: no partner among A's detections (v1net_alt_front)
+                r['p2_only'] = d['p2_only']
             if 'C' in d:
                 r['C'] = d['C']
                 r['sI'] = (L.square().sum(-1) + d['C'].square().sum(-1)).sqrt()
@@ -139,5 +150,20 @@ class V1Front:
                 R[key] = np.empty((0, *shape), np.float32)
             if getattr(self.net, 'cov', None):
                 R['cov_xyz'] = np.empty((0, 3, 3), np.float32)
+            if getattr(self, 'det_prior', None):
+                R['p2_only'] = np.empty(0, np.float32)
             R.update(wstart=np.empty(0, np.int64), out=np.empty(0, bool))
         return R, dict(X0=X0, Y0=Y0, S=S, own=(own0, own1), loaded=(l0, l1))
+
+
+def relmap_illum(il, pw, relmap, X0, Y0):
+    """illumination maps il [B, 2 T, S, S] (illum_maps of the per-frame pattern pw [B, T, 5], loaded-region pixels) with the relative
+    intensity of every frame multiplied by the per-orientation intensity map g_a(x, y) of its angle at each pixel (movie coordinates
+    X0 + column, Y0 + row; simcode.solve.pattern.relmap_factors): cos part g (c + 1) - 1, sin part g s."""
+    from simcode.solve.pattern import relmap_factors, angle_index
+    B, T2, S, _ = il.shape; Tn = T2 // 2
+    yy, xx = torch.meshgrid(torch.arange(S, device=il.device, dtype=torch.float64) + Y0,
+                            torch.arange(S, device=il.device, dtype=torch.float64) + X0, indexing='ij')
+    g = relmap_factors(relmap, xx.reshape(-1), yy.reshape(-1)).to(il.dtype).T.reshape(2, S, S)      # [2 (angle), S, S]
+    ga = g[angle_index(pw)]                                                                            # [B, T, S, S]
+    return torch.cat([ga * (il[:, :Tn] + 1) - 1, ga * il[:, Tn:]], 1)

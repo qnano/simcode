@@ -122,6 +122,7 @@ def resolve(ap, argv):
     a.v1net_rule = json.dumps(N['v1net_rule']) if isinstance(N.get('v1net_rule'), dict) else N.get('v1net_rule', '')
     a.v1net_sigma_scale = N.get('v1net_sigma_scale', '')
     a.v1net_int = N.get('v1net_int', '')
+    a.v1net_det_pass2 = N.get('v1net_det_pass2', '')      # pass 2 with a pattern-aware detection network (2026-11-28; default off)
     a.cov_scale_fit = int(bool(N.get('pattern_cov_scale', False))) if a.cov_scale_fit == 'model' else int(a.cov_scale_fit)
     if a.v1net:      # a V1NetI model (simcode/v1net): weights + v1net.json; no detector / emitter networks, one pass; cal_sim optional
         a.detector = a.emitter = a.detector_pass2 = a.emitter_pass2 = ''; a.cal_pass2 = N.get('cal_sim_pass2', '')
@@ -139,6 +140,7 @@ def settings_of(a, cal):
                 detector=r(a.detector), emitter=r(a.emitter), cal=r(cal), detector_pass2=r(a.detector_pass2), emitter_pass2=r(a.emitter_pass2),
                 cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta), v1net_pass2=r(getattr(a, 'v1net_pass2', '')), v1net_pass2_meta=r(getattr(a, 'v1net_pass2_meta', '')),
                 v1net_sigma_scale=r(getattr(a, 'v1net_sigma_scale', '')), v1net_int=r(getattr(a, 'v1net_int', '')),
+                **({'v1net_det_pass2': r(a.v1net_det_pass2)} if getattr(a, 'v1net_det_pass2', '') else {}),
                 cov_scale_fit=a.cov_scale_fit, crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 compile_emitter=a.compile_emitter, emitter_precision=a.emitter_precision,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
@@ -237,6 +239,11 @@ def main(argv=None):
     files = dict(detector=S['detector'], emitter=S['emitter'], cal=S['cal'], detector_pass2=S['detector_pass2'], emitter_pass2=S['emitter_pass2'],
                  cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'], v1net_sigma_scale=S['v1net_sigma_scale'],
                  v1net_int=S['v1net_int'])
+    if S.get('v1net_det_pass2'):
+        from simcode.processing.run_uncalibrated import det_pass2_config
+        D2 = det_pass2_config(S['v1net_det_pass2'])
+        files.update(v1net_det_pass2=S['v1net_det_pass2'], det_pass2_v1net=D2['v1net'],
+                     **({'det_pass2_sigma_scale': D2['sigma_scale']} if D2.get('sigma_scale') else {}))
     if S['v1net']:
         files.update(v1_files(S))
     rerun_of = None
@@ -267,7 +274,8 @@ def _stages(a, N, cal, Units, atomic_json):
         common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else []) + (['--v1net_rule', a.v1net_rule] if getattr(a, 'v1net_rule', '') else [])
         common += (['--v1net_pass2', a.v1net_pass2] if a.v1net_pass2 else []) + (['--v1net_pass2_meta', a.v1net_pass2_meta] if a.v1net_pass2_meta else []) \
             + ['--cal_pass2', a.cal_pass2 or cal] + (['--v1net_sigma_scale', a.v1net_sigma_scale] if getattr(a, 'v1net_sigma_scale', '') else []) \
-            + (['--v1net_int', a.v1net_int] if getattr(a, 'v1net_int', '') else [])
+            + (['--v1net_int', a.v1net_int] if getattr(a, 'v1net_int', '') else []) \
+            + (['--v1net_det_pass2', a.v1net_det_pass2] if getattr(a, 'v1net_det_pass2', '') else [])
     if a.crop: common += ['--crop', a.crop]
     if a.phot_scale: common += ['--phot_scale', repr(float(a.phot_scale))]
     if a.cov_scale_fit: common += ['--cov_scale_fit', '1']
