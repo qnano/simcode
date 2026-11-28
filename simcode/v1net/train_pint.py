@@ -34,8 +34,12 @@ Data-parallel training (optional, off by default): torchrun --standalone --nproc
 (simcode.v1net.ddp: per-rank scenes seed + rank x 1000003, ddp_batch 'split' (batch / world size, default) | 'per_rank', every rank
 its own frozen A; the loss = pint_loss of the global batch (means over the matched emitters of all ranks, ddp.Reducer), gradients
 summed over the ranks; rank 0 calibrates the input statistics (broadcast), validates, logs and saves).
+Scene prefetch (optional, off by default): prefetch_workers N (simcode.v1net.prefetch: scene simulation + prepare, i.e. labels, the
+frozen A's maps and detections, matching, in N worker processes ahead of the trainer, each with its own copy of A; the same per-step
+stream bit for bit; under torchrun per rank), prefetch_threads (per worker, default 2), prefetch_depth (default 2).
 """
 import argparse
+import functools
 import json
 import time
 from pathlib import Path
@@ -49,6 +53,7 @@ from .train import lr_at, run_tag, torch_backend
 from .tb import TB
 from . import patch_int as PI
 from . import ddp
+from . import prefetch
 
 
 def load_base(path, dev='cuda'):
@@ -144,6 +149,20 @@ def fraction_slope(e, t):
     return float(np.polyfit(ft.ravel(), fe.ravel(), 1)[0]) if len(e) > 10 else float('nan')
 
 
+def make_sim(cfg, seed, batch):
+    """the scene source of the config (training: the rank's seed and batch; validation: seed + 7, the config batch)"""
+    sk = dict(illum=True, pert_model=cfg['pert_model']) if cfg['model'].get('illum', False) else {}
+    return Sim6(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
+
+
+def prefetch_source(cfg, seed, batch, nbp, shared, steps):
+    """(prefetch worker) the prepared training batches of the absolute steps, as the in-process loop (own frozen A)"""
+    A, _ = load_base(cfg['base'], 'cuda')
+    S = make_sim(cfg, seed, batch)
+    for sc in prefetch.step_scenes(S, steps):
+        yield prepare(S, A, sc, cfg['p_min_train'], bool(cfg['model'].get('illum', False)), nbp, shared)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--config', type=Path, required=True)
@@ -152,7 +171,7 @@ def main(argv=None):
     cfg = dict(seed=20261125, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
                weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, p_min_train=0.3, val_batches=16,
                log_every=500, save_every=5000, resume=True, tb_crlb_every=500,
-               psf_template='mean', init=None, pert_model='real', w_slope=0., slope_bins=None, slope_min=20, nb_pmin=0.2)
+               psf_template='mean', init=None, pert_model='real', w_slope=0., slope_bins=None, slope_min=20, nb_pmin=0.2, prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -173,11 +192,10 @@ def main(argv=None):
         print('init', cfg['init'], B.load_pass1(sd) if p2 else B.load_state_dict(sd), flush=True)
     tmpl = PI.PSFTemplate(cfg['calib'], B.P, mode=cfg['psf_template'])
     w_bg = cfg['w_bg'] if B.learn_bg else 0.          # learn_bg false: no bg loss term (bg_t = the start, nothing to learn)
-    sk = dict(illum=True, pert_model=cfg['pert_model']) if p2 else {}
-    S = Sim6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
+    S = make_sim(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg))
     nbp = cfg['nb_pmin'] if B.nnb else None
     if ctx.main:
-        Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'], **sk)
+        Sv = make_sim(cfg, cfg['seed'] + 7, cfg['batch'])
         # validation: fixed batches, A's maps / matched detections at p >= 0.5 precomputed (A frozen)
         V = [prepare(Sv, A, sc, 0.5, p2, nbp, bool(B.nsh)) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
         tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v[5] for v in V])
@@ -241,12 +259,15 @@ def main(argv=None):
 
     B.train()
     nparam = sum(p.numel() for p in B.parameters())
+    # training batches: in process (default) or from the prefetch workers (started here: they simulate while rank 0 validates)
+    stream = prefetch.Stream(cfg, functools.partial(prefetch_source, cfg, ctx.seed(cfg['seed']), ctx.batch(cfg), nbp, bool(B.nsh)), start, cfg['steps'],
+                             ((step, prepare(S, A, sc, cfg['p_min_train'], p2, nbp, bool(B.nsh))) for step, sc in
+                              enumerate(S.training_scenes(cfg['steps'] - start, start), start)))
     if ctx.main:
         emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
     t0, run, nem = time.time(), [], []
-    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
+    for step, (frames, head, feat, sel, tgt, _) in stream:
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
-        frames, head, feat, sel, tgt, _ = prepare(S, A, sc, cfg['p_min_train'], p2, nbp, bool(B.nsh))
         n_em, n_min = ctx.counts(len(tgt['Ni']))          # DDP: the global matched count (and the smallest rank's)
         if n_em < 2 or n_min < 1:
             continue
@@ -268,11 +289,12 @@ def main(argv=None):
             tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
         if (step + 1) % cfg['log_every'] == 0:
             emit(dict(step=step + 1, train_loss=float(np.mean(run)), lr=opt.param_groups[0]['lr'], emitters_per_step=float(np.mean(nem)),
-                      grad_norm=float(gn), s_per_step=(time.time() - t0)/len(run), **validate(step + 1)))
+                      grad_norm=float(gn), s_per_step=(time.time() - t0)/len(run), **stream.log(len(run)), **validate(step + 1)))
             run, nem, t0 = [], [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=B.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
+    stream.close()
     if ctx.main:
         torch.save(B.state_dict(), out/'pint.pt')
         (out/'pint.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))

@@ -19,8 +19,12 @@ Outputs: out/jsolve.pt (state dict), out/jsolve.json (model kwargs, base, calib,
 Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jlearn --config RUN/run.json
 (simcode.v1net.ddp, as train_pint: per-rank scenes, ddp_batch, the jsolve_loss of the global batch (means over the matched emitters
 and the bg pixels of all ranks), gradients summed over the ranks, rank 0 calibration (broadcast) / validation / I/O).
+Scene prefetch (optional, off by default): prefetch_workers N (simcode.v1net.prefetch: scene simulation + prepare, i.e. labels, the
+frozen A's maps / detections / background start, matching, in N worker processes ahead of the trainer, each with its own copy of A;
+the same per-step stream bit for bit; under torchrun per rank), prefetch_threads (per worker, default 2), prefetch_depth (default 2).
 """
 import argparse
+import functools
 import json
 import time
 from pathlib import Path
@@ -35,6 +39,7 @@ from .train_pint import calibrate_inputs, load_base, fraction_slope
 from . import patch_int as PI
 from . import joint_learned as JL
 from . import ddp
+from . import prefetch
 
 EST_BINS = ((30, 100), (100, 300), (300, 1000))
 
@@ -57,6 +62,21 @@ def prepare(S, A, sc, p_joint, calibration=None):
                 bg_true=sc['bg'][:, sl].float(), angle=ang, bg_t0=bg_t0, n_det=len(r['p']), n_gt=len(lab['x']))
 
 
+def make_sim(cfg, seed, batch):
+    """the scene source of the config (training: the rank's seed and batch; validation: seed + 7, the config batch)"""
+    return Sim6(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+
+
+def prefetch_source(cfg, seed, batch, steps):
+    """(prefetch worker) the prepared training batches of the absolute steps, as the in-process loop (own frozen A)"""
+    from .sigma_scale import load as load_scale
+    A, _ = load_base(cfg['base'], 'cuda')
+    calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
+    S = make_sim(cfg, seed, batch)
+    for sc in prefetch.step_scenes(S, steps):
+        yield prepare(S, A, sc, cfg['p_joint'], calibration)
+
+
 def est_binned(d, e, cr):
     """bias / CRLB and RMSE / CRLB per bin of the ESTIMATED N_i (EST_BINS)."""
     res = {}
@@ -75,7 +95,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
                weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, w_solve=0., p_joint=0.5,
-               val_batches=16, log_every=500, save_every=5000, resume=True, psf_template='mean')
+               val_batches=16, log_every=500, save_every=5000, resume=True, psf_template='mean', prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -95,12 +115,11 @@ def main(argv=None):
         raise ValueError('position_cov requires a frozen A trained with full_xyz')
     jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=cfg['psf_template'], device=dev)
     per_angle = cfg['psf_template'] == 'per_angle'
-    kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
-    S = Sim6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), **kw)
+    S = make_sim(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg))
     from .sigma_scale import load as load_scale
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
     if ctx.main:
-        Sv = Sim6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
+        Sv = make_sim(cfg, cfg['seed'] + 7, cfg['batch'])
         V = [prepare(Sv, A, sc, cfg['p_joint'], calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
         tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v['lab'] for v in V])
     opt = torch.optim.AdamW([p for p in C.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
@@ -179,12 +198,15 @@ def main(argv=None):
 
     C.train()
     nparam = sum(p.numel() for p in C.parameters())
+    # training batches: in process (default) or from the prefetch workers (started here: they simulate while rank 0 validates)
+    stream = prefetch.Stream(cfg, functools.partial(prefetch_source, cfg, ctx.seed(cfg['seed']), ctx.batch(cfg)), start, cfg['steps'],
+                             ((step, prepare(S, A, sc, cfg['p_joint'], calibration)) for step, sc in
+                              enumerate(S.training_scenes(cfg['steps'] - start, start), start)))
     if ctx.main:
         emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
     t0, runl, nem, nall = time.time(), [], [], []
-    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start), start):
+    for step, v in stream:
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
-        v = prepare(S, A, sc, cfg['p_joint'], calibration)
         n_em, n_min = ctx.counts(len(v['ie']))          # DDP: the global matched count (and the smallest rank's)
         if n_em < 2 or n_min < 1:
             continue
@@ -210,11 +232,12 @@ def main(argv=None):
         if (step + 1) % cfg['log_every'] == 0:
             emit(dict(step=step + 1, train_loss=float(np.mean(runl)), lr=opt.param_groups[0]['lr'], matched_per_step=float(np.mean(nem)),
                       det_per_step=float(np.mean(nall)), grad_norm=float(gn), s_per_step=(time.time() - t0)/len(runl),
-                      mem_gb=torch.cuda.max_memory_allocated()/1e9, **validate(step + 1)))
+                      mem_gb=torch.cuda.max_memory_allocated()/1e9, **stream.log(len(runl)), **validate(step + 1)))
             runl, nem, nall, t0 = [], [], [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=C.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
+    stream.close()
     if ctx.main:
         torch.save(C.state_dict(), out/'jsolve.pt')
         (out/'jsolve.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))

@@ -20,8 +20,9 @@ bound).
 Config keys: live, base (detection network v1net.pt), seed, batch, size, label_min, photon_label, psf (4Pi PSF of the templates;
 default the live args' psf), psf_angle1 (optional per-angle PSF), model {JointFourPi kwargs}, steps, lr, weight_decay, warmup,
 decay_every, decay_gamma, grad_clip, w_bg, w_solve (default 0 since 2026-11-28 = jsolve_v4b: no solve anchor; 1.0 before), w_slope, slope_bins, slope_chan ('linear' default | 'fraction' (the form
-before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window' | 'frames'), prefetch (default 2: scene simulation and prepare in that many
-worker processes ahead of the trainer, the same per-step scene stream; 0 = in process), profile (per-stage timings in the log), val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
+before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window' | 'frames'), prefetch_workers (default 2: scene simulation and prepare in that many
+worker processes ahead of the trainer, simcode.v1net.prefetch, the same per-step scene stream; 0 = in process; the older key prefetch is
+accepted), prefetch_threads (per worker, default 2), prefetch_depth (default 2), profile (per-stage timings in the log), val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
 2026-11-27: one joint system per window, frame and channel, as the widefield joint intensity solve; JointFourPi.forward_field) | 'local'
 (per-detection local systems, the comparison variant).
 Data-parallel (2026-11-28, simcode.v1net.ddp, as train_jlearn): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jsolve4pi
@@ -33,6 +34,7 @@ Outputs: out/jsolve4pi.pt (state dict), out/jsolve4pi.json (model kwargs, base, 
 train.log, config.resolved.json, tb/.
 """
 import argparse
+import functools
 import json
 import time
 from pathlib import Path
@@ -46,6 +48,7 @@ from . import patch_int as PI
 from . import joint_learned as JL
 from . import joint_fourpi as J4
 from . import ddp
+from . import prefetch
 
 
 def lut_of(psf, work=None, dev='cuda'):
@@ -95,56 +98,16 @@ def prepare(S, A, sc, cfg, calibration):
                 n_det=len(det['z']), n_gt=len(lab['x']))
 
 
-def _prefetch_worker(cfg, seed, batch, device, start, steps, w, nw, q):
-    """scene simulation + prepare (labels, frozen detection network, native geometry, background start, matching, own images) of the
-    steps start + w, start + w + nw, ... in a separate process (CUDA tensors to the trainer through q); the per-step scene seeds make the
-    stream identical to the in-process one"""
-    torch.cuda.set_device(device)
-    torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
+def prefetch_source(cfg, seed, batch, steps):
+    """(prefetch worker) scene simulation + prepare (labels, frozen detection network, native geometry, background start, matching,
+    own images) of the absolute steps, as the in-process loop (own frozen detection network)"""
     from .train_pint import load_base
     from .sigma_scale import load as load_scale
     A, _ = load_base(cfg['base'], 'cuda')
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
     S = Sim4Pi6(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
-    for step in range(start + w, steps, nw):
-        sc = next(iter(S.training_scenes(1, step)))
-        q.put((step, prepare(S, A, sc, cfg, calibration)))
-    q.put(None)
-    import time as _t
-    while True:          # stay alive: the trainer may still hold the shared CUDA tensors of the last steps (terminated by Prefetch.close)
-        _t.sleep(60)
-
-
-class Prefetch:
-    """nw worker processes (_prefetch_worker) that simulate and prepare the training steps ahead of the trainer; get(step) -> the
-    prepared batch of that step (in order). Bounded queues (depth per worker)."""
-    def __init__(self, cfg, seed, batch, start, steps, nw=1, depth=2):
-        import torch.multiprocessing as mp
-        mc = mp.get_context('spawn')
-        dev = torch.cuda.current_device()
-        self.q = [mc.Queue(depth) for _ in range(nw)]
-        self.p = [mc.Process(target=_prefetch_worker, args=(cfg, seed, batch, dev, start, steps, w, nw, self.q[w]), daemon=True)
-                  for w in range(nw)]
-        for p in self.p: p.start()
-        self.start, self.nw = start, nw
-
-    def get(self, step):
-        import queue
-        q, p = self.q[(step - self.start) % self.nw], self.p[(step - self.start) % self.nw]
-        while True:
-            try:
-                item = q.get(timeout=60)
-                break
-            except queue.Empty:
-                if not p.is_alive():
-                    raise RuntimeError(f'scene prefetch worker died (exit code {p.exitcode})')
-        if item is None or item[0] != step:
-            raise RuntimeError(f'scene prefetch: expected step {step}, got {None if item is None else item[0]}')
-        return item[1]
-
-    def close(self):
-        for p in self.p:
-            p.terminate(); p.join(10)
+    for sc in prefetch.step_scenes(S, steps):
+        yield prepare(S, A, sc, cfg, calibration)
 
 
 def main(argv=None):
@@ -155,8 +118,9 @@ def main(argv=None):
     cfg = dict(seed=20261127, batch=16, size=64, halo=0, label_min=150., photon_label='detected', model={}, steps=40000, lr=2e-4,
                weight_decay=1e-4, warmup=500, decay_every=10000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_solve=0.0, w_slope=10.0,
                slope_bins=[150, 400, 700, 1000, 1500, 2500, 4000], slope_chan='linear', p_joint=0.5, p_nb=0.3, sigma_scale=None, psf=None, psf_angle1=None,
-               bg_start='auto', val_batches=8, log_every=500, save_every=5000, resume=True, prefetch=2)
+               bg_start='auto', val_batches=8, log_every=500, save_every=5000, resume=True)
     cfg.update(json.loads(a.config.read_text()))
+    cfg['prefetch_workers'] = prefetch.workers(cfg, default=2)          # (default 2; the older key 'prefetch' is accepted)
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
     ctx = ddp.Context().init()
@@ -250,15 +214,15 @@ def main(argv=None):
     J.train()
     t0, runl, nem = time.time(), [], []
     prof = Profile(bool(cfg.get('profile')))      # optional per-stage timing (cuda-synchronised), logged with every log line
-    npf = int(cfg.get('prefetch') or 0)
+    npf = cfg['prefetch_workers']
     if npf > 0:      # scene simulation + prepare in worker processes, ahead of the trainer (identical stream)
-        pf = Prefetch(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg), start, cfg['steps'], npf)
+        stream = prefetch.Stream(cfg, functools.partial(prefetch_source, cfg, ctx.seed(cfg['seed']), ctx.batch(cfg)), start, cfg['steps'], ())
     else:
         it = iter(S.training_scenes(cfg['steps'] - start, start))
     for step in range(start, cfg['steps']):
         prof.tic()
         if npf > 0:
-            v = pf.get(step); prof.lap('prefetch_wait')
+            _, v = next(stream); prof.lap('prefetch_wait')
         else:
             sc = next(it); prof.lap('scenes')
             v = prepare(S, A, sc, cfg, calibration); prof.lap('prepare')
@@ -286,13 +250,13 @@ def main(argv=None):
         if (step + 1) % cfg['log_every'] == 0:
             emit(dict(step=step + 1, train_loss=float(np.mean(runl)), lr=opt.param_groups[0]['lr'], matched_per_step=float(np.mean(nem)),
                       grad_norm=float(gn), s_per_step=(time.time() - t0)/len(runl), mem_gb=torch.cuda.max_memory_allocated()/1e9,
-                      **prof.report(), **validate(step + 1)))
+                      **prof.report(), **(stream.log(len(runl)) if npf > 0 else {}), **validate(step + 1)))
             runl, nem, t0 = [], [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=J.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
     if npf > 0:
-        pf.close()
+        stream.close()
     if ctx.main:
         torch.save(J.state_dict(), out/'jsolve4pi.pt')
         (out/'jsolve4pi.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))

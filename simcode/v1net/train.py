@@ -7,8 +7,11 @@ lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, label_min
 Optimizer and loop follow the preprint trainer (Lion, StepLR) with the step budget scaled: see RESULT.md of the run.
 Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train --config RUN/run.json
 (simcode.v1net.ddp, as simcode.v1net.train6: per-rank stream seed + rank x 1000003, ddp_batch, SyncBatchNorm + DDP, rank 0 I/O).
+Scene prefetch (optional, off by default): prefetch_workers 1 (simcode.v1net.prefetch; the plain stream is ONE sequential RNG
+stream, so at most one worker: it runs the same Live.packets stream, from the resume seed, bit for bit), prefetch_threads, prefetch_depth.
 """
 import argparse
+import functools
 import json
 import time
 from pathlib import Path
@@ -66,6 +69,16 @@ def run_tag(out):
     return n[len('v1net_'):] if n.startswith('v1net_') else n
 
 
+def prefetch_source(cfg, seed, batch, start, steps):
+    """(prefetch worker) the training batches of the plain stream from step start (one sequential worker: steps = range(start, ...)),
+    as the in-process loop: Live(seed), then the stream reseeded with seed + 1000 x start"""
+    from examples.baselines.decode_replay import Live, packet
+    live = Live(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'])
+    torch.manual_seed(seed + 1000*start)
+    for q in live.packets(len(steps), seed=seed + 1000*start):
+        yield packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], 'cuda')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--config', type=Path, required=True)
@@ -73,11 +86,12 @@ def main(argv=None):
     ap.add_argument('--out', type=Path, help='override')
     a = ap.parse_args(argv)
     cfg = dict(seed=20261122, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
-               count_loss_weight=0.01, label_min=100., val_batches=8, save_every=10000, log_every=1000, model={}, resume=True)
+               count_loss_weight=0.01, label_min=100., val_batches=8, save_every=10000, log_every=1000, model={}, resume=True,
+               prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
-    from . import ddp
+    from . import ddp, prefetch
     ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
     if ctx.main:
@@ -136,10 +150,11 @@ def main(argv=None):
         emit(dict(step=start, validation_loss=validate(start), params=sum(p.numel() for p in net.parameters()), config=cfg))
     net.train()
     t0, run = time.time(), []
-    stream = live.packets(cfg['steps'] - start, seed=seed + 1000*start)
-    for step, q in enumerate(stream, start):
+    stream = prefetch.Stream(cfg, functools.partial(prefetch_source, cfg, seed, ctx.batch(cfg), start), start, cfg['steps'],
+                             ((step, packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], dev)) for step, q in
+                              enumerate(live.packets(cfg['steps'] - start, seed=seed + 1000*start), start)), sequential=True)
+    for step, (f, t) in stream:
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)
-        f, t = packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], dev)
         loss = loss_fn(dnet(f), t)
         lv = ctx.mean_scalar(loss.detach()) if ctx.on else loss      # DDP: the global-batch loss
         if not torch.isfinite(torch.as_tensor(lv)):
@@ -152,12 +167,13 @@ def main(argv=None):
             continue
         if (step + 1) % cfg['log_every'] == 0:
             emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(step + 1), lr=opt.param_groups[0]['lr'],
-                      s_per_step=(time.time() - t0)/len(run)))
+                      s_per_step=(time.time() - t0)/len(run), **stream.log(len(run))))
             run, t0 = [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
             torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
+    stream.close()
     if ctx.main:
         torch.save(net.state_dict(), out/'v1net.pt')
         (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame',

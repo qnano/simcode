@@ -25,8 +25,12 @@ Data-parallel training (optional, off by default): torchrun --standalone --nproc
 (simcode.v1net.ddp: per-rank scenes seed + rank x 1000003, per-rank batch = batch / world size (ddp_batch 'split', default) or batch
 ('per_rank'), SyncBatchNorm + DistributedDataParallel; rank 0 validates, logs and saves the bare state dict; ddp_find_unused: DDP's
 find_unused_parameters, default false).
+Scene prefetch (optional, off by default): prefetch_workers N (simcode.v1net.prefetch: the training scenes and their targets
+simulated in N worker processes ahead of the trainer, the same per-step stream bit for bit; under torchrun per rank), prefetch_threads
+(per worker, default 2), prefetch_depth (default 2).
 """
 import argparse
+import functools
 import json
 import time
 from pathlib import Path
@@ -41,6 +45,21 @@ from .sim4pi import scene_source
 from .train import lr_at, run_tag, torch_backend
 from .tb import TB
 from . import ddp
+from . import prefetch
+
+
+def make_sim(cfg, seed, batch):
+    """the scene source of the config (Sim6, or Sim4Pi6 for a 4Pi live args json; training: the rank's seed and batch; validation: seed + 7, the config batch)"""
+    return scene_source(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], illum=cfg['stage'] == 'p2', pert_model=cfg.get('pert_model', 'real'),
+                label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+
+
+def prefetch_source(cfg, seed, batch, steps):
+    """(prefetch worker) the training batches (frames, targets) of the absolute steps, as the in-process loop makes them"""
+    S = make_sim(cfg, seed, batch)
+    inten, bgT = cfg['stage'] in ('int', 'p2'), int(cfg['model'].get('bg_frames', 1))
+    for sc in prefetch.step_scenes(S, steps, mix=cfg['mix_presets']):
+        yield S.make(sc, inten, bgT)
 
 
 def build(cfg, dev='cuda'):
@@ -58,7 +77,7 @@ def main(argv=None):
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
                init=None, freeze_base=False, base_lr=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model',
-               bg_loss_weight=1., mix_presets=1)
+               bg_loss_weight=1., mix_presets=1, prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -72,13 +91,11 @@ def main(argv=None):
         raise ValueError('mix_presets is supported for base training')
     p2 = cfg['stage'] == 'p2'
     inten = cfg['stage'] in ('int', 'p2')
-    S = scene_source(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
-             photon_label=cfg['photon_label'])
+    S = make_sim(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg))
     call = lambda net, f: net(*f) if isinstance(f, tuple) else net(f)
     dev = 'cuda'
     if ctx.main:        # validation batches: rank 0 only (the config batch)
-        Sv = scene_source(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'], illum=p2, pert_model=cfg.get('pert_model', 'real'), label_min=cfg['label_min'],
-                  photon_label=cfg['photon_label'])
+        Sv = make_sim(cfg, cfg['seed'] + 7, cfg['batch'])
         vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
         vb = [Sv.make(sc, inten, bgT) for sc in vsc]
         vl = [Sv.labels(sc) for sc in vsc]
@@ -147,13 +164,16 @@ def main(argv=None):
     def emit(d):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
     net.train()
+    # training batches: in process (default) or from the prefetch workers (started here: they simulate while rank 0 validates)
+    stream = prefetch.Stream(cfg, functools.partial(prefetch_source, cfg, ctx.seed(cfg['seed']), ctx.batch(cfg)), start, cfg['steps'],
+                             ((step, S.make(sc, inten, bgT)) for step, sc in
+                              enumerate(S.training_scenes(cfg['steps'] - start, start, mix=cfg['mix_presets']), start)))
     if ctx.main:
         emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
                   trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
     t0, run, run_bg = time.time(), [], []
-    for step, sc in enumerate(S.training_scenes(cfg['steps'] - start, start, mix=cfg['mix_presets']), start):
+    for step, (f, t) in stream:
         for g in opt.param_groups: g['lr'] = lr_at(step, cfg)*g.get('lr_scale', 1.)
-        f, t = S.make(sc, inten, bgT)
         loss = loss_fn(S.supervised_grid(call(dnet, f)), t)
         lv = ctx.mean_scalar(loss.detach()) if ctx.on else loss      # DDP: the global-batch loss (mean over the ranks' equal batches)
         if not torch.isfinite(torch.as_tensor(lv)):
@@ -174,13 +194,14 @@ def main(argv=None):
             v, ic = validate(step + 1, (step + 1) % cfg['tb_image_every'] == 0, (step + 1) % cfg['tb_crlb_every'] == 0)
             bgd = ic.pop('bg', None) if ic else None
             emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=v, lr=opt.param_groups[0]['lr'],
-                      s_per_step=(time.time() - t0)/len(run), **({'int_crlb': ic} if ic else {}),
+                      s_per_step=(time.time() - t0)/len(run), **stream.log(len(run)), **({'int_crlb': ic} if ic else {}),
                       **({'train_loss_bg': float(np.mean(run_bg)), 'bg': bgd} if bgT > 1 else {})))
             run, run_bg, t0 = [], [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
             torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
+    stream.close()
     if ctx.main:
         torch.save(net.state_dict(), out/'v1net.pt')
         (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], stage=cfg['stage'], steps=cfg['steps'],
