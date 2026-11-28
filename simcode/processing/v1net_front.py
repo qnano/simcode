@@ -99,7 +99,13 @@ class V1Front:
                     il = relmap_illum(il, pw, pattern['relmap'], X0, Y0)
                 out = self.net(x, il)
             else:
-                out = self.net(x)
+                if getattr(self, '_cache_a_maps', False):
+                    from simcode.v1net import patch_int as _PI
+                    _shared = bool(getattr(self, '_cache_a_shared', False))
+                    out, _head, _feat, *_sh = _PI.a_maps(self.net, x, shared=_shared)
+                    ctx['_a_maps'] = (out, _head, _feat, _sh[0] if _shared else None)
+                else:
+                    out = self.net(x)
             d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d
             if self.sscale is not None: d = self.SS.apply(self.sscale, d)

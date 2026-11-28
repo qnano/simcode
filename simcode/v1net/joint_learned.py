@@ -126,6 +126,19 @@ class PatchTrunk(nn.Module):
         return self.out(h.float())
 
 
+class ScalarHead(nn.Module):
+    """Lightweight per-emitter MLP head on solve statistics only (Scheme A: no 21x21 spatial conv trunk)."""
+
+    def __init__(self, nsc, nout, hidden=64):
+        super().__init__()
+        self.mlp = nn.Sequential(nn.Linear(nsc, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU())
+        self.out = nn.Linear(hidden, nout)
+        nn.init.zeros_(self.out.weight); nn.init.zeros_(self.out.bias)
+
+    def forward(self, sc):
+        return self.out(self.mlp(sc.float()))
+
+
 class JointLearnedNet(nn.Module):
     """Model C (module doc). forward(frames, head, feat, bgA, det, jf, rn2, angle=None) with jf = make_fitter(...)."""
     NHEAD = 11
@@ -133,7 +146,8 @@ class JointLearnedNet(nn.Module):
     def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
                  bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False,
-                 learn_bg=True, logw_clamp=4.0, logw_soft=False, logw_center=False, bg_qmax=0.0):
+                 learn_bg=True, logw_clamp=4.0, logw_soft=False, logw_center=False, bg_qmax=0.0,
+                 weight_mode='logw', head_mode='patch', pos_gn_iters=0, pos_gn_max=(0.5, 0.5, 0.25), huber_tau=0.0, scale_free=True):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
@@ -149,10 +163,21 @@ class JointLearnedNet(nn.Module):
         self.register_buffer('head_mu', torch.zeros(self.NHEAD)); self.register_buffer('head_sd', torch.ones(self.NHEAD))
         self.register_buffer('feat_mu', torch.zeros(n_feat)); self.register_buffer('feat_sd', torch.ones(n_feat))
         self.register_buffer('stats_set', torch.zeros(()))
+        if weight_mode not in ('logw', 'var_extra'):
+            raise ValueError(f"weight_mode {weight_mode!r}: 'logw' or 'var_extra'")
+        if head_mode not in ('patch', 'scalar'):
+            raise ValueError(f"head_mode {head_mode!r}: 'patch' or 'scalar'")
+        self.weight_mode, self.head_mode = weight_mode, head_mode
+        self.pos_gn_iters = int(pos_gn_iters)
+        self.register_buffer('pos_gn_max', torch.tensor(pos_gn_max, dtype=torch.float32), persistent=False)
+        self.huber_tau = float(huber_tau)
+        self.scale_free = bool(scale_free)
+        self.w_shared_sym = (weight_mode == 'var_extra' and w_frames == 'shared')
         self.proj = nn.Conv2d(n_feat, n_proj, 1)
         nA = T + self.NHEAD + n_proj                                  # frames (normalised), A's head, projected features
         # weight / background net (full window)
-        self.wcin = nn.Conv2d(nA + 3*T, wch, 3, padding=1)            # + pass-0 model image, weighted residual, b0
+        wcin_ch = (self.NHEAD + n_proj + 5) if self.w_shared_sym else (nA + 3*T)
+        self.wcin = nn.Conv2d(wcin_ch, wch, 3, padding=1)
         self.wblk = nn.Sequential(*[ResBlock(wch, (1, 2, 4, 1, 2, 1)[i % 6]) for i in range(wblk)])
         self.nw = T if w_frames == 'per_frame' else 1
         # learn_bg False (2026-11-27): no learned background correction; the solve's background is the start b0 (the detection network's
@@ -173,11 +198,17 @@ class JointLearnedNet(nn.Module):
         if self.bg_qmax < 0: raise ValueError('bg_qmax must be >= 0')
         self.wout = nn.Conv2d(wch, self.nw + self.nq, 1)
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
-        # per-emitter head: patches of the A maps + model of the others + weighted residual + g, dx, dy, valid
+        if self.weight_mode == 'var_extra':
+            with torch.no_grad():
+                self.wout.bias[:self.nw].fill_(-3.0)       # softplus(-3)^2 ~ 0.0023 e^2: step 0 = exact Poisson WLS
+        # per-emitter head
         cin_e = nA + 2*T + 4
         self.position_cov = position_cov
         self.nsc = (3 if position_cov else 0) + 6*T + 2 + 1 + 3 + 1 + 1 + 1
-        self.head = PatchTrunk(cin_e, self.nsc, 1 + T + T + 1 + T, ch, nblk, hidden)
+        if self.head_mode == 'scalar':
+            self.head = ScalarHead(self.nsc, 1 + T + T + 1 + T, hidden=max(64, hidden // 3))
+        else:
+            self.head = PatchTrunk(cin_e, self.nsc, 1 + T + T + 1 + T, ch, nblk, hidden)
         if self.refine:
             self.rhead = PatchTrunk(cin_e, 2*T + 2 + 1 + 3 + 1 + 1, 3, ch, max(2, nblk//2), hidden//2)
 
@@ -233,6 +264,71 @@ class JointLearnedNet(nn.Module):
         return torch.stack(out)
 
     @torch.no_grad()
+    def _pos_gn_refine(self, jf, yv, bl, poly0, Wt, b, x, y, z, sx, sy, sz, I_cur, angle, shape, iters=1):
+        """Damped block-diagonal per-emitter 3x3 Gauss-Newton refinement of (x, y, z) across all T frames
+        using V1Net's Gaussian prior and exact analytic PSFTemplate.call_with_grad derivatives."""
+        Bn, Tf, H, W = shape
+        n = len(b)
+        if n == 0 or iters <= 0:
+            g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle, (H, W))
+            return x, y, z, g, cx, cy
+        xr, yr, zr = x.float().clone(), y.float().clone(), z.float().clone()
+        x0, y0, z0 = x.float(), y.float(), z.float()
+        # Prior precision diagonal (clamp tiny sigmas for numerical stability)
+        px0 = 1.0 / sx.float().clamp(min=0.05).square()
+        py0 = 1.0 / sy.float().clamp(min=0.05).square()
+        pz0 = 1.0 / sz.float().clamp(min=0.02).square()
+        P = jf.tmpl.P
+        o_px = torch.arange(P, device=yv.device) - P // 2
+        I_pos = I_cur.float().clamp(min=0.0)
+        z_lo, z_hi = jf.tmpl.zr
+        y_img = yv.reshape(Bn, Tf, H, W)
+        bg_img = (bl + poly0).reshape(Bn, Tf, H, W)
+        W_img = Wt.reshape(Bn, Tf, H, W)
+        for _ in range(iters):
+            cx, cy, off = PI.patch_centres(xr, yr, H, W)
+            g, gx, gy, gz = jf.tmpl.call_with_grad(off, zr, angle)
+            if g.dim() == 3:
+                g = g[:, None]; gx = gx[:, None]; gy = gy[:, None]; gz = gz[:, None]
+            # Build full-frame model from current stamps + I_pos
+            mu = bg_img.clone()
+            py = cy[:, None] + o_px[None]; px = cx[:, None] + o_px[None]
+            vy = (py >= 0) & (py < H); vx = (px >= 0) & (px < W)
+            valid = vy[:, :, None] & vx[:, None, :]
+            jj, sy_i, sx_i = torch.nonzero(valid, as_tuple=True)
+            py_v = py[jj, sy_i]; px_v = px[jj, sx_i]; bj = b[jj]
+            g_exp = g.expand(n, Tf, P, P)
+            contrib = I_pos[jj] * g_exp[jj, :, sy_i, sx_i]             # [nnz, Tf]
+            flat_idx = bj * (H * W) + py_v * W + px_v
+            mu_flat = mu.permute(0, 2, 3, 1).reshape(Bn * H * W, Tf)
+            mu_flat.index_add_(0, flat_idx, contrib)
+            res = y_img - mu                                            # [Bn, Tf, H, W]
+            # Extract W and res patches [n, Tf, P, P]
+            W_p = extract_patches(W_img, b, cy, cx, P) * valid[:, None].float()
+            r_p = extract_patches(res, b, cy, cx, P)
+            # Stack J = [gx, gy, gz, g] -> [n, 4, Tf, P, P]: jointly fits (dx, dy, dz, dlogI) so brightness-defocus coupling is exact!
+            dg = torch.stack([gx, gy, gz, g], 1).expand(n, 4, Tf, P, P)
+            IW = I_pos[:, None, :, None, None] * W_p[:, None]           # [n, 1, Tf, P, P]
+            grad = (dg * IW * r_p[:, None]).sum((2, 3, 4))              # [n, 4]
+            # Prior gradient on (x, y, z)
+            grad[:, 0] -= px0 * (xr - x0)
+            grad[:, 1] -= py0 * (yr - y0)
+            grad[:, 2] -= pz0 * (zr - z0)
+            I2W = (I_pos.square()[:, :, None, None] * W_p)              # [n, Tf, P, P]
+            Hmat = torch.einsum('nktpq,nltpq,ntpq->nkl', dg, dg, I2W)
+            Hmat[:, 0, 0] += px0; Hmat[:, 1, 1] += py0; Hmat[:, 2, 2] += pz0
+            dH = Hmat.diagonal(dim1=-2, dim2=-1).clamp(min=1e-6)
+            Hmat = Hmat + torch.diag_embed(0.05 * dH + 1e-4)
+            step = torch.nan_to_num(torch.linalg.solve_ex(Hmat, grad[..., None])[0][..., 0])
+            dxyz = torch.maximum(torch.minimum(step[:, :3], self.pos_gn_max), -self.pos_gn_max)
+            xr = (xr + dxyz[:, 0]).clamp(0.0, W - 1.0)
+            yr = (yr + dxyz[:, 1]).clamp(0.0, H - 1.0)
+            zr = (zr + dxyz[:, 2]).clamp(z_lo, z_hi)
+            I_pos = I_pos * (1.0 + step[:, 3].clamp(-0.5, 0.5))[:, None]
+        g, cx, cy = JI.stamps(jf.tmpl, xr, yr, zr, angle, (H, W))
+        return xr, yr, zr, g, cx, cy
+
+    @torch.no_grad()
     def _position_response(self, jf, xyz, angle, b, cx, cy, shape, Ainv, Gw, residual, weights, u, slot):
         """Own dI/d(position estimate) for the local linear fit at fixed W, penalties and learned corrections.
 
@@ -284,7 +380,16 @@ class JointLearnedNet(nn.Module):
             I0 = o0['I']
         aI = self.a_inputs(frames, head, feat)
         rs = lambda v: v.reshape(Bn, Tf, H, W)
-        xw = torch.cat([aI, norm_photons(rs(model0)), rs(wres0), norm_photons(rs(b0))], 1)
+        if self.w_shared_sym:
+            # Strictly frame-symmetric inputs: blind to per-frame Poisson noise & SIM modulation
+            wres0_img = rs(wres0)
+            xw = torch.cat([norm_photons(frames.float().mean(1, keepdim=True)), aI[:, Tf:],
+                            norm_photons(rs(model0).mean(1, keepdim=True)),
+                            wres0_img.pow(2).mean(1, keepdim=True).sqrt(),
+                            wres0_img.mean(1, keepdim=True),
+                            norm_photons(rs(b0).mean(1, keepdim=True))], 1)
+        else:
+            xw = torch.cat([aI, norm_photons(rs(model0)), rs(wres0), norm_photons(rs(b0))], 1)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
             hw = self.wblk(F.gelu(self.wcin(xw)))
         wo = self.wout(hw.float())
@@ -294,11 +399,24 @@ class JointLearnedNet(nn.Module):
         wo = wo.reshape(Bn, self.nw + self.nq, HW)
         if self.bg_qmax > 0 and self.nq:
             wo = torch.cat([wo[:, :self.nw], self.bg_qmax*torch.tanh(wo[:, self.nw:]/self.bg_qmax)], 1)
-        mr = wo[:, :self.nw]
-        if self.logw_center:
-            mr = mr - mr.mean(-1, keepdim=True)
-        m = (self.logw_clamp*torch.tanh(mr/self.logw_clamp) if self.logw_soft else mr.clamp(-self.logw_clamp, self.logw_clamp)).expand(Bn, Tf, HW)
-        Wt = torch.exp(m)/(mu0.clamp(min=eps) + rn2v)
+        var_extra = None
+        if self.weight_mode == 'var_extra':
+            var_extra = F.softplus(wo[:, :self.nw]).square().expand(Bn, Tf, HW)
+            V0 = mu0.clamp(min=eps) + rn2v + var_extra
+            if self.huber_tau > 0:
+                # Frame-symmetric Huber weight on window-mean excess residual (protects against OOD persistent outliers)
+                rmean = ((yv - mu0) / V0.detach().sqrt()).mean(1, keepdim=True).abs()
+                whub = torch.where(rmean > self.huber_tau, self.huber_tau / rmean.clamp(min=1e-6), torch.ones_like(rmean))
+                Wt = whub / V0
+            else:
+                Wt = 1.0 / V0
+            m = -torch.log1p(var_extra / (mu0.clamp(min=eps) + rn2v))
+        else:
+            mr = wo[:, :self.nw]
+            if self.logw_center:
+                mr = mr - mr.mean(-1, keepdim=True)
+            m = (self.logw_clamp*torch.tanh(mr/self.logw_clamp) if self.logw_soft else mr.clamp(-self.logw_clamp, self.logw_clamp)).expand(Bn, Tf, HW)
+            Wt = torch.exp(m)/(mu0.clamp(min=eps) + rn2v)
         if not self.learn_bg:
             bl = b0
         elif self.bg_frames == 'per_frame':
@@ -309,6 +427,11 @@ class JointLearnedNet(nn.Module):
                 bl = (bA + wo[:, self.nw:]*(bA.clamp(min=0) + 1).sqrt())*f[:, :, None]
             else:      # A's per-frame maps: one correction map shared by the frames
                 bl = b0 + wo[:, self.nw:]*(b0.clamp(min=0) + 1).sqrt()
+        # ---- optional damped Gauss-Newton (x, y, z) template refinement (Scheme A)
+        if self.pos_gn_iters > 0 and n:
+            x, y, z, g, cx, cy = self._pos_gn_refine(jf, yv, bl.detach(), poly0, Wt.detach(), b, x, y, z,
+                                                     det['sx'], det['sy'], det['sz'], I0, angle, (Bn, Tf, H, W),
+                                                     iters=self.pos_gn_iters)
         # ---- optional position refinement (first-order template update, bounded step)
         xyz = torch.stack([x, y, z], 1)
         if self.refine and n:
@@ -358,7 +481,7 @@ class JointLearnedNet(nn.Module):
         with torch.no_grad():
             ud = u.detach()
             mu1 = bl.detach() + torch.einsum('btj,btjq->btq', ud, Gf.detach())
-            V = mu1.clamp(min=eps) + rn2v
+            V = mu1.clamp(min=eps) + rn2v + (var_extra.detach() if var_extra is not None else 0.0)
             Ainv = torch.cholesky_inverse(Lf.detach())
             Wd = Wt.detach()
             Mm = torch.einsum('btiq,btjq->btij', Gf.detach()*(Wd*Wd*V)[:, :, None], Gf.detach())
@@ -376,7 +499,6 @@ class JointLearnedNet(nn.Module):
             bg_t = fitted_bg[b, :, pix]
         # ---- per-emitter head
         if n:
-            pin, valid = self._patch_inputs(aI, rs(model1), rs(wres1)/2, g.detach(), b, cx, cy, I1.detach())
             wr = extract_patches(rs(wres1), b, cy, cx, self.P)[:, :, self.P//2 - 2:self.P//2 + 3, self.P//2 - 2:self.P//2 + 3]
             chi2 = (wr**2).mean((2, 3))
             Id = I1.detach()
@@ -386,10 +508,14 @@ class JointLearnedNet(nn.Module):
                             norm_photons(det['N'].float())[:, None], norm_photons(Id.sum(1))[:, None]], 1)
             if self.position_cov:
                 sc = torch.cat((sc, correlations(det['cov_xyz'])), 1)
-            q = self.head(pin, sc, self.bf16)
+            if self.head_mode == 'scalar':
+                q = self.head(sc)
+            else:
+                pin, valid = self._patch_inputs(aI, rs(model1), rs(wres1)/2, g.detach(), b, cx, cy, I1.detach())
+                q = self.head(pin, sc, self.bf16)
         else:
             q = torch.zeros(0, 1 + 3*Tn + 1, device=dev)
-        s = torch.tanh(q[:, 0])
+        s = torch.tanh(q[:, 0]) if self.scale_free else torch.zeros_like(q[:, 0])
         scale = torch.exp(s)
         I = scale[:, None]*I1
         csc = var.mean(1).sqrt().clamp(min=1.)
@@ -418,6 +544,8 @@ class JointLearnedNet(nn.Module):
             response = scale.detach()[:, None, None] * response
             marginal, conditional, coupling = propagate_position(L, response, det['cov_xyz'])
             out.update(C=coupling, L_cond=conditional, L=marginal, sig=marginal.norm(dim=-1))
+        if var_extra is not None:
+            out['var_extra'] = var_extra[:, :1].reshape(Bn, 1, H, W)
         if extra:
             out.update(Wt=Wt.detach(), fitted_bg=rs(fitted_bg), mu=mu1, V=V, N=N, slot=slot)
         return out

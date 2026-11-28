@@ -66,7 +66,7 @@ def _interp_eps(eps_knots, kf, f):
     return np.stack([eps_knots[a, i0] * (1 - w) + eps_knots[a, i0 + 1] * w for a in (0, 1)])
 
 
-def select(R, nn_min=3.0, min_phot=300.0, link_r=1.0):
+def select(R, nn_min=3.0, min_phot=300.0, link_r=1.0, allow_neg_trough=False):
     """clean emitter-windows from pass-1 rows R (all detections, flag out). Returns dict of arrays."""
     ws = R['wstart'].astype(np.int64); x, y = R['x'].astype(np.float64), R['y'].astype(np.float64)
     out = R['out'].astype(bool)
@@ -87,7 +87,16 @@ def select(R, nn_min=3.0, min_phot=300.0, link_r=1.0):
     on = np.isfinite(dm) & np.isfinite(dp)
     jm = np.where(on, jm, 0); jp = np.where(on, jp, 0)
     I = R['I'][io].astype(np.float64)
-    ok = on & (I > 0).all(1) & (R['phot'][io] >= min_phot)
+    if allow_neg_trough:
+        # Unbiased for unconstrained intensities that may fluctuate negative at dark SIM troughs:
+        # require each angle's 3-frame sum > 0 instead of truncating individual trough frames > 0.
+        st_ = (ws[io][:, None] + np.arange(T)[None]) % 6
+        a0_pos = np.where(st_ < 3, I, 0.0).sum(1) > 0
+        a1_pos = np.where(st_ >= 3, I, 0.0).sum(1) > 0
+        pos_ok = a0_pos & a1_pos
+    else:
+        pos_ok = (I > 0).all(1)
+    ok = on & pos_ok & (R['phot'][io] >= min_phot)
     xm = np.where(on, (x[io] + x[jm] + x[jp]) / 3, x[io]); ym = np.where(on, (y[io] + y[jm] + y[jp]) / 3, y[io])
     s_r = 0.5 * (R['sx'][io] + R['sy'][io]).astype(np.float64)
     s_m = np.where(on, s_r / math.sqrt(3), s_r)
@@ -397,7 +406,7 @@ def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOO
     return relmap, info
 
 
-def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0):
+def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0, allow_neg_trough=False):
     """full estimation from pass-1 rows R (dict of concatenated arrays), steps 1-5 (incl. the per-orientation intensity map
     P['relmap'], estimate_relmap; always on since 2026-11-19). Returns (pattern dict, info) (+ the indices into R of the clean
     emitter-windows with clean_rows).
@@ -406,7 +415,7 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     are multiplied by it. 1 = model photons (detector / emitter models); a V1NetI model gives detected photons (photoelectrons in the
     image), ~0.7 x the model photons at the paper heights (processing/v1net_front.V1_PHOT_RATIO). min_phot is applied as given (the
     caller scales it)."""
-    D = select(R, nn_min=nn_min, min_phot=min_phot)
+    D = select(R, nn_min=nn_min, min_phot=min_phot, allow_neg_trough=allow_neg_trough)
     verbose(f'pattern estimation: {len(D["w"])} localizations, on-through {D["on"].sum()}, clean (nn >= {nn_min}, '
             f'>= {min_phot:.0f} ph) {D["clean"].sum()}')
     K, kinfo = estimate_k(D, shape, verbose=verbose)

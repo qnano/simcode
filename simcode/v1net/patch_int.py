@@ -235,6 +235,43 @@ class PSFTemplate:
         c, h = self.R//2, self.P//2
         return g[:, c - h:c + h + 1, c - h:c + h + 1].contiguous()
 
+    def render_grad(self, psf, pos, chunk=4096):
+        """Analytic PSF and (dx, dy, dz) derivatives in detected-photon units (quotient rule on the R x R sum), cropped to P x P."""
+        vs, gxs, gys, gzs = [], [], [], []
+        for i in range(0, len(pos), chunk):
+            v, gx, gy, gz = psf.render(pos[i:i + chunk], grad=True)
+            v, gx, gy, gz = v.float(), gx.float(), gy.float(), gz.float()
+            sv = v.sum((1, 2), keepdim=True).clamp(min=1e-12)
+            vn = v / sv
+            # Quotient rule: d(v/S)/dk = (dv/dk - (v/S) * dS/dk) / S
+            gxn = (gx - vn * gx.sum((1, 2), keepdim=True)) / sv
+            gyn = (gy - vn * gy.sum((1, 2), keepdim=True)) / sv
+            gzn = (gz - vn * gz.sum((1, 2), keepdim=True)) / sv
+            c, h = self.R//2, self.P//2
+            sl = slice(c - h, c + h + 1)
+            vs.append(vn[:, sl, sl]); gxs.append(gxn[:, sl, sl]); gys.append(gyn[:, sl, sl]); gzs.append(gzn[:, sl, sl])
+        return (torch.cat(vs).contiguous(), torch.cat(gxs).contiguous(),
+                torch.cat(gys).contiguous(), torch.cat(gzs).contiguous())
+
+    @torch.no_grad()
+    def call_with_grad(self, off, z, angle=None):
+        """-> (g, gx, gy, gz), each [n, P, P] (mean) or [n, T, P, P] (per_angle)."""
+        pos = torch.cat([off.float(), z.float().clamp(*self.zr)[:, None]], 1)
+        if self.mode == 'mean':
+            if len(pos) == 0:
+                z0 = torch.zeros(0, self.P, self.P, device=pos.device)
+                return z0, z0, z0, z0
+            return self.render_grad(self.psf, pos)
+        if angle is None:
+            raise ValueError("psf_template 'per_angle' needs the pattern angle of every frame (angle [n, T])")
+        if len(pos) == 0:
+            z0 = torch.zeros(0, angle.shape[1], self.P, self.P, device=pos.device)
+            return z0, z0, z0, z0
+        outs = [self.render_grad(pf, pos) for pf in self.psf_angle]
+        idx = torch.arange(len(pos), device=pos.device)[:, None]
+        ang = angle.long().clamp(0, 1)
+        return tuple(torch.stack([outs[0][k], outs[1][k]], 1)[idx, ang] for k in range(4))
+
     @torch.no_grad()
     def __call__(self, off, z, angle=None):
         pos = torch.cat([off.float(), z.float().clamp(*self.zr)[:, None]], 1)

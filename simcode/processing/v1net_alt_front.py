@@ -154,6 +154,10 @@ class V1AltFront(V1Front):
             self.p_joint = float(C.get('p_joint', M['p_joint'])); self.jsolve_mode = C.get('solve', 'soft')
             self.JL = JL
         self.stats = dict(n_unconverged=0, n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
+        # Avoid running the identical base detection network twice per batch when pass2 is off.
+        if not self.pass2 and self.A.present_base_modules() == self.net.present_base_modules() and type(self.A) is type(self.net):
+            self._cache_a_maps = True
+            self._cache_a_shared = self.mode in ('pint', 'jfit_pint') and self.B.nsh > 0
 
     # ------------------------------------------------------------------------------------------------ read-outs
     def _illum(self, frames, ctx):
@@ -249,8 +253,12 @@ class V1AltFront(V1Front):
     def intensities(self, frames, d, d_raw, ctx):
         PI = self.PI
         shared = self.mode in ('pint', 'jfit_pint') and self.B.nsh > 0
-        out, head, feat, *sh = PI.a_maps(self.A, frames, shared=shared)
-        self._sh = sh[0] if shared else None     # A's shared per-frame features (shared_proj B)
+        cached = ctx.pop('_a_maps', None) if isinstance(ctx, dict) else None
+        if cached is not None:
+            out, head, feat, self._sh = cached
+        else:
+            out, head, feat, *sh = PI.a_maps(self.A, frames, shared=shared)
+            self._sh = sh[0] if shared else None     # A's shared per-frame features (shared_proj B)
         if not self.pass2 and self.stats['n_checked'] < 4:          # A's detections = the V1NetI's rows (same rule, p_min)
             rA = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
             if len(rA['b']) != len(d['b']) or float((rA['x'] - d['x']).abs().max()) > 1e-3:
