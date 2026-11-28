@@ -253,3 +253,33 @@ def test_logw_clamp(jf):
             C.wout.weight.normal_(0, 3.0); C.wout.bias.normal_(0, 3.0)
         o = C(fr, head, feat, bgA, det, jf, rn2=1.0)
         assert float(o['logw'].abs().max()) == pytest.approx(c)
+
+
+def test_logw_soft_center_and_bg_qmax(jf):
+    """logw_soft: m = c tanh(raw / c) (|m| < c, gradient beyond the bound); logw_center: a common offset of the raw log-weight map does not
+    change the solve; bg_qmax: |q| <= qmax; all off (default) = the hard clamp, bit for bit."""
+    fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)
+    bt0 = BG[None, :, None, None].expand(1, 6, H, W).clone()
+    C0 = net(logw_clamp=1.5); randomise_weights(C0, bg=True)
+    C1 = net(logw_clamp=1.5, logw_soft=False, logw_center=False, bg_qmax=0.0); randomise_weights(C1, bg=True)
+    o0, o1 = C0(fr, head, feat, bgA, det, jf, rn2=1.0, bg_t0=bt0), C1(fr, head, feat, bgA, det, jf, rn2=1.0, bg_t0=bt0)
+    assert torch.equal(o0['I'], o1['I']) and torch.equal(o0['logw'], o1['logw'])
+    C = net(learn_bg=False, logw_clamp=1.5, logw_soft=True)
+    with torch.no_grad():
+        C.wout.weight.zero_(); C.wout.bias.fill_(-5.0)          # raw output far below the bound everywhere
+    o = C(fr, head, feat, bgA, det, jf, rn2=1.0)
+    assert float(o['logw'].max()) < 1.5 and float(o['logw'].min()) > -1.5
+    o['logw'].sum().backward()
+    assert C.wout.bias.grad.abs().sum() > 0                    # the hard clamp would give zero here
+    Cc = net(learn_bg=False, logw_clamp=1.5, logw_soft=True, logw_center=True); randomise_weights(Cc)
+    oa = Cc(fr, head, feat, bgA, det, jf, rn2=1.0)
+    with torch.no_grad():
+        Cc.wout.bias += 2.0
+    ob = Cc(fr, head, feat, bgA, det, jf, rn2=1.0)
+    torch.testing.assert_close(oa['I_solve'], ob['I_solve'])
+    Cq = net(bg_qmax=0.3)
+    with torch.no_grad():
+        Cq.wout.weight.normal_(0, 3.0); Cq.wout.bias.normal_(0, 3.0)
+    oq = Cq(fr, head, feat, bgA, det, jf, rn2=1.0, bg_t0=bt0)
+    q = (oq['bgmap'] - bt0)/(bt0 + 1).sqrt()
+    assert float(q.abs().max()) <= 0.3 + 1e-6

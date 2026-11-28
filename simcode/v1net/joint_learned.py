@@ -20,6 +20,10 @@ the emitters of a window; C estimates their per-frame intensities I_{j,t} JOINTL
     bg_frames 'per_frame' (default): bg_t = b0_t + q_t sqrt(b0_t + 1), a learned per-pixel, per-frame map; 'shared': one correction
     of A's window bg map split by f_t, bg_t = (bg_A + q sqrt(bg_A + 1)) f_t. bg_coarse > 1 (default 1 = off): q averaged on cells of
     bg_coarse px, interpolated bilinearly.
+    bg_qmax > 0 (default 0 = off): soft bound of the correction, q = bg_qmax tanh(q_raw / bg_qmax). logw_soft (default False): the
+    log-weights bounded by logw_clamp tanh(raw / logw_clamp) instead of the hard clamp (which has no gradient beyond the bound);
+    logw_center (default False): the raw log-weight map minus its pixel mean per window and map before the bound (a common per-frame
+    offset is irrelevant to the per-frame WLS).
     Modulation: the NLL alone rewards shrinking the per-frame intensities towards the window mean (data-dependent weights / bg maps
     and the scale correction can implement it: fraction slope 0.96 -> 0.75 within 1000 steps, with per-frame maps and also with
     shared maps + coarse bg); the w_slope loss term (below) holds the fraction slope at 1.
@@ -129,7 +133,7 @@ class JointLearnedNet(nn.Module):
     def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
                  bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False,
-                 learn_bg=True, logw_clamp=4.0):
+                 learn_bg=True, logw_clamp=4.0, logw_soft=False, logw_center=False, bg_qmax=0.0):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
@@ -159,6 +163,14 @@ class JointLearnedNet(nn.Module):
         # variance); default 4 = the original range
         self.logw_clamp = float(logw_clamp)
         self.nq = (T if bg_frames == 'per_frame' else 1) if self.learn_bg else 0
+        # logw_soft / logw_center (2026-11-28): the hard clamp of the log-weights has zero gradient beyond the bound; a common per-frame offset
+        # of m is irrelevant to the per-frame WLS (a null direction), so the raw output can drift below -logw_clamp everywhere and the weights
+        # are then frozen at uniform Poisson weights (the m25 / m1809 final runs). logw_soft: m = c tanh(raw / c) (c = logw_clamp, keeps the
+        # gradient); logw_center: the raw output minus its per-(window, map) pixel mean before the bound (removes the null direction).
+        self.logw_soft, self.logw_center = bool(logw_soft), bool(logw_center)
+        # bg_qmax (2026-11-28, 0 = off): soft bound of the learned bg correction q (bg = b0 + q sqrt(b0 + 1)): q = qmax tanh(q_raw / qmax)
+        self.bg_qmax = float(bg_qmax)
+        if self.bg_qmax < 0: raise ValueError('bg_qmax must be >= 0')
         self.wout = nn.Conv2d(wch, self.nw + self.nq, 1)
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
         # per-emitter head: patches of the A maps + model of the others + weighted residual + g, dx, dy, valid
@@ -280,7 +292,12 @@ class JointLearnedNet(nn.Module):
             qc = F.adaptive_avg_pool2d(wo[:, self.nw:], (max(1, round(H/self.bg_coarse)), max(1, round(W/self.bg_coarse))))
             wo = torch.cat([wo[:, :self.nw], F.interpolate(qc, size=(H, W), mode='bilinear', align_corners=False)], 1)
         wo = wo.reshape(Bn, self.nw + self.nq, HW)
-        m = wo[:, :self.nw].clamp(-self.logw_clamp, self.logw_clamp).expand(Bn, Tf, HW)
+        if self.bg_qmax > 0 and self.nq:
+            wo = torch.cat([wo[:, :self.nw], self.bg_qmax*torch.tanh(wo[:, self.nw:]/self.bg_qmax)], 1)
+        mr = wo[:, :self.nw]
+        if self.logw_center:
+            mr = mr - mr.mean(-1, keepdim=True)
+        m = (self.logw_clamp*torch.tanh(mr/self.logw_clamp) if self.logw_soft else mr.clamp(-self.logw_clamp, self.logw_clamp)).expand(Bn, Tf, HW)
         Wt = torch.exp(m)/(mu0.clamp(min=eps) + rn2v)
         if not self.learn_bg:
             bl = b0
