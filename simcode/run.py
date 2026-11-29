@@ -1,50 +1,44 @@
 """
 SIMCODE v2 on a DMD-SIMFLUX DNA-PAINT movie, production settings.
 
-  python -m simcode.run --movie <movie.tif> --calib <in-situ calib.json> --model m1809 --out <dir>
-  python -m simcode.run --dataset 1809_2 --data-root /mnt/data/dmdsf/bn_dnapaint --out <dir>
-                                                    (a paper dataset: movie under --data-root, calibration, model)
+  python -m simcode.run --movie <movie.tif> --calib <in-situ calib.json> --model <model folder> --out <dir>
+  python -m simcode.run --dataset 1809_2 --data-root /mnt/data/dmdsf/bn_dnapaint --model <model folder> --out <dir>
+                                                    (a paper dataset: movie under --data-root, calibration, crop)
 
 Stages (each skipped if its outputs exist, unless --redo):
-  1  pass 1      detector + head on every 6-frame window (start every 3 frames): network per-frame intensities
-                 with covariance, bg, pattern-free position prior; candidates with detector p >= 0.3 are stored
-                 (simcode/processing/common.CAND_PMIN)
+  1  pass 1      the detection network on every 6-frame window (start every 3 frames), the merge detection rule, and the joint
+                 intensity solve at its detections: per-frame intensities with covariance, bg, pattern-free position prior;
+                 candidates with p >= 0.3 are stored (simcode/processing/common.CAND_PMIN; processing/v1net_alt_front.py)
   2  pattern     illumination pattern (k, per-step phase / depth / relative intensity, per-angle phase drift, the
                  per-orientation intensity map over the field of view) estimated from the pass-1 network intensities, and the
                  dataset's brightness noise c (the solve's relative per-frame intensity scatter) from the same clean
                  emitter-windows
   3  solve       explicit intensity-domain pattern solve of the pass-1 rows (posterior over the fringe starts and the
-                 non-kinetic / kinetic models, posterior sd) with the model's solve calibration (cal_sim: prior_off from
-                 simulated gate scenes) and the estimated c
-  4  pass 2      pattern-aware pass-2 detector + emitter network fed the estimated pattern, then the same solve
+                 non-kinetic / kinetic models, posterior sd) with the model's solve calibration and the estimated c
+                 (processing/pattern_solve.py)
+  4  pass 2      the 'pass 2' files (table tag est2) = the pass-1 solve (the final design has no second network pass)
   5  tables      the four localization tables (simcode/table.py; the torch_psf Dataset format): locs_p1_net, locs_p1_solve,
-                 locs_p2_net, locs_p2_solve (THE RESULT: the pass-2 pattern solve's position and posterior sd); summary.json. The
+                 locs_p2_net, locs_p2_solve (THE RESULT: the pattern solve's position and posterior sd); summary.json. The
                  paper's selection (max(sx, sy) <= 12 nm on the rows with p >= 0.63 inside the crop) is applied when a table
                  is loaded: simcode.dataset.Dataset.select.
 Output region: --crop x0,y0,size (px); default the whole frame (square sensors; else the largest top-left square). The
 paper datasets (--dataset) carry their crop in models.json '_production'.
-Networks and calibrations come from the model (--model, required): a name of simcode/models.json (m1809, m25, g13;
-file names relative to the repository's models folder, simcode/config.py), or the path of a model folder with a model.json (as written
-by the automatic pipeline's training stage / simcode.pipeline.training.export_model). There are no single-file overrides: a model
-with other files is a model folder. --dataset <name> takes movie, calibration and model of a paper dataset from the
-'_production' entry of models.json (what the paper tables are made with); its movie path is relative to the folder given
-with --data-root (the root of the DMD-SIMFLUX DNA-PAINT data).
-A V1NetI model (simcode/v1net, the preprint-v1 network: DECODE-like GMM localization + per-frame intensities; stage 2 of simcode.v1net.train6)
-is a model folder whose model.json entry has {"v1net": "v1net.pt", "v1net_json": "v1net.json" (default: next to the weights), "v1net_rule": optional
-detection rule of pass 1 (simcode.v1net.decode_rules: a name -- "merge" (default, offset-aware merging), "merge_soft", "merge2", "v1" (the previous
-raw_th + 3 x 3 aggregation rule), "decode" -- or {"rule": name, kwargs...}), "cal_sim": optional
-solve calibration (default v1net.infer.DEFAULT_CAL, written to <out>/cal_v1net.json), "v1net_sigma_scale": optional json of per-photon-bin
-sigma factors (simcode/v1net/sigma_scale.py)}; the active readout metadata sets the photon convention: pass 1 = the network on every 6-frame window
-(processing/v1net_front.py: N_i -> I, sigma N_i -> L, position prior x, y, sx, sy), then the same pattern estimation and explicit
-pattern solve as for the other models; pass 2 (model.json "v1net_pass2": weights of a stage-3 V1NetP2, "v1net_pass2_json", optional "cal_sim_pass2"): the
-intensity network with the estimated pattern's illumination maps as extra input (same detections and positions, new N_i and sigmas), then the
-same solve; without it the 'pass 2' tables (locs_p2_*, incl. the result table locs_p2_solve) are the pass-1 solve (p1_index = the row itself). python -m simcode.pipeline: process.model = such a folder.
+Networks and calibrations come from the model (--model, required): the path of a model folder with a model.json (or a name of
+simcode/models.json, file names relative to the repository's models folder, simcode/config.py). The model.json entry of a
+detection-network model: {"v1net": the detection network's weights (v1net.pt; train6 stage base, recalibrated by bn_recal),
+"v1net_json": its v1net.json (default: next to the weights), "v1net_int": the read-out json (int.json, mode "jsolve": the joint
+intensity solve jsolve.pt / jsolve.json of simcode.v1net.train_jlearn, solve "soft", allow_neg_trough), "v1net_sigma_scale": the
+per-photon-bin sigma factors (simcode/v1net/sigma_scale.py), "cal_sim": optional solve calibration (default v1net.infer.DEFAULT_CAL,
+written to <out>/cal_v1net.json)}. There are no single-file overrides: a model with other files is another model folder.
+--dataset <name> takes movie, calibration and crop of a paper dataset from the '_production' entry of models.json; its movie path is
+relative to the folder given with --data-root (the root of the DMD-SIMFLUX DNA-PAINT data). python -m simcode.pipeline: process.model
+= such a folder.
 Run record: <out>/run_config.json (+ run_config.yaml), written at the start (status 'running') and completed at the end
 ('done'): the fully resolved settings, sha256 of the movie / calibration / every model file, code commit, environment,
 pattern and selection outcome (simcode/util/runconfig.py; README "Run record").
   python -m simcode.run --config <run_config.json> --out <new dir>     re-run with exactly the settings of a record
-Code path: queued batching, the exact fast solve, torch.compile of the solve's LM step and (--compile_emitter auto, 2026-11-20)
-of the emitter-network path when available.
+Code path: batched network windows (run_uncalibrated --v1net_batch), the exact fast solve, torch.compile of the solve's LM step when
+available.
 Set CUDA_VISIBLE_DEVICES to choose the GPU; several GPUs: the same command once per GPU with --claim 1
 (python -m simcode.io.launch --gpus 1,2 -- python -m simcode.run ... --claim 1): the chunks of pass 1 and pass 2 are
 shared between the copies, the stages in between run in one of them.
@@ -67,14 +61,14 @@ def build_parser():
                     '(movie, calibration, model files, crop, chunking, selection); arguments given after it override single settings; '
                     'a warning is printed for every input file, git commit or fixed value that differs from the record')
     ap.add_argument('--dataset', default='', help="a paper dataset (models.json '_production': " + ', '.join(PROD['datasets']) + '): '
-                    'sets --movie (under --data-root), --calib, --model')
+                    'sets --movie (under --data-root), --calib, --crop (and --model if the dataset names one)')
     ap.add_argument('--data-root', default='', help="with --dataset: the folder the dataset's movie path is relative to "
                     '(e.g. /mnt/data/dmdsf/bn_dnapaint)')
     ap.add_argument('--movie', default='', help='movie .tif (further parts movie_X1.tif ... are found automatically)')
     ap.add_argument('--calib', default='', help='in-situ PSF / camera calibration json (e.g. insitu/calib_1809_2_psf_v2.json)')
     ap.add_argument('--out', required=True)
-    ap.add_argument('--model', default='', help='the model (required, or from --dataset / --config): a name of simcode/models.json '
-                    '(m1809, m25, g13) or the path of a model folder with a model.json')
+    ap.add_argument('--model', default='', help='the model (required, or from --config): the path of a model folder with a model.json '
+                    '(a detection-network model: keys v1net, v1net_int, ...), or a name of simcode/models.json')
     ap.add_argument('--claim', type=int, default=0, help='1: several copies of this command share the chunks (one copy per GPU)')
     ap.add_argument('--min_free_gb', type=float, default=2.0, help='a chunk is not started with less free space on the output file system')
     ap.add_argument('--crop', default='', help='output region x0,y0,size (px); default: the whole frame (a --dataset: its crop)')
@@ -86,12 +80,6 @@ def build_parser():
     ap.add_argument('--intensity_map', type=int, default=1, choices=(0, 1), help='deprecated (2026-11-19): the pattern stage always '
                     'estimates the per-orientation intensity map over the field of view (processing/pattern_estimation.estimate_relmap); '
                     '0 is ignored with a warning')
-    ap.add_argument('--compile_emitter', default='auto', choices=('auto', 'on', 'off'),
-                    help='torch.compile of the emitter-network path (2026-11-20): auto = when torch.compile works here (Linux + '
-                    'Triton), else eager; off = the eager path of the runs before 2026-11-20 (same results up to bf16 round-off)')
-    ap.add_argument('--emitter_precision', default='bf16', choices=('bf16', 'fp16', 'tf32', 'fp32'),
-                    help='precision of the emitter-network trunk: bf16 autocast as trained (default); fp16 autocast, tf32 or '
-                    'fp32 are opt-in (fp32 / tf32: slower)')
     ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to the model photons the '
                     'pattern estimation constants were set in (run_uncalibrated --phot_scale): 0 = auto (1, or '
                     'processing/v1net_front.V1_PHOT_RATIO for detected photon labels); e.g. the measured detected / model photon ratio of a data set')
@@ -126,25 +114,21 @@ def resolve(ap, argv):
     a.v1net_int = N.get('v1net_int', '')
     a.v1net_det_pass2 = N.get('v1net_det_pass2', '')      # pass 2 with a pattern-aware detection network (2026-11-28; default off)
     a.cov_scale_fit = int(bool(N.get('pattern_cov_scale', False))) if a.cov_scale_fit == 'model' else int(a.cov_scale_fit)
-    if a.v1net:      # a V1NetI model (simcode/v1net): weights + v1net.json; no detector / emitter networks, one pass; cal_sim optional
-        a.detector = a.emitter = a.detector_pass2 = a.emitter_pass2 = ''; a.cal_pass2 = N.get('cal_sim_pass2', '')
-        return a, N, N.get('cal_sim') or ''
-    a.detector, a.emitter, a.detector_pass2, a.emitter_pass2 = N['detector'], N['emitter'], N['detector_pass2'], N['emitter_pass2']
-    a.cal_pass2 = N['cal_sim_pass2']
-    cal = N['cal_sim']
-    return a, N, cal
+    if not a.v1net:
+        ap.error(f'model {N["name"]!r} has no detection network (model.json key "v1net"); the first design\'s detector / emitter models '
+                 '(keys detector, emitter, ...) were removed (docs/DESIGN_HISTORY.md)')
+    a.cal_pass2 = N.get('cal_sim_pass2', '')
+    return a, N, N.get('cal_sim') or ''
 
 
 def settings_of(a, cal):
     """the fully resolved settings of a run (run_config.json 'settings'): every argument after the defaults, files as absolute paths"""
     r = config.resolve
     return dict(dataset=a.dataset, movie=os.path.abspath(os.path.expanduser(a.movie)), calib=r(a.calib), out=os.path.abspath(a.out), model=getattr(a, 'model_name', a.model),
-                detector=r(a.detector), emitter=r(a.emitter), cal=r(cal), detector_pass2=r(a.detector_pass2), emitter_pass2=r(a.emitter_pass2),
-                cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta), v1net_pass2=r(getattr(a, 'v1net_pass2', '')), v1net_pass2_meta=r(getattr(a, 'v1net_pass2_meta', '')),
+                cal=r(cal), cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta), v1net_pass2=r(getattr(a, 'v1net_pass2', '')), v1net_pass2_meta=r(getattr(a, 'v1net_pass2_meta', '')),
                 v1net_sigma_scale=r(getattr(a, 'v1net_sigma_scale', '')), v1net_int=r(getattr(a, 'v1net_int', '')),
                 **({'v1net_det_pass2': r(a.v1net_det_pass2)} if getattr(a, 'v1net_det_pass2', '') else {}),
                 cov_scale_fit=a.cov_scale_fit, crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
-                compile_emitter=a.compile_emitter, emitter_precision=a.emitter_precision,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
 
 
@@ -161,8 +145,8 @@ def fixed_values():
                 intensity_map='estimated by the pattern stage, used by every solve (pattern_estimation.estimate_relmap; pattern_est.pt relmap)',
                 kinetic_model=f'posterior average of the non-kinetic and kinetic fits for every row, BIC penalty {SV.KIN_PENALTY:.3f} = 2 ln 6 (solve.model_average)',
                 brightness_noise_rows=PE.BN_NMAX,
-                code_path='fast (queued batching, exact fast solve)', compile=RU.COMPILE,
-                margin=d['margin'], nn_min=d['nn_min'], min_phot=d['min_phot'], det_batch=d['det_batch'], emitter_batch=d['emitter_batch'],
+                code_path='fast solve', compile=RU.COMPILE,
+                margin=d['margin'], nn_min=d['nn_min'], min_phot=d['min_phot'], v1net_batch=d['v1net_batch'],
                 solve_batch=d['solve_batch'], pattern_pitch_search_px=list(PE.estimate_k.__defaults__[0]),
                 crop_default='the whole frame (square sensors)',
                 tables={k: f'{v} (tag {SP.TABLES[k][0]}, {SP.TABLES[k][1]})' for k, v in SP.TABLE_DOC.items()}, default_table=SP.DEFAULT_TABLE,
@@ -238,16 +222,14 @@ def main(argv=None):
         from simcode.v1net.infer import DEFAULT_CAL
         cal = os.path.abspath(os.path.join(a.out, 'cal_v1net.json')); atomic_json(cal, DEFAULT_CAL, indent=1)
     S = settings_of(a, cal); FX = fixed_values()
-    files = dict(detector=S['detector'], emitter=S['emitter'], cal=S['cal'], detector_pass2=S['detector_pass2'], emitter_pass2=S['emitter_pass2'],
-                 cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'], v1net_sigma_scale=S['v1net_sigma_scale'],
+    files = dict(cal=S['cal'], cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'], v1net_sigma_scale=S['v1net_sigma_scale'],
                  v1net_int=S['v1net_int'])
     if S.get('v1net_det_pass2'):
         from simcode.processing.run_uncalibrated import det_pass2_config
         D2 = det_pass2_config(S['v1net_det_pass2'])
         files.update(v1net_det_pass2=S['v1net_det_pass2'], det_pass2_v1net=D2['v1net'],
                      **({'det_pass2_sigma_scale': D2['sigma_scale']} if D2.get('sigma_scale') else {}))
-    if S['v1net']:
-        files.update(v1_files(S))
+    files.update(v1_files(S))
     rerun_of = None
     if REC is not None:
         warn = RC.verify(REC, fixed=FX)
@@ -270,8 +252,7 @@ def main(argv=None):
 def _stages(a, N, cal, Units, atomic_json):
     t00 = time.time(); ST = {}
     common = ['--movie', a.movie, '--calib', a.calib, '--out', a.out, '--chunk', str(a.chunk), '--redo', str(a.redo),
-              '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--detector', a.detector, '--emitter', a.emitter,
-              '--cal', cal, '--compile_emitter', a.compile_emitter, '--emitter_precision', a.emitter_precision]
+              '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--cal', cal]
     if a.v1net:
         common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else []) + (['--v1net_rule', a.v1net_rule] if getattr(a, 'v1net_rule', '') else [])
         common += (['--v1net_pass2', a.v1net_pass2] if a.v1net_pass2 else []) + (['--v1net_pass2_meta', a.v1net_pass2_meta] if a.v1net_pass2_meta else []) \
@@ -301,8 +282,7 @@ def _stages(a, N, cal, Units, atomic_json):
     ST['solve_s'] = time.time() - t0
     # 4: pass 2
     t0 = time.time()
-    _uncal(common + (['--stages', 'pass2'] if a.v1net else
-                     ['--detector_pass2', a.detector_pass2, '--emitter_pass2', a.emitter_pass2, '--cal_pass2', a.cal_pass2, '--stages', 'pass2']))
+    _uncal(common + ['--stages', 'pass2'])
     ST['pass2_s'] = time.time() - t0
     # 5: tables (with --claim 1 the tables are written by one of the copies; the others skip them)
     from simcode import table as SP
@@ -312,7 +292,7 @@ def _stages(a, N, cal, Units, atomic_json):
     from simcode.processing.common import CAND_PMIN
     from simcode.processing.run_uncalibrated import photon_scale
     summ = dict(movie=a.movie, calib=a.calib, model=N['name'], cal_pass1=cal, cal_pass2=a.cal_pass2, cand_pmin=CAND_PMIN,
-                photons=(f'pass-1 photon scale {photon_scale(a):g} relative to model photons' if a.v1net else 'model photons (PSF-model total)'),
+                photons=f'pass-1 photon scale {photon_scale(a):g} relative to model photons',
                 run_config='run_config.json (the complete, resolved settings of this run)')
     wrote = False
     for _ in Units(a.out, 'table', pattern=SP.DEFAULT_TABLE + '.hdf5', claim=a.claim, redo=not a.claim, title=False).todo(['']):

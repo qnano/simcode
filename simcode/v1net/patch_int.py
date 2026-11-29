@@ -525,7 +525,7 @@ def forward_subst(L, e):
 
 
 def nll_full(Ig, I, L):
-    """full-covariance Gaussian NLL of the per-frame intensities (simcode.emitter.model.nll_full, same constant term)."""
+    """full-covariance Gaussian NLL of the per-frame intensities (constant term -6 log sqrt(sum(Ig+) / 6 + 30))."""
     z = forward_subst(L, Ig - I)
     nll = (0.5*(z**2).sum(1) + torch.log(L.diagonal(dim1=1, dim2=2).abs().clamp(min=1e-6)).sum(1)
            - torch.log((Ig.clamp(min=0).sum(1)/6 + 30).sqrt())*6)
@@ -552,7 +552,7 @@ def prior_z(o, txy, xy):
 
 
 def nll_joint(Ig, I, L, C, zp):
-    """conditional part of the joint (x, y, I) NLL (= simcode.emitter.model.nll_joint): the intensity NLL given the standardised prior
+    """conditional part of the joint (x, y, I) NLL : the intensity NLL given the standardised prior
     error zp [n, 2]; the same constant term as nll_full -> per target [n], whitened residual [n, T]."""
     z = forward_subst(L, Ig - I - (C*zp[:, None, :]).sum(-1))
     nll = (0.5*(z**2).sum(1) + torch.log(L.diagonal(dim1=1, dim2=2).abs().clamp(min=1e-6)).sum(1)

@@ -69,9 +69,9 @@ class Sim6:
                               calib=[config.resolve(c) for c in str(a['calib']).split(',')], bnoise=parse_bnoise(a.get('bnoise', '')),
                               photon_scale=float(a.get('photon_scale', 1.)), bright_tail=not a.get('no_bright_tail', False))
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=1, no_illum=0,
-                            med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
+                            med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)),
                             pert_model=self.pert_model, bnoise=a.get('bnoise', ''), illum_mix=self.illum_mix)
-        L.gen = gen; L.source = sim_scene_source(e, gen, emitter=True)
+        L.gen = gen; L.source = sim_scene_source(e, gen)
         import torch
         torch.manual_seed(L.generator_seed)
 

@@ -1,14 +1,10 @@
 """
-3D position prior of the emitter network (EmitterNet, pass 1 and pass 2, 2026-11-14): layout, 2D checkpoints, the 3D NLL and the z conditioning
-of the solve. CPU / GPU, no model files needed except where marked. Run: python tests/test_z3d.py (or pytest tests)
-  - a 2D state dict loads with zero z rows (pad_out) and the 2D outputs do not depend on the z rows; a 3D one without the
-    joint-covariance rows loads with C = 0 and its outputs do not depend on the C rows
-  - nll_p (x, y) + nll_z (z | x, y) = the full 3D Gaussian NLL of prior_cov (up to the constant 1.5 log 2 pi)
+3D position prior and the z conditioning of the solve (solve/z_conditioning.py), and the z columns of the tables. CPU / GPU,
+no model files needed. Run: python tests/test_z3d.py (or pytest tests)
   - z_given_xy = generic Gaussian conditioning of the joint (x, y, z) prior on a measurement of x, y
   - z_target_px: (z_um - focus_um) / pixelsize_um
   - link_pass1: one-to-one pass-2 row <-> pass-1 candidate (same window, detector points within 1 px, iterated mutual NN)
-  - pass1_z_columns: the pass-2 z = the linked pass-1 prior (prior_off removed) conditioned on the pass-2 solved x, y; NaN
-    without a partner; build_table (est2) -> Dataset: NaN z rows load, select and render; earlier pass-2 files (no p1_row)
+  - build_table (est2) -> Dataset: NaN z rows load, select and render; earlier pass-2 files (no p1_row)
     give no z columns
 """
 import math, os, sys
@@ -18,67 +14,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEV = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
-def _head(p2=False):
-    from simcode.emitter.model import EmitterNet
-    torch.manual_seed(0)
-    h = EmitterNet(6, 32, P=21, bf16=False, illum=p2).to(DEV)
-    for prm in h.parameters():      # non-trivial weights everywhere (the zero-initialised layers included)
-        prm.data.normal_(0, 0.05)
-    return h.eval()
-
-
-def _inputs(n=7, p2=False):
-    g = torch.Generator(device='cpu').manual_seed(1)
-    pt = (20 + 5 * torch.rand(n, 6, 21, 21, generator=g)).to(DEV)
-    off = (torch.rand(n, 2, generator=g) - 0.5).to(DEV)
-    nb = torch.rand(n, 2, 21, 21, generator=g).to(DEV)
-    il = torch.rand(n, 12, 21, 21, generator=g).to(DEV) if p2 else None
-    return pt, off, nb, il
-
-
-def test_pad_out_and_layout():
-    from simcode.emitter.model import pad_out, is_3d, is_joint, EmitterNet
-    for p2 in (False, True):
-        h = _head(p2); pt, off, nb, il = _inputs(p2=p2)
-        sd = {k: v.clone() for k, v in h.state_dict().items()}
-        assert is_3d(sd)
-        nzc = EmitterNet.NZ + EmitterNet.NC
-        sd2 = dict(sd); sd2['out.weight'] = sd['out.weight'][:-nzc]; sd2['out.bias'] = sd['out.bias'][:-nzc]       # 2D layout
-        assert not is_3d(sd2)
-        sd3 = dict(sd); sd3['out.weight'] = sd['out.weight'][:-EmitterNet.NC]; sd3['out.bias'] = sd['out.bias'][:-EmitterNet.NC]   # 3D, no C
-        assert is_3d(sd3) and not is_joint(sd3) and is_joint(sd)
-        with torch.no_grad():
-            a = h(pt, None, off, None, nb, il)
-            h.load_state_dict(pad_out(sd2, h))
-            b = h(pt, None, off, None, nb, il)
-            h.load_state_dict(pad_out(sd3, h))
-            c = h(pt, None, off, None, nb, il)
-        for k in ('I', 'L', 'dxy', 'lsxy', 'bg', 'I_lin'):
-            assert torch.equal(a[k], b[k]), k          # the 2D outputs do not see the z / C rows
-        for k in ('I', 'L', 'dxy', 'lsxy', 'bg', 'I_lin', 'z', 'lsz', 'bz'):
-            assert torch.equal(a[k], c[k]), k          # the 3D outputs do not see the C rows
-        assert a['bg'].shape == (len(pt), 6)
-        assert torch.all(b['z'] == 0) and torch.all(b['bz'] == 0) and torch.allclose(b['lsz'], torch.full_like(b['lsz'], -1.25))
-        assert torch.all(b['C'] == 0) and torch.all(c['C'] == 0) and c['C'].shape == (len(pt), 6, 2)
-
-
-def test_nll_3d():
-    from simcode.emitter.model import nll_z, prior_cov
-    g = torch.Generator().manual_seed(2); n = 50
-    out = dict(x=torch.randn(n, generator=g), y=torch.randn(n, generator=g), z=torch.randn(n, generator=g),
-               lsxy=0.3 * torch.randn(n, 2, generator=g) - 1, lsz=0.3 * torch.randn(n, generator=g) - 0.5, bz=torch.randn(n, 2, generator=g))
-    t = torch.randn(n, 3, generator=g)
-    ls = out['lsxy']; ex = t[:, 0] - out['x']; ey = t[:, 1] - out['y']
-    nll_p = 0.5 * (ex / ls[:, 0].exp()) ** 2 + ls[:, 0] + 0.5 * (ey / ls[:, 1].exp()) ** 2 + ls[:, 1]
-    C = prior_cov(out).double()
-    mu = torch.stack([out['x'], out['y'], out['z']], 1).double()
-    ref = -torch.distributions.MultivariateNormal(mu, covariance_matrix=C).log_prob(t.double()) - 1.5 * math.log(2 * math.pi)
-    got = (nll_p + nll_z(out, t[:, 0], t[:, 1], t[:, 2])).double()
-    assert torch.allclose(got, ref, atol=1e-4), float((got - ref).abs().max())
+def prior_cov(out):
+    """3 x 3 covariance of a 3D position prior (x, y, z; px^2) [n,3,3] = L_p L_p^T: sx, sy, sz and the z-on-xy slopes bz"""
+    sx, sy, sz = out['lsxy'][:, 0].exp(), out['lsxy'][:, 1].exp(), out['lsz'].exp()
+    L = torch.zeros(len(sx), 3, 3, device=sx.device)
+    L[:, 0, 0] = sx; L[:, 1, 1] = sy; L[:, 2, 2] = sz
+    L[:, 2, 0] = out['bz'][:, 0] * sx; L[:, 2, 1] = out['bz'][:, 1] * sy
+    return L @ L.transpose(1, 2)
 
 
 def test_z_given_xy():
-    from simcode.emitter.model import prior_cov
     from simcode.solve.z_conditioning import z_given_xy
     g = torch.Generator().manual_seed(3); n = 40
     o = dict(x=torch.randn(n, generator=g), y=torch.randn(n, generator=g), z=torch.randn(n, generator=g),
@@ -126,29 +71,6 @@ def test_link_pass1():
     assert list(j) == [1, 0], j
     # other window / beyond 1 px: no partner
     assert list(link_pass1([0], [0.0], [0.0], [3, 0], [0.0, 1.0], [0.0, 0.0])) == [-1, -1]
-
-
-def test_pass1_z_columns():
-    import numpy as np
-    from simcode.solve.z_conditioning import pass1_z_columns, z_given_xy
-    rng = np.random.default_rng(2); n1 = 50
-    P1 = dict(wstart=np.repeat(np.arange(5) * 3, 10).astype(np.int64), x_det=rng.uniform(10, 60, n1), y_det=rng.uniform(10, 60, n1))
-    P1.update(x=P1['x_det'] + rng.normal(0, 0.1, n1), y=P1['y_det'] + rng.normal(0, 0.1, n1), z=rng.normal(-0.5, 0.3, n1),
-              sz=rng.uniform(0.1, 0.4, n1), bzx=rng.normal(0, 0.5, n1), bzy=rng.normal(0, 0.5, n1))
-    P1 = {k: np.asarray(v, np.float32) if k != 'wstart' else v for k, v in P1.items()}
-    sel = np.r_[3, 17, 25, 49]
-    ws = np.r_[P1['wstart'][sel], 99]; xd = np.r_[P1['x_det'][sel] + 0.1, 30.0]; yd = np.r_[P1['y_det'][sel] - 0.1, 30.0]
-    r = torch.tensor(np.c_[xd + 0.05, yd - 0.02], dtype=torch.float32); s = torch.full((5, 2), 0.1)
-    cal1 = dict(prior_off=[0.02, -0.01])
-    Z = pass1_z_columns(P1, cal1, ws, xd, yd, r, s)
-    assert list(Z['p1_row'].numpy()) == list(sel) + [-1]
-    o = dict(z=torch.tensor(P1['z'][sel]), lsz=torch.tensor(np.log(P1['sz'][sel])), bz=torch.tensor(np.c_[P1['bzx'][sel], P1['bzy'][sel]]))
-    r0 = torch.tensor(np.c_[P1['x'][sel] - 0.02, P1['y'][sel] + 0.01])
-    z, sz, cov = z_given_xy(o, r[:4], r0, s[:4])
-    assert torch.allclose(Z['z_hy0'][:4], z, atol=1e-5) and torch.allclose(Z['sz_cal'][:4], sz, atol=1e-6)
-    assert torch.allclose(Z['cov_xz'][:4], cov[:, 1]) and torch.allclose(Z['cov_yz'][:4], cov[:, 2])
-    assert torch.allclose(Z['z_prior'][:4], o['z'])
-    assert all(torch.isnan(Z[k][4]) for k in ('z_hy0', 'sz_cal', 'cov_xz', 'cov_yz', 'z_prior'))
 
 
 def _pass2_files(d, n, rng, p1_row=True):

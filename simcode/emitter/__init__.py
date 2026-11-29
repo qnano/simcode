@@ -1,1 +1,2 @@
-"""The emitter network of pass 1 and pass 2 (model.py: per-candidate intensities with covariance, bg, 3D position prior), its trainer (train.py) and the held-out set of the pass-1 trainer (heldout.py)."""
+"""The 4Pi emitter networks of the 4Pi baseline front (fourpi.py: FourPiEmitterNet v10 / FourPiPrior; processing/fourpi.py front 'v10'). The
+widefield emitter network of the first design was removed (docs/DESIGN_HISTORY.md)."""

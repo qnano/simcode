@@ -45,8 +45,7 @@ FRAME_ORDER = ('blocked: frame f = pattern step f % 6 = orientation (f % 6) // 3
                'windows of 6 frames starting every 3 frames')
 # arguments of simcode.run that define the results (the others: out, claim, redo, config)
 # (intensity_map: an option 2026-11-19 only, now always on; a record's value is not passed)
-RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb', 'compile_emitter',
-              'emitter_precision', 'phot_scale', 'cov_scale_fit')
+RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb', 'phot_scale', 'cov_scale_fit')
 
 
 def now():
@@ -222,11 +221,10 @@ def model_file(path):
 
 
 def model_record(name, definition, files):
-    """files: {role: absolute path} of the files actually used (detector, emitter, cal, detector_pass2, emitter_pass2, cal_pass2,
-    )"""
+    """files: {role: absolute path} of the files actually used (v1net, cal, cal_pass2, v1net_int, ...)"""
     F = {k: model_file(v) for k, v in files.items() if v}
     d = {k: config.resolve(v) for k, v in (definition or {}).items() if isinstance(v, str) and k not in ('name', 'psf')}
-    used = ('detector', 'emitter', 'detector_pass2', 'emitter_pass2', 'v1net')
+    used = ('v1net',)
     same = all(os.path.abspath(files[r]) == os.path.abspath(d[r]) for r in used if r in files and r in d)
     r = dict(name=name, definition=definition, files_are_the_models=bool(same), files=F)
     if not same: r['note'] = 'the network files given on the command line are not those of the named model: the files below are what was used'
@@ -490,11 +488,10 @@ def append_step(out, step, outputs=None, selection=None):
 def rerun_argv(R):
     """the simcode.run arguments that reproduce a record (without --out, --claim, --redo)"""
     S = dict(R['settings']); a = []
-    # settings of earlier records that are no longer options (2026-11-15: format, subset, sigma_max, prefetch, sig_u = the
+    # settings of earlier records that are no longer options (2026-11-29: compile_emitter, emitter_precision, the first design's
+    # detector / emitter files; 2026-11-15: format, subset, sigma_max, prefetch, sig_u = the
     # model's; 2026-11-17: cal_kind, see simcode.run._from_config) are not passed; an earlier record's crop is (its default
     # 5,5,110 was written into the record)
-    if 'compile_emitter' not in S and (R.get('fixed') or {}).get('compile_emitter'):
-        S['compile_emitter'] = R['fixed']['compile_emitter']    # a record before 2026-11-20: its fixed value ('off' = the eager path)
     for k in RERUN_KEYS:
         v = S.get(k)
         if v is None or v == '' or (k in ('nframes',) and not v): continue

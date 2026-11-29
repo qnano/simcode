@@ -109,7 +109,7 @@ def test_training_batches_heights():
     h = gen.heights()[0]
     c = json.load(open(_cal(V2)))
     assert h != 'presets' and h['clip_um'] == c['emitter_z_range_um']
-    zs = torch.cat([gen.detector_batch(8)['gt']['z'] for _ in range(4)]).cpu().numpy()
+    zs = torch.cat([gen.emitter_batch(8)['gt']['z'] for _ in range(4)]).cpu().numpy()
     assert abs(np.median(zs) - c['emitter_z_quantiles_um']['q50']) < 0.05 and zs.min() >= 0 and zs.max() <= 0.40 + 1e-6
 
 

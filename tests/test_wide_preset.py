@@ -34,8 +34,6 @@ def test_wide_refuses_other_batches_and_mixing():
     from simcode.simulate.batches import TrainingBatches
     g = TrainingBatches(16, 16, 6, preset='wide')
     with pytest.raises(ValueError):
-        g.detector_batch(2)
-    with pytest.raises(ValueError):
         g.emitter_batch(2, preset='0.5nM')
     with pytest.raises(ValueError):
         TrainingBatches(16, 16, 6, preset='narrow')

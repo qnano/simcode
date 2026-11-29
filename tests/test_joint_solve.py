@@ -70,7 +70,7 @@ def test_cost_equals_explicit_joint():
 
 
 def test_nll_joint():
-    from simcode.emitter.model import nll_joint
+    from simcode.v1net.patch_int import nll_joint
     I, L, r0, sp, pt, Cj, B = _case(32, 1)
     n, T = I.shape
     Ig = I + 10 * torch.randn(n, T)

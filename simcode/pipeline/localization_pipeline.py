@@ -225,10 +225,6 @@ class LocalizationPipeline:
         if sel is not None and sel - set(self.stages):
             raise ValueError(f'stages {sorted(sel - set(self.stages))} are not stages of the {self.setup.name} set-up ({self.stages})')
         todo = [s for s in self.stages if sel is None or s in sel]
-        if 'train' in todo and self.setup.name in ('plain', 'widefield') and not (
-                self.c.get('plain', {}).get('model') or self.c['train']['model']):
-            from simcode.training.provenance import revision
-            revision(self.c['train']['quick'])
         if redo:
             self._invalidate(min((self._stage_name(r) for r in redo), key=self.stages.index), todo)
         for s in todo:
@@ -413,21 +409,8 @@ class LocalizationPipeline:
         if name not in self.stages:
             raise ValueError(f'{name!r} is not a stage of the {self.setup.name} set-up ({self.stages})')
         if redo: self._invalidate(name)
-        identity = None
-        if name == 'train' and self.setup.name in ('plain', 'widefield'):
-            from simcode.pipeline.training import training_record
-            identity = training_record(self)
-        from pathlib import Path
-        directory = Path(self.out)/name
-        manifest = directory/'provenance.json'
-        previous = json.loads(manifest.read_text()) if identity and manifest.exists() else {}
-        stages = previous.pop('stages', {})
         if self.done(name):
             why = self.stale(name)
-            if identity:
-                from simcode.training.provenance import verified_stages
-                if identity['dirty'] or previous != identity or not verified_stages(directory, stages, identity['inputs']):
-                    why = ['training provenance changed']
             if why is None or not why:
                 self.log(f'[{name}] done (summary.json exists' + (', recorded before the dependency checks' if why is None else ', up to date')
                          + '), skipped'); return self.summary(name)
@@ -437,13 +420,6 @@ class LocalizationPipeline:
             if os.path.exists(prev): shutil.rmtree(prev)
             os.replace(d, prev)
             self.log(f'[{name}] runs again: ' + '; '.join(why) + f' (previous results moved to {name}.previous)')
-        if identity:
-            if directory.exists() and any(directory.iterdir()) and (identity['dirty'] or not manifest.exists()
-                    or previous != identity):
-                from uuid import uuid4
-                directory.rename(directory.with_name(name + '.previous-' + uuid4().hex[:8]))
-            directory.mkdir(exist_ok=True)
-            atomic_json(str(manifest), identity, indent=1)
         from simcode.util.proctitle import set_title
         set_title('auto-' + name[:7])
         self.log(f'[{name}] start')
@@ -453,11 +429,6 @@ class LocalizationPipeline:
         code = {k: v for k, v in RC.code_record(dme=False).items() if k in ('version', 'git_commit', 'git_dirty', 'modified_files', 'untracked_package_files')}
         own = getattr(self.setup, 'st_' + name, None)          # a stage the set-up implements, else the pipeline's
         S = own(self) if own is not None else getattr(self, '_st_' + name)()
-        if identity:
-            stages = {p.parent.relative_to(directory).as_posix():json.loads(p.read_text())
-                      for p in directory.glob('**/provenance.json') if p != manifest}
-            atomic_json(str(manifest), dict(identity, stages=stages), indent=1)
-            S['provenance'] = str(manifest)
         S['stage'] = name; S['time_s'] = time.time() - t0; S['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
         # how the stage was calculated: code at its start, host, the config it ran with (the complete record: <out>/run_config.json)
         S['record'] = dict(started=started, finished=RC.now(), code=code, host=RC.socket.gethostname(),

@@ -1,37 +1,16 @@
 {
- "_doc": "SIMCODE v2 example models (m1809, g13; network weights: python -m simcode.download_models; read through simcode.config.model_set(name), which also takes the path of a model folder with a model.json). File names are relative to the models directory. One model = detector + emitter network of pass 1 (detector, emitter), of pass 2 (detector_pass2, emitter_pass2), and their solve calibrations. cal_sim / cal_sim_pass2 = the solve calibrations of pass 1 / pass 2 (prior_off from simulated gate scenes rendered with the model's PSF, the fixed c; no sigma factors: the emitter networks' joint prior / intensity covariance), used for simulated and real movies alike (nothing in them is measured on real data); All models are PSF-matched: trained on one averaged in-situ PSF (psf).",
- "_default": "m1809",
+ "_doc": "SIMCODE v2 model definitions (read through simcode.config.model_set(name), which also takes the path of a model folder with a model.json). A model is a detection-network model folder (model.json keys v1net, v1net_json, v1net_int, v1net_sigma_scale, cal_sim; simcode/run.py); no model is shipped in this repository (network weights are not in git). The first design's example models m1809 / g13 (detector + emitter networks per pass, release assets of simcode.download_models) were removed with that design (docs/DESIGN_HISTORY.md). File names of entries here would be relative to the models directory.",
  "_production": {
-  "_doc": "How the paper's SIMCODE v2 tables are made: python -m simcode.run --dataset <name> --data-root <dir> (= --movie under --data-root, --calib, --model and --crop of the entry, and the run.py defaults). Every run writes four tables: locs_p1_net / locs_p1_solve / locs_p2_net / locs_p2_solve (.hdf5; simcode/table.py); the result table (and the paper's) is locs_p2_solve, the pass-2 pattern solve (simcode.table.DEFAULT_TABLE); the paper's selection (max(sigma_x, sigma_y) <= 12 nm on the rows with p >= 0.63 inside the crop) is applied at load: simcode.dataset.Dataset.select. Movies are relative to the data root given with --data-root.",
+  "_doc": "How the paper's SIMCODE v2 tables are made: python -m simcode.run --dataset <name> --data-root <dir> --model <detection-network model folder> (= --movie under --data-root, --calib and --crop of the entry, and the run.py defaults). Every run writes four tables: locs_p1_net / locs_p1_solve / locs_p2_net / locs_p2_solve (.hdf5; simcode/table.py); the result table (and the paper's) is locs_p2_solve (simcode.table.DEFAULT_TABLE; for a detection-network model the pattern solve of the pass-1 rows); the paper's selection (max(sigma_x, sigma_y) <= 12 nm on the rows with p >= 0.63 inside the crop) is applied at load: simcode.dataset.Dataset.select. Movies are relative to the data root given with --data-root.",
   "_selection_doc": "main selection: rows with p >= 0.63 inside the crop and calibrated max(sigma_x, sigma_y) <= 12 nm (simcode.table.select, Dataset.select, SIGMA_MAX_NM), applied when a table is loaded.",
   "datasets": {
    "1809_2": {
     "movie": "1809/cover1/2/simflux_5.5ms_500mW.tif",
     "calib": "m1809/calib_1809_2_psf_v4_axis.psf.zip",
     "crop": "5,5,110",
-    "model": "m1809"
+    "model": ""
    }
   },
-  "_datasets_doc": "This repository ships the example models m1809 (in-situ PSF of the 1809/2 movie) and g13 (Gaussian PSF, sigma 1.3 px); the paper branch also has m25 (2.5 nM / 2 and 20 nM / 2 movies) and their datasets."
- },
- "m1809": {
-  "_doc": "PSF-matched model for the 1809/2 movie (trained on its final in-situ PSF v4 (exact pixel integration, per pattern angle) + camera calibration v2, m1809/calib_1809_2_psf_v4_axis.psf.zip (2026-11-20; the PSF v2 model of release models-v2 used m1809/calib_1809_2_psf_v2.psf.zip, which stays in the folder); 3D head with z output; generic pass 2: accepts any measured two-orientation pattern); also the model of the realistic-PSF paper simulations",
-  "psf": "m1809/calib_1809_2_psf_v4_axis.psf.zip",
-  "detector": "m1809/detector_pass1.pt",
-  "emitter": "m1809/emitter_pass1.pt",
-  "cal_sim": "m1809/calib/calib_emitter_pass1_sim.json",
-  "detector_pass2": "m1809/detector_pass2.pt",
-  "emitter_pass2": "m1809/emitter_pass2.pt",
-  "cal_sim_pass2": "m1809/calib/calib_emitter_pass2_sim.json"
- },
- "g13": {
-  "_doc": "PSF-matched model for the Gaussian sigma 1.3 px PSF (the preprint-condition simulations; m1809 recipe + --dens 0.0005,0.06, --tau 3,80; 3D head with z output; generic pass 2)",
-  "psf": "g13/calib_gauss1.3.psf.zip",
-  "detector": "g13/detector_pass1.pt",
-  "emitter": "g13/emitter_pass1.pt",
-  "cal_sim": "g13/calib/calib_emitter_pass1_sim.json",
-  "detector_pass2": "g13/detector_pass2.pt",
-  "emitter_pass2": "g13/emitter_pass2.pt",
-  "cal_sim_pass2": "g13/calib/calib_emitter_pass2_sim.json"
+  "_datasets_doc": "The datasets name no model: give --model (a detection-network model folder). The calibration m1809/calib_1809_2_psf_v4_axis.psf.zip (in-situ PSF v4 of the 1809/2 movie) is in the repository's models folder."
  }
 }

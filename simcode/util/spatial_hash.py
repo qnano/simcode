@@ -171,6 +171,3 @@ def nearest(px, py, pk, qx, qy, qk, r, qself=None, **kw):
     return _run(px, py, pk, qx, qy, qk, r, 'nearest', qself=qself, **kw)
 
 
-def count(px, py, pk, qx, qy, qk, r, **kw):
-    """number of points with the query's key and d <= r (a query point that is itself in the set counts itself)"""
-    return _run(px, py, pk, qx, qy, qk, r, 'count', **kw)

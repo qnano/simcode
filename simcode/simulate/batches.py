@@ -1,7 +1,7 @@
 """
-Training batches of the detector and the emitter network from the acquisition simulator (simcode/simulate/acquisition.py),
-one generator class TrainingBatches with three batch kinds:
-  emitter_batch       emitter-network batches of pass 1, widened ranges:
+Training batches from the acquisition simulator (simcode/simulate/acquisition.py), one generator class TrainingBatches:
+  emitter_batch       the pass-1 scenes (the scenes of simulate/scenes.sim_scene_source: the detection network and the joint
+                      intensity solve), widened ranges:
     preset per batch ('0.5nM' or '2.5nM' pattern / camera / emitter-variation model, PSF jitter on)
     ON density log-uniform dens (default 0.0005-0.06 per frame per px), on-time log-uniform 2-80 frames
     per-frame photons (full on, mean illumination) log-uniform 40-6000: half the FOVs per emitter over the full range,
@@ -9,9 +9,6 @@ one generator class TrainingBatches with three batch kinds:
     close pairs: pair_frac of the events get a partner at 0.5-3 px
     bg level log-uniform 1-30 ph/px/frame; mode per FOV group: flat / struct (sd up to 40 %) / fluct (scale 0-1.5)
     depth randomised in [0.5, 1.0]
-  detector_batch      detector batches of pass 1: as emitter_batch with density log-uniform 0.0005-0.04 /px, per-window median
-                      per-frame brightness log-uniform 40-2500 (half the windows) / per-emitter log-uniform em_photons (other
-                      half), pair_frac 0.25 with pair separations uniform pair_sep (default 0.3-3.0 px, random direction)
   illumination_batch  batches of the pass-2 networks (needs p_std, the pass-2 setup below): the realistic settings and a
                       pattern-estimate input
     photons  mix 'paper' (default for the emitter network): per-emitter log-normal of the fully-on window photons in LABEL
@@ -27,10 +24,7 @@ one generator class TrainingBatches with three batch kinds:
              others; o['patt_input'] = illumination.perturb(true pattern) (realistic estimation errors), o['illum_input'] =
              illum_maps of it
 TrainingBatches(..., p_std=None) = the pass-1 setup (the presets' intensity noise, the SIMCODE pattern only); p_std = a share
-in [0, 1] = the pass-2 setup (frame_sd 0.09 and the generic pattern draw in a share 1 - p_std of the FOVs). The pass-2 recipe
-(fixed in the trainers since 2026-11-15, no option; models/README.md): P_STD_DEDICATED = 1 for the first pass-2 detector stage
-(initialised from a pass-1 detector: SIMCODE pattern only), P_STD = 0.5 for its continuations and for every pass-2 emitter
-network stage.
+in [0, 1] = the pass-2 setup (frame_sd 0.09 and the generic pattern draw in a share 1 - p_std of the FOVs; P_STD = 0.5).
 Emitter height z (3D emitter network, 2026-11-14): Z_UNIF of the emitters uniform over Z_RANGE_UM, the rest the presets'
 lognormal (median 50-55 nm), both with the TIRF brightness factor; z of the GT in px relative to the calibration's focal
 plane: z_target_px. A calibration with fitted spot heights (emitter_z_quantiles_um, 2026-11-15) replaces this draw by its own
@@ -64,18 +58,10 @@ Z_UNIF = 0.5
 
 
 QMED = {'0.5nM': 1260.0, '2.5nM': 1890.0}     # illumination_batch 'paper' mix: median window photons in label units
-# share of FOVs with the SIMCODE pattern (the rest: the generic draw) in the pass-2 training; fixed recipe constants (2026-11-15)
-P_STD_DEDICATED = 1.0   # first pass-2 detector stage (init = a pass-1 detector): the dedicated SIMCODE-pattern detector
-P_STD = 0.5             # pass-2 detector continuations and every pass-2 emitter-network stage (the 50 / 50 mix; out/p2generic g2ss)
-EM_PHOTONS = (40.0, 2500.0)                  # per-emitter photons of the per-emitter half of detector_batch (every model's value)
+# share of FOVs with the SIMCODE pattern (the rest: the generic draw) in the illumination scenes (the 50 / 50 mix)
+P_STD = 0.5
 BGR = (1.0, 30.0)                            # default scene background range, photoelectrons / px / frame (log-uniform)
 BRIGHT_TAIL = (0.1, 2000.0, 20000.0)         # (frac, lo, hi) window photons of the bright-tail draw (emitter_batch bright_tail)
-
-
-def heldout_to(batch, device):
-    """Move one held-out batch, including its truth. Large halo sets stay on the host between evaluations."""
-    from torch.utils._pytree import tree_map_only
-    return tree_map_only(torch.Tensor, lambda t: t.to(device), batch)
 
 
 def parse_bnoise(s):
@@ -254,35 +240,6 @@ class TrainingBatches:
         o['preset'] = 'wide'; o['bgmode'] = 'per-FOV'; o['bgmode_fov'] = mode
         o['wide'] = {k: v for k, v in over.items() if torch.is_tensor(v)}
         if self.calibs: o['calib_i'] = self.ci
-        return o
-
-    def detector_batch(self, nb, dens=(0.0005, 0.04), photons=(40.0, 6000.0), med_photons=(40.0, 2500.0), em_photons=None,
-                       pair_frac=0.25, pair_sep=(0.3, 3.0), bgr=None):
-        """detector batches of pass 1 (module doc)"""
-        if self.preset == 'wide': raise ValueError("preset 'wide': emitter_batch only")
-        pre = '0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM'
-        rs = self.pick(pre)
-        g = lambda *s: torch.rand(*s, device=dev)
-        d = lu(*dens, nb); tau = lu(2.0, 80.0, nb)
-        med = lu(*med_photons, nb)
-        em = rs.emitters(nb, dens=d, tau=tau, bright=med, pair_frac=pair_frac, pair_sep=pair_sep)
-        N = len(em['fov'])
-        per_em = (g(nb) < 0.5)[em['fov']]
-        b_em = lu(*(em_photons or photons), N) * rs.tirf_factor(em['z'])
-        em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
-        u = torch.rand(1).item()
-        mode = 'flat' if u < 0.2 else ('struct' if u < 0.5 else 'fluct')
-        b0 = lu(*(bgr or self.bgr or BGR), nb)
-        sdf = 0.4 * g(nb)
-        dep = 0.5 + 0.5 * torch.rand(1).item()
-        save = dict(rs.p)
-        rs.p['depth'] = (dep, min(1.0, dep + 0.03))
-        try:
-            o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
-                         fluct=1.5 * torch.rand(1).item() * (b0 / 11.7).sqrt())
-        finally:
-            rs.p.clear(); rs.p.update(save)
-        o['preset'] = pre
         return o
 
     def illumination_batch(self, nb, mix='paper', dens=(0.0005, 0.04), pair_frac=0.25, pair_sep=(0.5, 3.0), pair_curr=False,

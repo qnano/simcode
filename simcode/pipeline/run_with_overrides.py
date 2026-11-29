@@ -1,8 +1,7 @@
-"""Run a simcode module (simcode.run, a trainer, gate, dump) with the instrument overrides of the automatic pipeline applied
+"""Run a simcode module (simcode.run, a trainer) with the instrument overrides of the automatic pipeline applied
 IN MEMORY (docs/AUTO_PIPELINE.md section 7; no package file is edited). The overrides come from a json file (env AUTO_WRAP):
   pitch_px [lo, hi]   default of processing.pattern_estimation.estimate_k(pitch_px=...)           (assumption 3)
   crop [x0, y0, S]    table.CROP and the bound defaults of table.tile_of / table.in_crop (assumption 4)
-  det_batch n         argparse default of run_uncalibrated --det_batch                              (assumption 5)
   model {name: {...}} added to simcode.config.model_sets() (a model of this dataset, absolute paths) (P8)
   presets {preset: {key: value}} merged into simcode.simulate.acquisition.PRESETS (pattern k, spacing, camera maps, bg, brightness) (7)
   px_nm v             simcode.simulate.acquisition.PX_NM                                                       (7)
@@ -28,12 +27,11 @@ def apply(W):
         SP.CROP = crop
         SP.tile_of.__defaults__ = (crop,) + SP.tile_of.__defaults__[1:]
         SP.in_crop.__defaults__ = SP.in_crop.__defaults__[:-1] + (crop,)
-    if W.get('det_batch') or W.get('pattern_frames'):
+    if W.get('pattern_frames'):
         import argparse as _ap
         _orig = _ap.ArgumentParser.add_argument
         _pf_def = json.dumps(W['pattern_frames']) if isinstance(W.get('pattern_frames'), list) else W.get('pattern_frames')
         def _add(self, *a, **k):
-            if a and a[0] == '--det_batch' and W.get('det_batch'): k['default'] = int(W['det_batch'])
             if a and a[0] == '--pattern_frames' and _pf_def: k['default'] = str(_pf_def)
             return _orig(self, *a, **k)
         _ap.ArgumentParser.add_argument = _add
@@ -46,9 +44,6 @@ def apply(W):
             upd = {**W.get('presets', {}).get('common', {}), **W.get('presets', {}).get(name, {})}
             p.update({k: (tuple(v) if isinstance(v, list) and k != 'k' else v) for k, v in upd.items()})
         if W.get('px_nm'): RS.PX_NM = float(W['px_nm'])
-    if W.get('px_nm'):          # simcode/calibration/gate_stats.py (sigma-table fits, gate statistics): PX 108.33
-        from simcode.calibration import gate_stats
-        gate_stats.PX = float(W['px_nm'])
 
 
 def main():

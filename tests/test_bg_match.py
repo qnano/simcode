@@ -52,7 +52,7 @@ def test_bgr_marks_train_stale():
 
 
 @gpu
-@pytest.mark.parametrize('kind', ['emitter_batch', 'detector_batch'])
+@pytest.mark.parametrize('kind', ['emitter_batch'])
 def test_widefield_per_pixel_bg_in_range(kind):
     from simcode.simulate.batches import TrainingBatches
     lo, hi = _cfg_1809()['train']['bgr']

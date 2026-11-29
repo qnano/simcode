@@ -1,12 +1,11 @@
 """Set-ups of the automatic pipeline (simcode/pipeline/localization_pipeline.py): what differs between acquisition types
 is supplied by a Setup object, selected by the acquisition config key 'setup'; there is one LocalizationPipeline.
 
-  widefield   SIMCODE on DMD-SIMFLUX movies (one channel; the stages of docs/AUTO_PIPELINE.md)        widefield.py
+  widefield   SIMCODE on DMD-SIMFLUX movies (one channel; PSF stages, then simcode.run with an existing model)  widefield.py
   fourpi      4Pi-SIMFLUX: four interference channels on one camera, dcimg files, the 4Pi PSF, the 4Pi detector and
               emitter network, the 4Pi solve, per-file registration / SIM pattern / 4Pi phase field    fourpi.py
   fourpi_plain  plain 4Pi (4Pi-SMS): the same without the SIM pattern, windows of 1 (or a few) frames      fourpi.py
-  plain       plain SMLM (no illumination pattern): the detector and emitter network on 3-frame windows, one
-              localization set per frame (simcode/plain/)                                              plain.py
+  plain       plain SMLM (no illumination pattern): the PSF stages and the plain scene recipe          plain.py
 
 get(name) -> the Setup object; base.py: the interface."""
 from simcode.setups.base import Setup

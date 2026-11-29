@@ -129,9 +129,9 @@ class SimLive(Live):
                                    bnoise=parse_bnoise(a.get('bnoise', '')), photon_scale=float(a.get('photon_scale', 1.)),
                                    bright_tail=not a.get('no_bright_tail', False), preset=a.get('preset'))
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=0, no_illum=0,
-                            med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
+                            med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)),
                             pert_model='v1', bnoise=a.get('bnoise', ''))
-        self.source = sim_scene_source(e, self.gen, emitter=True)
+        self.source = sim_scene_source(e, self.gen)
         self.min_on, self.label_min = self.source.min_on, self.source.min_phot
         self.photon_scale = self.gen.photon_scale
         self.bg_range = tuple(self.WINDOW*v for v in self.gen.bgr or BGR)        # per 6-frame sum: the per-frame range x 6

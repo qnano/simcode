@@ -1,8 +1,8 @@
 """
 Tests of the run record (simcode/util/runconfig.py: <out>/run_config.json).
 Run: python tests/test_runconfig.py            CPU tests (no GPU, no models, no raw data)
-     python tests/test_runconfig.py --gpu <data root>   + the real check (needs a GPU, the m1809 model files and the 1809_2 movie
-                                               under <data root> (/mnt/data/dmdsf/bn_dnapaint), ~4 min):
+     python tests/test_runconfig.py --gpu <data root> <model folder>   + the real check (needs a GPU, a detection-network model
+                                               folder and the 1809_2 movie under <data root> (/mnt/data/dmdsf/bn_dnapaint), ~4 min):
                                                simcode.run on 2 chunks of 1809_2 writes the record; the re-run from it
                                                (python -m simcode.run --config <run_config.json> --out <new dir>) gives
                                                bit-identical chunk files, pattern and tables
@@ -23,6 +23,12 @@ from test_tables import _run_dir
 DR = '/nonexistent/data_root'           # --data-root of the CPU tests (the movie is not read)
 
 
+def _model(d):
+    """a detection-network model folder (files need not exist: the settings only resolve the paths)"""
+    json.dump({'mfold': dict(v1net='v1net.pt', v1net_int='int.json', v1net_sigma_scale='sigma_scale.json')}, open(os.path.join(d, 'model.json'), 'w'))
+    return d
+
+
 def _settings(argv):
     a, N, cal = RUN.resolve(RUN.build_parser(), argv); a.model_name = N['name']
     settings = RUN.settings_of(a, cal)
@@ -31,18 +37,30 @@ def _settings(argv):
 
 
 def test_settings_roundtrip():
-    S = _settings(['--dataset', '1809_2', '--data-root', DR, '--out', 'x', '--nframes', '12000'])
+    from simcode import config
+    with tempfile.TemporaryDirectory() as d:
+        M = _model(d)
+        # a record names its model; simcode.run --config registers the recorded definition under that name (run._from_config)
+        config.model_sets()['mfold'] = {k: v for k, v in config.model_set(M).items() if k not in ('name', 'folder')}
+        try:
+            _settings_roundtrip(M)
+        finally:
+            config.model_sets().pop('mfold')
+
+
+def _settings_roundtrip(M):
+    S = _settings(['--dataset', '1809_2', '--data-root', DR, '--model', M, '--out', 'x', '--nframes', '12000'])
     assert S['movie'] == os.path.abspath(os.path.join(DR, RUN.PROD['datasets']['1809_2']['movie']))                # the dataset's movie under --data-root
-    try: _settings(['--dataset', '1809_2', '--out', 'x']); raise AssertionError('--dataset needs --data-root')
+    try: _settings(['--dataset', '1809_2', '--model', M, '--out', 'x']); raise AssertionError('--dataset needs --data-root')
     except SystemExit: pass
-    assert not set(S) & {'sigma_max', 'subset', 'format', 'prefetch', 'u_max', 'strict_q'} and os.path.isabs(S['detector']) and os.path.isabs(S['cal'])
+    assert not set(S) & {'sigma_max', 'subset', 'format', 'prefetch', 'u_max', 'strict_q'} and os.path.isabs(S['v1net']) and S['v1net_int'] == os.path.join(M, 'int.json')
     assert S['crop'] == '5,5,110' and 'sig_u' not in S                                                 # the dataset's crop; no sigma rescale
-    assert _settings(['--movie', 'm.tif', '--calib', 'c.json', '--model', 'm1809', '--out', 'x'])['crop'] == ''   # the whole frame
+    assert _settings(['--movie', 'm.tif', '--calib', 'c.json', '--model', M, '--out', 'x'])['crop'] == ''   # the whole frame
     S2 = _settings(RC.rerun_argv(dict(settings=S)) + ['--out', 'y'])
     for k in S:
         if k not in ('out', 'dataset'): assert S[k] == S2[k], (k, S[k], S2[k])
-    S = _settings(['--movie', 'm.tif', '--calib', 'g13/calib_gauss1.3.psf.zip', '--model', 'g13', '--crop', '5,5,110', '--out', 'x'])
-    assert S['model'] == 'g13' and 'sig_u' not in S
+    S = _settings(['--movie', 'm.tif', '--calib', 'g13/calib_gauss1.3.psf.zip', '--model', M, '--crop', '5,5,110', '--out', 'x'])
+    assert S['model'] == 'mfold' and 'sig_u' not in S
     S2 = _settings(RC.rerun_argv(dict(settings=S)) + ['--out', 'y', '--chunk', '3000'])      # an argument after the record overrides
     assert S2['chunk'] == 3000 and all(S[k] == S2[k] for k in S if k not in ('out', 'dataset', 'chunk'))
     # --model is required; a record's settings that are no longer options are not passed on (rerun_argv takes RERUN_KEYS only)
@@ -51,7 +69,7 @@ def test_settings_roundtrip():
     old = dict(settings=dict(S, subset='main,u,strict', sigma_max=12.0, format='npz', prefetch=1, sig_u='', u_max=0.45, strict_q=None, det='/x/det.pt', cal_kind='real'))
     av = RC.rerun_argv(old)
     assert not {'--subset', '--sigma_max', '--format', '--prefetch', '--sig_u', '--u_max', '--det', '--cal_kind'} & set(av) and av[av.index('--crop') + 1] == '5,5,110'
-    assert 'cal_kind' not in S and '_sim' in S['cal'] and '_sim' in S['cal_pass2']                  # one calibration per pass (2026-11-17)
+    assert 'cal_kind' not in S                                                                        # one calibration per pass (2026-11-17)
     # a record of format 1 (file keys det / head / p2_* before 2026-11-15) is read with the present names
     R1 = dict(format='simcode.run_config/1', settings=dict(det='/a.pt', head='/b.pt', p2_det='/c.pt', p2_head='/d.pt', p2_cal='/e.json'),
               fixed=dict(head_batch=1024), model=dict(name='m', definition=dict(det='/a.pt', p2_cal_real='/e.json'), files=dict(det={}, sig_u_p1={})))
@@ -60,7 +78,7 @@ def test_settings_roundtrip():
     assert U['model']['definition'] == dict(detector='/a.pt', cal_real_pass2='/e.json') and set(U['model']['files']) == {'detector', 'sig_u_pass1'}
     assert U['fixed'] == dict(emitter_batch=1024) and RC.upgrade(U) == U
     F = RUN.fixed_values()
-    assert F['cand_pmin'] == 0.3 and F['pass2'] is True and F['det_batch'] == 64 and F['pattern_pitch_search_px'] == [1.6, 2.8]
+    assert F['cand_pmin'] == 0.3 and F['pass2'] is True and F['v1net_batch'] == 16 and F['pattern_pitch_search_px'] == [1.6, 2.8]
     print('  ok settings -> arguments -> the same settings; fixed values')
 
 
@@ -76,9 +94,9 @@ def test_hashes():
 
 
 def test_steps_and_start():
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as m:
         _run_dir(d)
-        S = _settings(['--dataset', '1809_2', '--data-root', DR, '--out', d])
+        S = _settings(['--dataset', '1809_2', '--data-root', DR, '--model', _model(m), '--out', d])
         R = RC.start(d, S, dict(cand_pmin=0.3), dict(name='m', files={}), dict(path=''), dict(path=''), argv=['--out', d])
         assert R['status'] == 'running' and len(R['invocations']) == 1 and os.path.exists(f'{d}/run_config.json')
         R = RC.start(d, S, dict(cand_pmin=0.3), dict(name='m', files={}), dict(path=''), dict(path=''), argv=['--out', d])
@@ -103,15 +121,15 @@ def test_steps_and_start():
     print('  ok start (invocations, earlier_settings), table step (settings, outputs, selection), command.txt, failed status')
 
 
-def gpu_rerun(data_root, keep=''):
+def gpu_rerun(data_root, model, keep=''):
     """2 chunks of 1809_2 -> run_config.json; re-run from it -> bit-identical outputs"""
     import torch
     from compare_npz import compare_files
     with tempfile.TemporaryDirectory(dir=keep or None) as d:
         py = [sys.executable, '-m', 'simcode.run']; env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        subprocess.run(py + ['--dataset', '1809_2', '--data-root', data_root, '--nframes', '12000', '--out', f'{d}/a'], check=True, env=env, stdout=subprocess.DEVNULL)
+        subprocess.run(py + ['--dataset', '1809_2', '--data-root', data_root, '--model', model, '--nframes', '12000', '--out', f'{d}/a'], check=True, env=env, stdout=subprocess.DEVNULL)
         A = RC.load(f'{d}/a')
-        assert A['status'] == 'done' and A['movie']['chunks'] == [0, 6000] and A['model']['name'] == 'm1809' and A['code']['git_commit']
+        assert A['status'] == 'done' and A['movie']['chunks'] == [0, 6000] and A['code']['git_commit']
         assert all(len(v['sha256']) == 64 for v in A['model']['files'].values()) and len(A['calib']['sha256']) == 64 and len(A['movie']['parts'][0]['sha256']) == 64
         assert A['selection']['locs_p2_net']['counts']['n_rows'] > 0 and A['pattern']['brightness_noise']['c'] > 0 and A['pattern']['angles']['0']['pitch_px'] > 0 and A['environment']['torch'] == torch.__version__
         subprocess.run(py + ['--config', f'{d}/a/run_config.json', '--out', f'{d}/b'], check=True, env=env, stdout=subprocess.DEVNULL)
@@ -134,5 +152,5 @@ if __name__ == '__main__':
     for f in (test_settings_roundtrip, test_hashes, test_steps_and_start):
         print(f.__name__); f()
     if '--gpu' in sys.argv:
-        print('gpu_rerun'); gpu_rerun(sys.argv[sys.argv.index('--gpu') + 1])
+        i = sys.argv.index('--gpu'); print('gpu_rerun'); gpu_rerun(sys.argv[i + 1], sys.argv[i + 2])
     print('ALL OK')

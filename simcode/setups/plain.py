@@ -1,5 +1,8 @@
-"""Plain SMLM acquisition: a bead PSF, odd movie windows and centre-frame localizations."""
-import os, shutil
+"""Plain SMLM acquisition: a bead PSF and the plain scene recipe (odd windows, centre-frame labels). The pipeline stages are the PSF
+stages (beads, psf); the network of a plain acquisition is the detection network trained on the config's scenes
+(simcode.v1net.train on simulate.live.Live; the plain section's sim / detector / emitter keys are that scene recipe). The first
+design's plain detector + emitter training and processing stages were removed (docs/DESIGN_HISTORY.md)."""
+import os
 from simcode.setups.base import Setup
 
 
@@ -25,77 +28,10 @@ class PlainSetup(Setup):
 
     def stages(self, c):
         fitted = not (c['plain']['psf'] or c['psf']['file'])
-        return (['beads'] if fitted else []) + ['psf', 'train', 'process', 'report']
+        return (['beads'] if fitted else []) + ['psf']
 
     def st_psf(self, pipe):
         paths = pipe.c['plain']['psf'] or [pipe.c['psf']['file'] or pipe.summary('beads')['psf']]
         for p in paths:
             if not os.path.isfile(p): raise FileNotFoundError(p)
         return dict(psfs=paths, checks=[])
-
-    def config(self, pipe):
-        c = pipe.c
-        from simcode.plain import config as pconf
-        p = pconf.merge(pconf.DEFAULTS, {k: v for k, v in c['plain'].items() if k != 'model'})
-        p['psf'] = p['psf'] or (pipe.summary('psf') or self.st_psf(pipe))['psfs']
-        t = c['train']
-        for name in ('detector', 'emitter'):
-            settings = {k:v for k,v in p[name].items() if v is not None or k == 'ch'}
-            for k in ('deterministic','all_labels','nnw','grad_steps','export_scenes',
-                      *(('derive_scaling','dxy_range','readout','unet_ch','frame_unet_ch','frame_ch') if name == 'emitter' else ())):
-                if t[k] is not None and (t[k] or k == 'nnw'):
-                    settings[k] = t[k]
-            joint = t['joint_detector']
-            if name == 'emitter' and joint['on']:
-                settings.update(joint_detector=True, joint_det_lr=joint['lr'], joint_det_weight=joint['weight'])
-            if t.get('shared_frame_encoder'):
-                if name == 'detector':
-                    settings['shared_frame_ch'] = t['frame_ch']
-                else:
-                    settings['trunk'] = 'shared_unet2'
-            if settings.get('export_scenes'): settings['export_scenes'] = os.path.join(settings['export_scenes'], name)
-            if t['quick']: settings.update(steps=t['quick_steps'], smoke=True)
-            p[name] = settings
-        return p
-
-    def model_dir(self, pipe):
-        return pipe.c['plain']['model'] or os.path.join(pipe.dir('train'), 'model')
-
-    def st_train(self, pipe):
-        if pipe.c['plain']['model']:
-            return dict(skipped=True, model=pipe.c['plain']['model'], checks=[])
-        from simcode.plain import train
-        c = self.config(pipe); d = pipe.dir('train'); pipe.torch_dev(8)
-        from simcode.config import resolve
-        init = pipe.c['train']['init']
-        train.train_detector(c, os.path.join(d, 'detector'), resolve(init['detector']) or '')
-        train.train_emitter(c, os.path.join(d, 'emitter'), os.path.join(d, 'detector', 'final.pt'), resolve(init['emitter']) or '')
-        m = os.path.join(d, 'model'); os.makedirs(m, exist_ok=True)
-        if c['emitter'].get('joint_detector'):
-            from simcode.util.checkpoint import export_joint_detector
-            export_joint_detector(os.path.join(d, 'emitter', 'final.pt'), os.path.join(m, 'detector.pt'))
-        else:
-            shutil.copy(os.path.join(d, 'detector', 'final.pt'), os.path.join(m, 'detector.pt'))
-        shutil.copy(os.path.join(d, 'emitter', 'final.pt'), os.path.join(m, 'emitter.pt'))
-        return dict(model=m, checks=[])
-
-    def st_process(self, pipe):
-        from simcode.plain import run
-        c = self.config(pipe); d = pipe.dir('process'); pipe.torch_dev(8)
-        fs = self.movie_files(pipe.c)
-        if len(fs) == 1 and fs[0].endswith('.npy'):
-            import numpy as np
-            reader = run.ArrayReader(np.load(fs[0], mmap_mode='r'))
-        else:
-            from simcode.plain.movie import PageStackMovie
-            reader = PageStackMovie(fs, os.path.join(d, 'offsets'))
-        path = run.process(c, self.model_dir(pipe), reader, d, log=pipe.log)
-        return dict(table=path, files=fs, checks=[])
-
-    def st_report(self, pipe):
-        import json
-        S = pipe.summary('process') or {}
-        info = os.path.join(os.path.dirname(S['table']), 'locs_plain_info.json') if S.get('table') else None
-        r = json.load(open(info)) if info and os.path.exists(info) else {}
-        return dict(table=S.get('table'), n=r.get('n'), per_frame=r.get('per_frame'), checks=[])
-

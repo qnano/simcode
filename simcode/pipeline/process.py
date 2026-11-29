@@ -1,6 +1,6 @@
 """Stage f (process): python -m simcode.run on the (blocked-order) movie with the dataset's calibration and model,
 through simcode/pipeline/run_with_overrides.py for the instrument overrides of docs/AUTO_PIPELINE.md section 7 (pitch range, strict crop,
-detector batch, the model of stage e). With the DMD-SIMFLUX defaults the wrapper changes nothing, so the run is the
+the model of stage e). With the DMD-SIMFLUX defaults the wrapper changes nothing, so the run is the
 same as a plain simcode.run with the same arguments."""
 import json, os
 
@@ -51,7 +51,6 @@ def wrap(ds, model):
     if cr and tuple(cr) != (5.0, 5.0, 110.0):
         extra['crop'] = cr
         if not p['crop']: p['crop'] = cr
-    if p['det_batch'] != 64: extra['det_batch'] = p['det_batch']
     name, S = model
     if S is not None: extra['model'] = {name: S}
     extra['title'] = 'auto-process'

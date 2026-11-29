@@ -180,23 +180,18 @@ def test_config_names():
     from simcode import config
     for k in ('root', 'out_dir', 'env', 'models_dir'): assert not hasattr(config, k), k
     assert config.MODELS == os.path.join(str(config.REPO), 'models')
-    f = sorted(os.listdir(os.path.join(config.MODELS, 'calib')))[0]
-    assert config.resolve('calib/' + f) == config.resolve(f) == os.path.join(config.MODELS, 'calib', f)
-    assert config.resolve(config.CAL_SIM) == os.path.join(config.MODELS, config.CAL_SIM)
+    f = sorted(os.listdir(os.path.join(config.MODELS, 'insitu')))[0]
+    assert os.path.normpath(config.resolve('insitu/' + f)) == os.path.normpath(config.resolve(f)) == os.path.join(config.MODELS, 'insitu', f)
     with tempfile.TemporaryDirectory() as d:
         assert config.resolve(d) == d and config.resolve('') == ''
     from simcode import config
     S = config.model_sets()
     sets = [k for k in S if not k.startswith('_')]
-    assert S['_default'] in sets and config.model_set()['name'] == S['_default']
     for n in sets:
         N = config.model_set(n)
-        assert all(k in N for k in ('detector', 'emitter', 'cal_sim', 'detector_pass2', 'emitter_pass2', 'cal_sim_pass2', 'psf')) and 'sig_u' not in N
-        assert not set(N) & set(config.REMOVED_KEYS), (n, N)                        # no real-data sigma calibrations (removed 2026-11-17)
-        for k in ('cal_sim', 'cal_sim_pass2'):                                       # the calibration json files are in the repository
-            assert os.path.exists(os.path.join(config.REPO, 'models', N[k])), (n, N[k])
+        assert not set(N) & set(config.REMOVED_KEYS + config.OLD_KEYS), (n, N)      # no first-design / real-data-calibration keys
     for ds, D in config.production()['datasets'].items():
-        assert D['model'] is None or D['model'] in sets
+        assert not D['model'] or D['model'] in sets
         assert os.path.exists(os.path.join(config.REPO, 'models', D['calib'])), D['calib']
     try:
         config.model_set('default'); assert False
@@ -204,14 +199,15 @@ def test_config_names():
         pass
     # a model folder: model.json with one model, file names relative to the folder (absolute ones kept)
     with tempfile.TemporaryDirectory() as d:
-        M = dict(config.model_set('m1809')); M.pop('name')
-        json.dump({'mfold': dict(M, detector='det_x.pt', emitter=os.path.abspath(config.model(M['emitter']))), '_recipe': {}}, open(f'{d}/model.json', 'w'))
+        M = dict(v1net_sigma_scale='sigma_scale.json')
+        json.dump({'mfold': dict(M, v1net='v1net.pt', v1net_int=os.path.abspath(f'{d}/int.json')), '_recipe': {}}, open(f'{d}/model.json', 'w'))
         for p in (d, f'{d}/model.json'):
             F = config.model_set(p)
-            assert F['name'] == 'mfold' and F['detector'] == os.path.join(d, 'det_x.pt') and F['emitter'] == os.path.abspath(config.model(M['emitter'])) and F['folder'] == d
-        json.dump({'old': dict(M, det='det_x.pt')}, open(f'{d}/old.json', 'w'))      # the key names before 2026-11-15 are refused
-        try: config.model_set(f'{d}/old.json'); assert False
-        except ValueError: pass
+            assert F['name'] == 'mfold' and F['v1net'] == os.path.join(d, 'v1net.pt') and F['v1net_int'] == os.path.abspath(f'{d}/int.json') and F['folder'] == d
+        for k in ('det', 'detector', 'emitter_pass2'):                               # first-design models (and their key names before 2026-11-15) are refused
+            json.dump({'old': dict(M, **{k: 'det_x.pt'})}, open(f'{d}/old.json', 'w'))
+            try: config.model_set(f'{d}/old.json'); assert False
+            except ValueError: pass
         json.dump({'rr': dict(M, cal_real='calib/x_real.json')}, open(f'{d}/rr.json', 'w'))   # the real-data sigma calibrations (removed 2026-11-17) are refused
         try: config.model_set(f'{d}/rr.json'); assert False
         except ValueError: pass
@@ -220,7 +216,7 @@ def test_config_names():
         except ValueError: pass
     try: config.model_set('/nonexistent/model'); assert False
     except KeyError: pass
-    print(f'  ok config: models {sets}, default {S["_default"]}; model folders; names resolve under {config.MODELS}')
+    print(f'  ok config: models {sets}; model folders; names resolve under {config.MODELS}')
 
 
 if __name__ == '__main__':

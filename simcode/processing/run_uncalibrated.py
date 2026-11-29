@@ -2,16 +2,16 @@
 Expert entry point of the SIMCODE v2 pipeline (same flags and file layout as the development pipeline; the user-facing CLI
 is `python -m simcode.run`, which calls this module's stages with the production defaults).
 
-  pass1    detector + per-candidate head: network per-frame intensities with covariance, per-frame bg,
-           pattern-free position prior; candidates p >= cand_pmin are stored         (simcode/processing/pass1_inference.py, inference_fast.py)
+  pass1    detection network + joint intensity solve (--v1net, --v1net_int): network per-frame intensities with covariance, per-frame
+           bg, pattern-free position prior; candidates p >= cand_pmin are stored     (simcode/processing/v1net_front.py, v1net_alt_front.py)
   pattern  pattern k, per-step phases, depth, relative intensities and the per-angle phase drift eps(t), from the pass-1
            network intensities alone, with the per-orientation intensity map over the field of view, and the brightness noise c
            of the solve on the same clean emitter-windows
            (simcode/processing/pattern_estimation.py; stored in pattern_est.pt, used by every solve of the run)
-  pass1_solve  the explicit intensity-domain pattern solve of the pass-1 rows (pass2_est_<f0>.npz, table tag est)
-  pass2    the pattern-aware pass 2 (pass-2 detector + emitter network fed the estimated pattern, then the same solve;
-           pass2_est2_<f0>.npz, table tag est2: the solve's columns and the pass-2 network's own (x_net, y_net, sx_net, sy_net,
-           z_net, ...)). A V1Net model with --v1net_det_pass2 (2026-11-28, optional, default off): a pass-2 sub-run in <out>/pass2det
+  pass1_solve  the explicit intensity-domain pattern solve of the pass-1 rows (pass2_est_<f0>.npz, table tag est;
+           simcode/processing/pattern_solve.py)
+  pass2    pass2_est2_<f0>.npz, table tag est2: without a pass-2 model (the final design) a copy of the pass-1 solve with
+           p1_row = the row itself. A V1Net model with --v1net_det_pass2 (2026-11-28, optional, default off): a pass-2 sub-run in <out>/pass2det
            (pass 1 there = the pattern-aware detection network fed this run's pattern_est.pt + the model's joint intensity solve on
            the base network's maps at the pass-2 positions, its own pattern re-estimate and pattern solve); pass2_est2_<f0>.npz = its
            solve, p1_row = the linked pass-1 candidate of the same window (1 px, -1 = a pass-2-only detection)
@@ -21,9 +21,8 @@ Only the camera maps and the PSF are taken from --calib (in-situ calibration jso
 Output region --crop x0,y0,size (px): default the region of the run's pass-1 files if they exist, else the whole frame
 (square sensors; otherwise the largest top-left square).
 
-Code path: the fast front-ends (simcode/processing/inference_fast.py: queued detector -> head batching, 2 CUDA streams) and the
-fast solve (simcode/solve/solve_fast.py, torch.compile of its LM step when available); the reference implementations
-(pass1_inference.py, processing/pass2_inference.py, solve/solve.solve_emitters) are the test oracle only (tests/test_fast_paths.py).
+Code path: the fast solve (simcode/solve/solve_fast.py, torch.compile of its LM step when available); the reference solve
+(solve/solve.solve_emitters) is the test oracle.
 
 Chunks are the units of the shared work driver (simcode/io/work.py): a finished chunk is skipped (--redo 1 repeats it),
 every output is written atomically (a killed run leaves no truncated chunk file), the free disk space is checked before a
@@ -41,8 +40,6 @@ from simcode import config
 
 
 COMPILE = 'auto'          # torch.compile of the solve's LM step when available (simcode/util/compile.py)
-COMPILE_EMITTER = 'auto'  # torch.compile of the emitter-network path when available (2026-11-20; 'off' = the earlier eager path)
-EMITTER_PRECISION = 'bf16'
 
 
 def build_parser():
@@ -57,7 +54,7 @@ def build_parser():
     ap.add_argument('--nframes', type=int, default=0)
     ap.add_argument('--nn_min', type=float, default=3.0)
     ap.add_argument('--min_phot', type=float, default=300.0, help='window-photon cut of the clean emitter-windows of the pattern estimation, in '
-                    'model photons (the PSF-model total of the detector / emitter models); applied as min_phot x the photon scale of the rows '
+                    'model photons (the PSF-model total); applied as min_phot x the photon scale of the rows '
                     '(--phot_scale: 1 for those models, V1_PHOT_RATIO for detected photon labels)')
     ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to model photons (the pattern '
                     'estimation scales its photon constants and --min_phot with it); 0 = auto: 1, or processing/v1net_front.V1_PHOT_RATIO (detected / '
@@ -68,27 +65,11 @@ def build_parser():
     ap.add_argument('--redo', type=int, default=0)
     ap.add_argument('--claim', type=int, default=0)     # 1: claim each chunk (several workers on one output directory); no prefetch then
     ap.add_argument('--min_free_gb', type=float, default=2.0)   # a chunk is not started with less free space on the output file system
-    ap.add_argument('--emitter', default=config.EMITTER)         # pass-1 networks and their solve calibration
-    ap.add_argument('--detector', default=config.DETECTOR)
-    ap.add_argument('--cal', default=config.CAL_SIM)
-    # stage pass2 (simcode/processing/pass2_inference.py): pass 2 with the pattern-aware networks (pass-2 detector + emitter network
-    # fed the estimated pattern) and the explicit solve -> pass2_est2_<f0>.npz (solve + network columns)
-    ap.add_argument('--detector_pass2', default=config.DETECTOR_PASS2)
-    ap.add_argument('--emitter_pass2', default=config.EMITTER_PASS2)
-    ap.add_argument('--cal_pass2', default=config.CAL_SIM_PASS2)
+    ap.add_argument('--cal', default='', help="solve calibration json of the pass-1 rows (prior_off, ...; simcode.run writes the model's)")
+    ap.add_argument('--cal_pass2', default='', help='solve calibration of a pass-2 model (default --cal)')
     ap.add_argument('--chunk_list', default='')         # explicit chunk starts, e.g. '12000,60000' (default: all)
-    ap.add_argument('--det_batch', type=int, default=64)
-    ap.add_argument('--emitter_batch', type=int, default=4096)     # 2026-11-20: 4096 (was 1024; bit-identical outputs on the RTX 3090, out/speed_v4)
     ap.add_argument('--solve_batch', type=int, default=16384)
-    # inference options of the fast fronts (2026-11-20, speed-tune; processing/inference_fast.py module doc 'options')
-    ap.add_argument('--compile_emitter', default=COMPILE_EMITTER, choices=('auto', 'on', 'off'),
-                    help='torch.compile of the emitter-network path (auto: when torch.compile works here, else eager; off: the eager path)')
-    ap.add_argument('--compile_mode', default='default', help="torch.compile mode of the compiled pieces ('default', 'reduce-overhead', "
-                    "'max-autotune-no-cudagraphs', ...)")
-    ap.add_argument('--emitter_precision', default=EMITTER_PRECISION, choices=('bf16', 'fp16', 'tf32', 'fp32'),
-                    help='precision of the emitter-network trunk: bf16 = autocast as trained (default); fp16 autocast, tf32 or fp32 '
-                    'opt-in (fp32 / tf32 are slower)')
-    # a V1NetI model (simcode/v1net; processing/v1net_front.py) instead of the detector + emitter networks of pass 1; it has no pass 2
+    # the model's networks (simcode/v1net; processing/v1net_front.py, v1net_alt_front.py)
     ap.add_argument('--v1net', default='', help='weights (v1net.pt, its v1net.json next to it) of a V1NetI model: pass 1 with it; pass 2 = its pass-1 solve')
     ap.add_argument('--v1net_rule', default='', help='detection rule of --v1net pass 1 (simcode.v1net.decode_rules): a name or a json {"rule": name, kwargs}; default merge, "v1" = the previous rule')
     ap.add_argument('--v1net_meta', default='', help='the v1net.json of --v1net if not next to the weights')
@@ -110,14 +91,7 @@ def build_parser():
                     'v1net_det_pass2; a V1Net model with v1net_int mode jsolve): {"v1net": weights (stage p2det), "sigma_scale": its '
                     'sigma rescale (optional), "prior": "base" (default: the base network\'s pattern-free position prior) | "net" '
                     '(the pass-2 network\'s own), "relmap": false}; default off (pass 2 = the pass-1 solve)')
-    ap.add_argument('--compile_detector', default='off', choices=('auto', 'on', 'off'), help='torch.compile of the detectors')
     return ap
-
-
-def front_options(a):
-    """the QueuedFront inference options of the parsed arguments"""
-    return dict(compile_emitter=a.compile_emitter, compile_mode=a.compile_mode, precision=a.emitter_precision,
-                compile_detector=a.compile_detector)
 
 
 class _SolveRows:
@@ -178,7 +152,7 @@ def main(argv=None):
         warnings.warn('--intensity_map 0 is deprecated and ignored: the pattern stage always estimates the per-orientation intensity '
                       'map (2026-11-19)', stacklevel=2)
     from simcode.util.proctitle import set_title; set_title('pipeline')     # recognizable name in nvidia-smi / ps
-    for k in ('calib', 'emitter', 'detector', 'cal', 'detector_pass2', 'emitter_pass2', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta', 'v1net_sigma_scale', 'v1net_int', 'v1net_det_pass2'):
+    for k in ('calib', 'cal', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta', 'v1net_sigma_scale', 'v1net_int', 'v1net_det_pass2'):
         setattr(a, k, config.resolve(getattr(a, k)))
     a.phot_scale = photon_scale(a)
     a.movie = os.path.abspath(os.path.expanduser(a.movie))
@@ -246,11 +220,7 @@ def _run_stages(a, movie, log):
                                         phot_scale=a.phot_scale, **({'det_pass2': det2} if det2 else {}))
             RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
         else:
-            from simcode.processing.inference_fast import Pass1FrontFast
-            p1 = Pass1FrontFast(a.calib, emitter=a.emitter, detector=a.detector, **front_options(a))
-            RT['networks_pass1'] = dict(emitter=a.emitter, detector=a.detector, cal=a.cal)
-            RT['fast'] = dict(compile=COMPILE, det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch,
-                              **front_options(a), emitter_compiled=p1.front.compiled)
+            raise SystemExit('stage pass1 needs --v1net (the detection network of a model)')
         torch.cuda.synchronize(); RT['setup_nets_s'] = time.time() - t0
         RT.setdefault('pass1', {})
         U = units('pass1')
@@ -259,12 +229,8 @@ def _run_stages(a, movie, log):
             mv1 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
         for f0 in U.todo(chunks):
             tm = {}; t0 = time.time()
-            if a.v1net:
-                R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch,
-                                       **({'pattern': p1_pattern} if det2 else {}))
-            else:
-                R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm,
-                                       det_batch=a.det_batch, emitter_batch=a.emitter_batch)
+            R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch,
+                                   **({'pattern': p1_pattern} if det2 else {}))
             tm['total'] = time.time() - t0
             U.save(f0, **R, X0=info['X0'], Y0=info['Y0'], S=info['S'], own=np.array(info['own']),
                    loaded=np.array(info['loaded']), crop=np.array(crop))
@@ -377,34 +343,7 @@ def _run_stages(a, movie, log):
             U.save(f0, **O, pattern=Pt); U.record(f0, {}); save_rt('pass2_est2', U)
             say(f'pass2 [est2] f0={f0}: v1net model, the pass-1 solve ({len(O["x_hy0"])} localizations)')
     elif 'pass2' in stages:
-        from simcode.processing.inference_fast import Pass2FrontFast
-        t0 = time.time()
-        p2 = Pass2FrontFast(a.calib, emitter=a.emitter_pass2, detector=a.detector_pass2, compile=COMPILE, **front_options(a))
-        torch.cuda.synchronize(); RT['setup_p2_s'] = time.time() - t0
-        RT['networks_pass2'] = dict(detector=a.detector_pass2, emitter=a.emitter_pass2, cal=a.cal_pass2)
-        pats = [('est2', f'{a.out}/pattern_est.pt')]
-        for tag, pf in pats:
-            Pt = torch.load(pf)
-            from simcode.solve.solve import pattern_cal
-            scal2 = pattern_cal(a.cal_pass2, Pt)           # the pass-2 model calibration + the run's brightness noise c
-            RT.setdefault(f'pass2_{tag}', {})
-            U = units(f'pass2_{tag}')
-            mv2 = movie
-            if prefetch:
-                mv2 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
-            for f0 in U.todo(chunks):
-                tm = {}; t0 = time.time()
-                # NpzFile loads columns on access: the z link reads only the priors and detector points, after the
-                # GPU solve has been submitted. No pass-1 covariance / intensity arrays on the chunk's read path.
-                with np.load(f'{a.out}/pass1_{f0}.npz') as P1:
-                    O = p2.run_chunk(mv2, cal, f0, min(f0 + a.chunk, nf), Pt, scal2, P1, a.cal, crop=crop, margin=a.margin, timing=tm,
-                                     det_batch=a.det_batch, emitter_batch=a.emitter_batch, solve_batch=a.solve_batch)
-                tm['total'] = time.time() - t0
-                U.save(f0, **O, pattern=pf)
-                U.record(f0, tm); save_rt(f'pass2_{tag}', U)
-                say(f'pass2 [{tag}] f0={f0}: {len(O["x_hy0"])} localizations ({int((O["p1_row"] < 0).sum())} without a pass-1 partner: z NaN); '
-                    + ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
-            if prefetch: mv2.close()
+        raise SystemExit('stage pass2 needs --v1net (the detection network of a model)')
     say('done')
 
 

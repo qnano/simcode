@@ -1,5 +1,8 @@
 """
 Config of the plain-SMLM mode (one dict; a yaml / json file with the same keys overrides DEFAULTS, nested sections merged).
+The scenes of the plain detection network (simulate.live.Live, from a stored config) use psf, psf_weights, pixel_nm, window, camera,
+sim, emitter.size / batch / halo and detector.min_on / min_phot; the other detector / emitter / run keys are the settings of the
+first design's plain trainer and runner (removed, docs/DESIGN_HISTORY.md), still accepted so that stored configs load.
 
   psf          list of plain psf.zip files (simcode/plain/psf.py); the first one is THE PSF (templates, z unit), the others
                are the training PSF bank's mismatch variants

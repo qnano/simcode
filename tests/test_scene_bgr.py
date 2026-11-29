@@ -23,7 +23,7 @@ def test_default_background_range_unchanged():
     assert TrainingBatches(32, 32, 6, calib=[PSF]).bgr is None
 
 
-@pytest.mark.parametrize('kind', ['emitter_batch', 'detector_batch'])
+@pytest.mark.parametrize('kind', ['emitter_batch'])
 def test_bgr_limits_scene_background(kind):
     lo, hi = 0.5, 4.0
     gen = TrainingBatches(32, 32, 6, seed=1, calib=[PSF], bgr=(lo, hi))
