@@ -89,6 +89,7 @@ def test_fourpi_var_extra_exact_windows_wsum_and_dense_ref():
     from test_fourpi_field import _dense_reference
     from simcode.v1net.joint_fourpi import JointFourPi, project
     frames, _, b0, det, own, _ = _scene(lut, nw=2, sep=1.6, noise=False, seed=23, H=40)
+    torch.manual_seed(17)
     J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
     J.lut = lut

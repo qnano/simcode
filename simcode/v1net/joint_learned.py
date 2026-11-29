@@ -148,7 +148,7 @@ class JointLearnedNet(nn.Module):
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
                  bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False,
                  learn_bg=True, logw_clamp=4.0, logw_soft=False, logw_center=False, bg_qmax=0.0,
-                 weight_mode='logw', head_mode='patch', pos_gn_iters=0, pos_gn_max=(0.5, 0.5, 0.25), huber_tau=0.0, scale_free=True):
+                 weight_mode='logw', head_mode='patch', pos_gn_iters=0, pos_gn_max=(0.5, 0.5, 0.25), huber_tau=0.0, scale_free=True, P_head=None):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
@@ -156,7 +156,10 @@ class JointLearnedNet(nn.Module):
         self.w_frames, self.bg_frames, self.bg_coarse = w_frames, bg_frames, int(bg_coarse)
         if dI_mode not in ('scale', 'full'):
             raise ValueError(f"dI_mode {dI_mode!r}: 'scale' or 'full'")
-        self.T, self.S, self.P, self.K, self.n_irls0 = T, int(S), int(S), int(bg_poly), int(n_irls0)
+        self.T, self.S, self.K, self.n_irls0 = T, int(S), int(bg_poly), int(n_irls0)
+        self.P = int(S) if P_head is None else int(P_head)
+        if self.P < 5 or self.P > self.S or (self.P % 2 == 0):
+            raise ValueError(f'P_head={self.P} must be odd in [5, S={self.S}]')
         self.nn_rho, self.nn_iter, self.ridge, self.eps, self.dI_mode = float(nn_rho), int(nn_iter), float(ridge), float(eps), dI_mode
         self.refine, self.bf16 = bool(refine), bf16
         self.register_buffer('refine_max', torch.tensor(refine_max, dtype=torch.float32))
@@ -242,6 +245,9 @@ class JointLearnedNet(nn.Module):
         vy = ((cy[:, None] + o[None]) >= 0) & ((cy[:, None] + o[None]) < H)
         vx = ((cx[:, None] + o[None]) >= 0) & ((cx[:, None] + o[None]) < W)
         valid = (vy[:, :, None] & vx[:, None, :]).float()
+        if g.shape[-1] != P:
+            c0 = (g.shape[-1] - P)//2
+            g = g[..., c0:c0 + P, c0:c0 + P]
         ge = g.expand(len(b), self.T, P, P)*valid[:, None]
         others = q[:, nA:nA + self.T] - I_own[:, :, None, None]*ge
         gm = ge.mean(1)

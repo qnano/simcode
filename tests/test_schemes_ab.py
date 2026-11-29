@@ -181,3 +181,47 @@ def test_sparse_gram_exact_equivalence():
     assert (mu_s - mu_d).abs().max() < 1e-11
     assert (A_s - A_d).abs().max() < 1e-11
     assert (r_s - r_d).abs().max() < 1e-11
+
+
+def test_slim_p_head_and_custom_n_feat():
+    """Decoupled P_head < S and custom n_feat (e.g. slimmed V1Net with 48-ch combiner output) work with exact frame symmetry."""
+    from simcode.v1net.joint_learned import JointLearnedNet
+    from simcode.v1net import joint_intensity as JI
+    dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+    B, T, H, W = 1, 6, 32, 32
+    torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(13)
+    J = JointLearnedNet(
+        T=T, S=21, P_head=13, wch=32, wblk=3, ch=32, nblk=2, hidden=128, n_feat=48,
+        nn_rho=0.0, nn_iter=0, w_frames='shared', bg_frames='shared', learn_bg=False,
+        weight_mode='var_extra', head_mode='patch', huber_tau=3.5, bf16=False,
+    ).to(dev)
+    with torch.no_grad():
+        J.wout.weight.normal_(0, 0.3); J.wout.bias.normal_(0, 0.3)
+
+    jf = JI.JointIntensityFit.__new__(JI.JointIntensityFit)
+    jf.S, jf.K, jf.n_irls, jf.eps, jf.ridge, jf.device = 21, 3, 3, 1e-3, 1e-6, dev
+    class _StubTmpl:
+        def __call__(self, dxy, z, angle=None):
+            u = torch.arange(21, device=z.device, dtype=torch.float32) - 10.0
+            yy, xx = torch.meshgrid(u, u, indexing='ij')
+            g = torch.exp(-0.5 * ((xx[None] - dxy[:, 0, None, None])**2 + (yy[None] - dxy[:, 1, None, None])**2) / 2.0)
+            return g / g.sum((-1, -2), keepdim=True)
+    jf.tmpl = _StubTmpl()
+    frames = torch.poisson(torch.full((B, T, H, W), 5.0, device=dev))
+    head = torch.randn(B, 11, H, W, device=dev)
+    feat = torch.randn(B, 48, H, W, device=dev)
+    bgA = torch.full((B, H, W), 30.0, device=dev)
+    det = dict(b=torch.tensor([0, 0], device=dev), x=torch.tensor([14.2, 18.7], device=dev),
+               y=torch.tensor([15.3, 16.1], device=dev), z=torch.tensor([0.1, 0.2], device=dev),
+               p=torch.tensor([0.95, 0.9], device=dev), N=torch.tensor([1000., 800.], device=dev),
+               sx=torch.tensor([0.1, 0.1], device=dev), sy=torch.tensor([0.1, 0.1], device=dev),
+               sz=torch.tensor([0.05, 0.05], device=dev))
+    perm = torch.tensor([3, 5, 0, 2, 4, 1], device=dev)
+    o1 = J(frames, head, feat, bgA, det, jf, rn2=2.0)
+    o2 = J(frames[:, perm], head, feat, bgA, det, jf, rn2=2.0)
+    assert torch.allclose(o1['var_extra'], o2['var_extra'], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(o1['I_solve'][:, perm], o2['I_solve'], atol=1e-4, rtol=1e-4)
+    loss = (o1['I']**2).mean() + o1['ve_ratio'].mean()
+    loss.backward()
+    assert J.head.cin.weight.grad is not None and torch.isfinite(J.head.cin.weight.grad).all()

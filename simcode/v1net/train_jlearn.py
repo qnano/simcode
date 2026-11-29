@@ -107,7 +107,7 @@ def main(argv=None):
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
     A, MA = load_base(cfg['base'], dev)
-    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), **cfg['model'])
+    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), n_feat=A.unet_combiner.outc.out_channels, **cfg['model'])
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         C = JL.JointLearnedNet(**mk).to(dev)
