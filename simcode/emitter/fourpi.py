@@ -213,8 +213,9 @@ class FourPiEmitterNet(nn.Module):
         nn.init.zeros_(self.mlp[-1].weight); nn.init.zeros_(self.mlp[-1].bias)
         self.lut = None
         self.vread = vread      # read variance per pixel (e^2); K x for K summed frames (set by the caller)
-        from simcode.emitter.orientation import OrientationHead
-        self.orientation = OrientationHead(T) if orientation else None
+        if orientation:
+            raise ValueError('FourPiEmitterNet: the orientation head is not part of this code line (private branch 4pi-orientation, '
+                             'docs/DESIGN_HISTORY.md)')
         self.excess = excess
         self.use_cs = True      # False: the learned window change and background with the analytic covariance (scale 1)
 
@@ -283,8 +284,7 @@ class FourPiEmitterNet(nn.Module):
         S = torch.einsum('nckuv,ncluv,ntcuv->ntckl', Wp, Wp, vp)
         S = S + 1e-6 * torch.diagonal(S, dim1=-2, dim2=-1).mean(-1)[..., None, None] * torch.eye(K, device=dev)
         Lb0 = torch.linalg.cholesky(S)
-        orientation = self.orientation(img, doff) if self.orientation is not None and at is None else {}
-        return dict(**orientation, Y=Y, Lb0=Lb0, cs=cs, Lb=Lb0 * cs[:, None, None, None, None], Wsum=Wp.sum((-1, -2)), W=Wp, p0=p0,
+        return dict(Y=Y, Lb0=Lb0, cs=cs, Lb=Lb0 * cs[:, None, None, None, None], Wsum=Wp.sum((-1, -2)), W=Wp, p0=p0,
                     bgc=bgc, bg=bgc[:, None].expand(n, T, 4), dxy=dxy_o, z=z_o, ls=ls_o)
 
 
