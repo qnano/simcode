@@ -190,7 +190,7 @@ def test_stream_plain():
     torch.manual_seed(seed + 1000*start)
     local = ((step, M.packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], 'cuda')) for step, q in
              enumerate(live.packets(stop - start, seed=seed + 1000*start), start))
-    _compare(functools.partial(M.prefetch_source, cfg, seed, cfg['batch'], start), local, start, stop, n=2, sequential=True)
+    _compare(functools.partial(M.prefetch_source, cfg, seed, cfg['batch'], start=start), local, start, stop, n=2, sequential=True)
 
 
 # ------------------------------------------------------------------------------------------------ trainers end to end (CUDA)
@@ -208,7 +208,7 @@ def _run(trainer, out, steps, workers, ddp):
     shim.write_text(DET_SHIM)
     head = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node', '2'] if ddp else [sys.executable]
     env = dict(T._env(T.ROOT), CUBLAS_WORKSPACE_CONFIG=':4096:8')
-    r = subprocess.run(head + [str(shim), f'simcode.detector.{trainer}', '--config', str(cj)], cwd=out.parent, env=env,
+    r = subprocess.run(head + [str(shim), T.MODULES[trainer], '--config', str(cj)], cwd=out.parent, env=env,
                        capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-6000:]
     return [json.loads(l) for l in (out/'train.log').read_text().splitlines()]

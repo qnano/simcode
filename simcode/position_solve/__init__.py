@@ -7,7 +7,7 @@
 """
 __all__ = [
     'solve_emitters', 'fringe_posterior', 'pattern_solve_all', 'model_average',
-    'solve_cal', 'pattern_cal', 'brightness_noise', 'z_given_xy', 'z_columns',
+    'solve_cal', 'pattern_cal', 'z_given_xy', 'z_columns',
     'FourPiSolve',
 ]
 

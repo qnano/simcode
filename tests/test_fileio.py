@@ -204,7 +204,7 @@ def test_config_names():
         for p in (d, f'{d}/model.json'):
             F = config.model_set(p)
             assert F['name'] == 'mfold' and F['v1net'] == os.path.join(d, 'v1net.pt') and F['v1net_int'] == os.path.abspath(f'{d}/int.json') and F['folder'] == d
-        for k in ('det', 'detector', 'emitter_pass2'):                               # first-design models (and their key names before 2026-11-15) are refused
+        for k in ('det', 'emitter_pass2'):                               # legacy first-design model keys are refused ('detector' is now the canonical v2 key)
             json.dump({'old': dict(M, **{k: 'det_x.pt'})}, open(f'{d}/old.json', 'w'))
             try: config.model_set(f'{d}/old.json'); assert False
             except ValueError: pass

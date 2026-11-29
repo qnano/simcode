@@ -47,6 +47,9 @@ def model_sets():
     return _nets
 
 
+_REMOVED_MODEL_KEYS = frozenset({'det', 'emitter', 'emitter_pass2', 'cal_real'})
+
+
 def model_folder(path):
     """Load a model folder (or its model.json) -> model dict with absolute file paths, 'name' and 'folder'.
     Supports both canonical keys (detector, detector_json, intensity, sigma_scale, cal_sim, psf) and
@@ -56,6 +59,9 @@ def model_folder(path):
     ent = [(k, v) for k, v in S.items() if not k.startswith('_')]
     if len(ent) != 1: raise ValueError(f'{f}: a model.json defines exactly one model, found {[k for k, _ in ent]}')
     name, M = ent[0]
+    bad = sorted(k for k in M if k in _REMOVED_MODEL_KEYS)
+    if bad:
+        raise ValueError(f'{f}: removed legacy model keys {bad}; use canonical v2 keys (detector, intensity, sigma_scale)')
     ab = lambda v: v if os.path.isabs(v) else os.path.join(base, v)
     d = {}
     for k, v in M.items():

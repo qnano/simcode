@@ -146,7 +146,7 @@ def test_run_end_to_end(monkeypatch):
         T2 = SP.build_table(f'{d}/out', 'est2', kind='solve')[0]; T1 = SP.build_table(f'{d}/out', 'est', kind='solve')[0]
         assert np.allclose(T2['x'], T1['x']) and (T2['p1_index'] == np.arange(len(T2['x']))).all()          # 'pass 2' = the pass-1 solve
         rec = json.load(open(f'{d}/out/run_config.json'))
-        assert rec['status'] == 'done' and rec['settings']['v1net'].endswith('v1net.pt') and 'jsolve' in rec['model']['files']
+        assert rec['status'] == 'done' and rec['settings']['detector'].endswith('v1net.pt') and 'jsolve' in rec['model']['files']
         tx = np.array([t[:2] for t in truth])
         def err(T):
             m = T['p'] > 0.9; xy = np.stack([T['x'][m], T['y'][m]], 1)

@@ -29,9 +29,10 @@ COMMON = dict(live=LIVE, batch=4, size=32, label_min=150, photon_label='detected
 CFG = {
     'train6': dict(COMMON, stage='base', model=SMALL_A, tb_image_every=1000, tb_crlb_every=1000),
     'train_jlearn': dict(COMMON, base=BASE, calib=CALIB, model=dict(wch=8, wblk=1, ch=8, nblk=1, n_proj=4, hidden=16, bf16=False)),
-    'train': dict(COMMON, live=LIVE_PLAIN, label_min=100, model=dict(SMALL_A, window=3, max_bg=200)),
+    'train': dict(COMMON, scene='plain', live=LIVE_PLAIN, label_min=100, model=dict(SMALL_A, window=3, max_bg=200)),
 }
-WEIGHTS = {'train6': 'v1net.pt', 'train_jlearn': 'jsolve.pt', 'train': 'v1net.pt'}
+MODULES = {'train6': 'simcode.detector.train', 'train_jlearn': 'simcode.intensity_solve.train', 'train': 'simcode.detector.train'}
+WEIGHTS = {'train6': 'detector.pt', 'train_jlearn': 'jsolve.pt', 'train': 'detector.pt'}
 TRAINERS = ['train6', 'train_jlearn', 'train']
 
 
@@ -54,7 +55,7 @@ def _train(trainer, out, steps, ddp, root=ROOT, deterministic=False):
     head = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node', '2', '-m'] if ddp else \
         ([sys.executable, '-c', DETERMINISTIC] if deterministic else [sys.executable, '-m'])
     env = dict(_env(root), CUBLAS_WORKSPACE_CONFIG=':4096:8') if deterministic else _env(root)
-    r = subprocess.run(head + [f'simcode.detector.{trainer}', '--config', str(out.parent/f'{out.name}.json')], cwd=out.parent,
+    r = subprocess.run(head + [MODULES[trainer], '--config', str(out.parent/f'{out.name}.json')], cwd=out.parent,
                        env=env, capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-6000:]
     return [json.loads(l) for l in (out/'train.log').read_text().splitlines()]
@@ -63,14 +64,14 @@ def _train(trainer, out, steps, ddp, root=ROOT, deterministic=False):
 def _load_pipeline(trainer, out):
     """the saved weights through the pipeline's loaders (strict state dict loads)."""
     w = str(out/WEIGHTS[trainer])
-    if trainer == 'train':          # the plain trainer's v1net.json has no stage: the bare DetectorNet
+    if trainer == 'train':          # the plain trainer's detector.json: the bare DetectorNet
         from simcode.detector.model import DetectorNet
-        M = json.loads((out/'v1net.json').read_text())
+        M = json.loads((out/'detector.json').read_text())
         net = DetectorNet(**M['model']).cuda(); net.load_state_dict(torch.load(w, map_location='cuda'))
         return net.state_dict()
     if trainer == 'train6':
         from simcode.detector.infer import load_model
-        net, M = load_model(w, dev='cuda', allow_base=True)
+        net, M = load_model(w, dev='cuda')
         return net.state_dict()
     from simcode.intensity_solve import widefield as JL
     from simcode.intensity_solve.train import load_jsolve

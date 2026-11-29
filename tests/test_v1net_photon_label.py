@@ -20,7 +20,7 @@ def live_args(tmp_path):
 def test_detected_label_matches_render_sum(tmp_path):
     """Sum of (frames - bg) of a FOV holding one bright emitter = its detected window photons (within the Poisson noise), and far from
     the model photons at z = 0.7 um."""
-    from simcode.detector.sim import SimWindow, W
+    from simcode.detector.sim import SimWindow
     S = SimWindow(live_args(tmp_path), seed=3, batch=2, size=64, photon_label='detected')
     rs = S.live.gen.rs['0.5nM']
     assert rs.record_psf_sum
@@ -48,8 +48,9 @@ def test_detected_label_matches_render_sum(tmp_path):
 def test_default_labels_unchanged_and_detected_scaling(tmp_path):
     """Same seed: identical frames in both modes (the PSF-sum record draws no random numbers); default = 'model' labels;
     detected N_i = model N_i x psf_sum, N = sum N_i, the cut on the detected N, N_model = the model labels."""
-    from simcode.detector.sim import SimWindow, W
+    from simcode.detector.sim import SimWindow
     S = SimWindow(live_args(tmp_path), seed=11, batch=4, size=64)       # default
+    W = S.T
     assert S.photon_label == 'model' and not any(r.record_psf_sum for r in S.live.gen.all_rs())
 
     def run(mode, label_min):

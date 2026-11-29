@@ -20,7 +20,7 @@ from test_v1net_prefetch import same, DET_SHIM
 
 from simcode.detector import prefetch as PF
 
-BASE = os.path.expanduser('~/simcode2/out/4pi_final/smoke/det/v1net.pt')        # a small-run 4Pi detection network (bg_frames 6)
+BASE = os.path.expanduser('~/simcode2/out/4pi_final/smoke/v4b/det/v1net.pt')    # a small-run 4Pi detection network (bg_frames 1)
 pytestmark = F.pytestmark + [pytest.mark.skipif(not os.path.exists(BASE), reason='4Pi smoke detection network not available')]
 SMALL_A = {k: v for k, v in F.SMALL_A.items() if k != 'bg_frames'}
 
