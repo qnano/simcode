@@ -74,10 +74,6 @@ def _normal(JI, rI, rp, spr):
     """J^T J [M,K,K] and J^T r [M,K] incl. the Gaussian prior rows (d rp / d xy = 1 / sp)"""
     Hm = _gram(JI)
     gr = (JI * rI[..., None]).sum(1)
-    if spr.ndim == 3:
-        Hm[:, :2, :2] += _gram(spr)
-        gr[:, :2] += (spr * rp[..., None]).sum(1)
-        return Hm, gr
     isp = 1.0 / spr
     Hm[:, 0, 0] += isp[:, 0] ** 2; Hm[:, 1, 1] += isp[:, 1] ** 2
     gr[:, 0] += rp[:, 0] * isp[:, 0]; gr[:, 1] += rp[:, 1] * isp[:, 1]
@@ -200,8 +196,6 @@ def pattern_solve_all_fast(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, 
                dof=torch.full((n,), float(Tn + 2 - nfree), device=dev))
     il_, _, _ = C.illum_at(ptr[pidx], P_[:, 0], P_[:, 1]); a_f, _, _ = C.onfrac(P_[:, 4], P_[:, 5], Tn)
     out['mu'] = (P_[:, 2:3] * a_f * il_).view(n, H, Tn)
-    if sp.ndim == 3:
-        out['cov_xy'] = cov[:, 0, 1].view(n, H)
     if cmult > 0:
         c2 = torch.nan_to_num(chi2, nan=1e30)[pidx]
         out['chi2'] = torch.where(okr, c2, torch.full_like(c2, float('inf'))).view(n, H)

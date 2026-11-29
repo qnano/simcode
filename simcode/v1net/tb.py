@@ -46,8 +46,6 @@ def detections(out, p_th=0.5, model=None, rule=None):
     cols += [r[k] for k in ('sx', 'sy', 'sz')] + [torch.zeros_like(r['p']), r['sN']]
     if n > 5 and r['sNi'] is not None: cols += [r['sNi'][:, i] for i in range(r['sNi'].shape[1])]
     est = torch.stack([torch.as_tensor(c, device=r['p'].device if torch.is_tensor(r['p']) else None).float() for c in cols], 1)
-    if 'cov_xyz' in r:
-        est = torch.cat((est, r['cov_xyz'].flatten(1)), 1)
     b = r['b']
     return est.cpu().numpy(), (b.cpu().numpy() if torch.is_tensor(b) else np.asarray(b))
 
@@ -136,7 +134,6 @@ class TB:
         nt = self.n_base + self.n_int                      # sigma of parameter i at column 1 + nt + i
         err = {k: [] for k in 'xyz'}; zs = {k: [] for k in 'xyz'}; di = []; ratio = []; est_N = []; true_N = []; cr = []
         zi, ti, cri = [], [], []                           # per-frame intensity z-scores, label N_i, CRLB of N_i (matched emitters)
-        whitened, correlations = [], []
         ne = ng = nm = 0
         for bi, (out, lab) in enumerate(zip(outs, labs)):
             m = match(out, lab, model=self.model, rule=self.rule)
@@ -145,12 +142,6 @@ class TB:
             for i, k in enumerate('xyz'):
                 d = e[:, 1 + i] - lab[k].cpu().numpy()[g]
                 err[k].append(d); zs[k].append(d/e[:, 1 + nt + i])
-            if len(g) and e.shape[1] == 1 + 2*nt + 9:
-                cov = e[:, -9:].reshape(-1, 3, 3)
-                err_xyz = np.stack([err[k][-1] for k in 'xyz'], -1)
-                whitened.append(np.linalg.solve(np.linalg.cholesky(cov), err_xyz[..., None])[..., 0])
-                s = np.sqrt(cov.diagonal(axis1=1, axis2=2))
-                correlations.append(cov[:, [1,2,2], [0,0,1]] / (s[:, [1,2,2]] * s[:, [0,0,1]]))
             est_N.append(e[:, 1 + 4]); true_N.append(lab['N'].cpu().numpy()[g])
             if self.n_int:
                 d = e[:, 1 + self.n_base:1 + nt] - lab['Ni'].cpu().numpy()[g]
@@ -168,15 +159,6 @@ class TB:
         for k, sc in zip('xyz', (PX_NM, PX_NM, 1000)):
             w.add_scalar(f'validation/rmse_{k}_nm', r(err[k])*sc, step)
             w.add_scalar(f'validation/zscore_{k}', sd(zs[k]), step)
-        if whitened:
-            from scipy.stats import chi2, norm
-            z = c(whitened)
-            for i, name in enumerate(('xy', 'xz', 'yz')):
-                w.add_histogram('position/rho_' + name, c(correlations)[:, i], step)
-            for i, name in enumerate('xyz'):
-                w.add_scalar('position/coverage_1sd_' + name, np.mean(np.abs(z[:, i]) <= 1), step)
-                w.add_histogram('position/pit_' + name, norm.cdf(z[:, i]), step)
-            w.add_histogram('position/pit_joint', chi2.cdf((z*z).sum(1), 3), step)
         w.add_scalar('validation/recall', nm/max(ng, 1), step)
         w.add_scalar('validation/precision', nm/max(ne, 1), step)
         w.add_scalar('validation/jaccard', nm/max(ne + ng - nm, 1), step)

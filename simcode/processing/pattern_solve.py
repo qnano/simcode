@@ -42,20 +42,14 @@ def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch
     G = {k: tt(R[k][idx_all]) for k in ('I', 'L', 'C', 'x', 'y', 'sx', 'sy', 'x_det', 'y_det')}
     from simcode.solve import z_conditioning as ZC
     G.update(z_inputs(R, idx_all, tt))
-    if 'cov_xyz' in R:
-        G['cov_xyz'] = tt(R['cov_xyz'][idx_all])
     binv = torch.tensor(inv, device=dev)
     from simcode.solve.pattern import relmap_factors
     RG = relmap_factors(pattern.get('relmap'), G['x'], G['y'])      # the pattern's per-orientation intensity map (2026-11-19; None: none)
     acc = {k: [] for k in ('r', 's_cal', 'kin', 'p', 'q', 'dnll', 'r_map', 'z_hy0', 'sz_cal', 'cov_xz', 'cov_yz', 'z_prior')}
-    if 'cov_xyz' in G:
-        acc['cov_xy'] = []
     for c0 in range(0, n, solve_batch):
         sl = slice(c0, c0 + solve_batch)
         o = dict(I=G['I'][sl], L=G['L'][sl], C=G['C'][sl], x=G['x'][sl] - X0, y=G['y'][sl] - Y0, lsxy=torch.log(torch.stack([G['sx'][sl], G['sy'][sl]], 1)),
                  x_det=G['x_det'][sl] - X0, y_det=G['y_det'][sl] - Y0, z=G['z'][sl], lsz=G['lsz'][sl], bz=G['bz'][sl])
-        if 'cov_xyz' in G:
-            o['cov_xyz'] = G['cov_xyz'][sl]
         if RG is not None: o['relg'] = RG[sl]
         so = MF.solve_emitters_fast(o, PW, binv[sl], cal, compile=compile)
         so.update(ZC.z_columns(o, so))
@@ -66,13 +60,8 @@ def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch
     r0 = torch.stack([G['x'], G['y']], 1) - torch.tensor(cal['prior_off'], device=dev, dtype=torch.float32)[None]
     sp = torch.stack([G['sx'], G['sy']], 1)
     zn, szn, cvn = ZC.z_given_xy(dict(z=G['z'], lsz=G['lsz'], bz=G['bz']), r0, r0, sp)
-    if 'cov_xyz' in G:
-        szn = G['cov_xyz'][:, 2, 2].sqrt()
-        cvn[:, 1:] = G['cov_xyz'][:, 2, :2]
     net = dict(x_net=r0[:, 0], y_net=r0[:, 1], sx_net=sp[:, 0], sy_net=sp[:, 1], z_net=zn, sz_net=szn,
                cov_xz_net=cvn[:, 1], cov_yz_net=cvn[:, 2])
-    if 'cov_xyz' in G:
-        net['cov_xy_net'] = G['cov_xyz'][:, 0, 1]
     solved = {k: torch.cat(v).float() if v else torch.empty((0, 2) if k in ('r', 's_cal', 'r_map') else (0,), device=dev)
               for k, v in acc.items()}
     A = _np(dict(solved, **net))
@@ -91,8 +80,6 @@ def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch
     out['dnll'] = A['dnll'].astype(np.float32)
     out['x_map'] = A['r_map'][:, 0] + X0; out['y_map'] = A['r_map'][:, 1] + Y0
     for k in ('z_hy0', 'sz_cal', 'cov_xz', 'cov_yz', 'z_prior'): out[k] = A[k]
-    if 'cov_xy' in A:
-        out['cov_xy'] = A['cov_xy']
     out.update({k: A[k] for k in net})
     out = {k: np.asarray(v, np.float32) for k, v in out.items()}
     if str(dev).startswith('cuda'):

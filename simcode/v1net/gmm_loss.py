@@ -1,4 +1,4 @@
-# Diagonal GMM from smlmtorch/nn/gmm_loss.py, with an optional full xyz component.
+# Diagonal GMM from smlmtorch/nn/gmm_loss.py.
 #%%
 import numpy as np
 import math
@@ -21,19 +21,6 @@ def gmm_log_prob(inputs, mu, sigmas, logprob_norm, input_mask):
     log_gmm_prob = torch.logsumexp(logprob_norm[:,None] + log_normal.sum(2), dim=2)
     return log_gmm_prob
 
-
-
-def xyz_log_prob(inputs, mu, sigma, partial, logprob):
-    """Vectorized triangular solve per pixel, with all target residuals as RHS."""
-    from .covariance import xyz_factor
-    L = xyz_factor(sigma[:, :3].transpose(1, 2), partial.transpose(1, 2))
-    delta = inputs[:, :, :, None] - mu[:, None]
-    rhs = delta[:, :, :3].permute(0, 3, 2, 1).contiguous()
-    z = torch.linalg.solve_triangular(L, rhs, upper=False)
-    log_xyz = -0.5*z.square().sum(2).transpose(1, 2) - L.diagonal(dim1=-2, dim2=-1).log().sum(-1)[:, None]
-    rest = sigma[:, None, 3:]
-    log_rest = -0.5*(delta[:, :, 3:]/rest).square() - rest.log()
-    return torch.logsumexp(logprob[:, None] + log_xyz + log_rest.sum(2), -1)
 
 
 class GMMLoss(nn.Module):
@@ -60,7 +47,7 @@ class GMMLoss(nn.Module):
     def input_features(self):
         return self.num_gaussians * 2 + 1
 
-    def forward(self, features, targets, target_mask : Optional[torch.Tensor] = None, partial=None):
+    def forward(self, features, targets, target_mask : Optional[torch.Tensor] = None):
         # shape of features: [batch_size, frames, features, height, width]
         # shape of targets: [batch_size, frames, max_true,1+ self.num_gaussians]
         # check dimensions:
@@ -75,13 +62,6 @@ class GMMLoss(nn.Module):
 
         batch_size, frames, nfeatures, h, w = features.shape
         assert nfeatures == self.input_features
-
-        if partial is not None:
-            if target_mask is not None:
-                raise ValueError('full_xyz requires jointly observed xyz targets')
-            dtype = torch.float64 if features.dtype == torch.float64 else torch.float32
-            features, targets = features.to(dtype), targets.to(dtype)
-            partial = partial.to(dtype).reshape(-1, 3, h*w)
 
         # combine batch and frames dimensions
         features = features.reshape(-1, nfeatures, h, w)
@@ -118,17 +98,11 @@ class GMMLoss(nn.Module):
             mu = torch.gather(mu, 2, indices)
             sigma = torch.gather(sigma, 2, indices)
             logprob_norm = values[:,0]
-            if partial is not None:
-                partial = partial.gather(2, indices[:, :3])
 
         #log_probs = gmm_log_prob(true_values, mu, sigma, prob)
         if target_mask is not None:
             target_mask = target_mask.reshape(*true_values.shape)
-        if partial is None:
-            log_probs = gmm_log_prob(true_values, mu, sigma, logprob_norm, target_mask)
-        else:
-            with torch.autocast(features.device.type, enabled=False):
-                log_probs = xyz_log_prob(true_values, mu, sigma, partial, logprob_norm)
+        log_probs = gmm_log_prob(true_values, mu, sigma, logprob_norm, target_mask)
         #print(f'gmm log prob: {log_probs.mean()} mu mean: {mu.mean()} sigma mean: {sigma.mean()} prob mean: {prob.mean()} target mean: {true_values.mean()}')
 
         loss_gmm = torch.sum(log_probs * mask, -1)

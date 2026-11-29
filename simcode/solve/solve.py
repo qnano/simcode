@@ -16,17 +16,13 @@ T = 6
 
 
 def prior_whitener(sp):
-    """Legacy marginal SDs pass through. For a full prior return inv(chol(S_xy))."""
-    if sp.ndim == 2:
-        return sp
-    return torch.linalg.solve_triangular(sp, torch.eye(2, device=sp.device, dtype=sp.dtype).expand_as(sp), upper=False)
+    """the prior's whitening factor: the marginal sds sp [n, 2] (the residual is divided by them)"""
+    return sp
 
 
 def prior_terms(delta, Cj, prior):
     """Whiten the lateral residual and differentiate the conditional intensity shift."""
-    if prior.ndim == 2:
-        return delta / prior, Cj / prior[:, None, :]
-    return (prior @ delta.unsqueeze(-1)).squeeze(-1), Cj @ prior
+    return delta / prior, Cj / prior[:, None, :]
 
 
 def pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, box=0.75,
@@ -131,8 +127,6 @@ def pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, box=0
     P_ = p.view(n, ns, NP)[ar, idx]; S_ = sig.view(n, ns, 2)[ar, idx]
     nfree = int(free.sum().item())
     out = dict(r=P_[..., :2], s=S_, nll=cf, dof=torch.full((n,), float(T_ + 2 - nfree), device=dev))
-    if sp.ndim == 3:
-        out['cov_xy'] = cov[:, 0, 1].view(n, ns)[ar, idx]
     # 2026-11-09 (critic 33 #2, automatic c): the model mean mu_t at each start's final solution (additive output)
     il_, _, _ = C.illum_at(ptr, p[:, 0], p[:, 1]); a_f, _, _ = C.onfrac(p[:, 4], p[:, 5], T_)
     out['mu'] = (p[:, 2:3] * a_f * il_).view(n, ns, T_)[ar, idx]
@@ -166,7 +160,6 @@ def model_average(models, temp=1.0, dedup=0.15):
     starts of all models); r_pm posterior mean, spread [n,2] = sqrt(sum w (R - r_map)^2), spread_pm = sqrt(sum w (R - r_pm)^2),
     s_pm = sqrt(sum w S^2); mu = the model mean at the MAP; q_nll / q (nll / chi2 part at the MAP, chi2 only with c on))"""
     Q, Qr, R, S, MU, CH, KN, DF = [], [], [], [], [], [], [], []
-    cov_xy = []
     for o, pen, kin in models:
         q_, order = o['nll'].sort(1)
         n, H = q_.shape; dev = q_.device
@@ -176,8 +169,6 @@ def model_average(models, temp=1.0, dedup=0.15):
         lower = torch.tril(torch.ones(H, H, device=dev, dtype=torch.bool), -1)
         dup = ((Dm < dedup) & lower[None]).any(2) | ~torch.isfinite(q_)
         Q.append(torch.where(dup, torch.full_like(q_, float('inf')), q_ + pen)); Qr.append(q_)
-        if 'cov_xy' in o:
-            cov_xy.append(o['cov_xy'].gather(1, order))
         R.append(r_); S.append(s_); MU.append(mu_)
         CH.append(o['chi2'].gather(1, order) if 'chi2' in o else q_)
         KN.append(torch.full_like(q_, float(kin))); DF.append(o['dof'][:, None].expand(-1, H))
@@ -195,9 +186,6 @@ def model_average(models, temp=1.0, dedup=0.15):
                R=R, S=S, w=w, r_pm=r_pm, spread=(w[..., None] * (Rz - r_map[:, None]) ** 2).sum(1).sqrt(),
                spread_pm=(w[..., None] * (Rz - r_pm[:, None]) ** 2).sum(1).sqrt(), s_pm=(w[..., None] * Sz ** 2).sum(1).sqrt(),
                mu=MU[ar, bm])
-    if cov_xy:
-        within = torch.where(w > 0, torch.cat(cov_xy, 1), 0.)
-        out['cov_xy'] = (w * (within + (Rz - r_pm[:, None]).prod(-1))).sum(1)
     if 'chi2' in models[0][0]:
         out['q_nll'] = out['q']; out['q'] = CH[ar, bm]
     return out
@@ -245,8 +233,7 @@ def finish(s, I, Sig, r0, sp):
     qd = s['q'] / s['dof'].clamp(min=1)
     s_cal = (s['s_pm'] ** 2 + s['spread_pm'] ** 2).sqrt()
     return dict(R_starts=s['R'], w_starts=s['w'], r=s['r_pm'], s=s['s'], s_cal=s_cal, s_pm=s['s_pm'], spread_pm=s['spread_pm'], q=qd,
-                p=C.chi2_sf(s['q'], s['dof']), kin=s['kin'], kin_map=s['kin_map'], r_map=s['r'], dnll=s['dnll'], r_prior=r0, s_prior=sp.norm(dim=-1) if sp.ndim == 3 else sp,
-                **({'cov_xy': s['cov_xy']} if 'cov_xy' in s else {}),
+                p=C.chi2_sf(s['q'], s['dof']), kin=s['kin'], kin_map=s['kin_map'], r_map=s['r'], dnll=s['dnll'], r_prior=r0, s_prior=sp,
                 mu=s['mu'], Sig=Sig, dof=s['dof'], chi2=s['q'])
 
 
@@ -306,7 +293,7 @@ def solve_inputs(o, cal, mm=torch.matmul):
     ph = I.sum(1)
     Sig = mm(L, L.transpose(1, 2)) + 1e-3 * torch.eye(I.shape[1], device=I.device)
     r0 = torch.stack([o['x'], o['y']], 1).float() - torch.tensor(cal['prior_off'], device=I.device, dtype=torch.float32)[None]
-    sp = torch.linalg.cholesky(o['cov_xyz'][:, :2, :2].float()) if 'cov_xyz' in o else o['lsxy'].float().exp()
+    sp = o['lsxy'].float().exp()
     Cj = o['C'].float()
     a = float(cal.get(CS_KEY, 1.0))
     if a != 1.0:

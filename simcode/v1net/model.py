@@ -21,9 +21,8 @@ class V1NetLoss(nn.Module):
     term, Poisson-weighted (the weighting of the emitter / patch-intensity trainers):
         L_bg = bg_loss_weight x sum_t mean_pixels (bg_t - bg_true,t)^2 / (bg_true,t + 1)      (per image, added to the GMM loss)
     targets is then a tuple (GMM targets [B, 1, S, 1 + n] with the bg column (ignored), true per-frame bg maps [B, T, H, W])."""
-    def __init__(self, param_names, bg_frames=1, bg_loss_weight=1., cov=None, **gmm_kwargs):
+    def __init__(self, param_names, bg_frames=1, bg_loss_weight=1., **gmm_kwargs):
         super().__init__()
-        self.cov = cov
         self.param_names, self.bg_frames, self.bg_loss_weight = param_names, bg_frames, float(bg_loss_weight)
         if bg_frames > 1:
             keep = [i for i, nm in enumerate(param_names) if nm != 'bg']
@@ -42,12 +41,10 @@ class V1NetLoss(nn.Module):
         return (((bt - bg_true)**2)/(bg_true + 1.)).mean((2, 3)).sum(1)
 
     def forward(self, model_output, targets):
-        partial = model_output[:, :, -3:] if self.cov else None
         if self.bg_frames == 1:
-            features = model_output[:, :, :-3] if self.cov else model_output
-            return self.gmm_loss(features, targets, partial=partial).mean()
+            return self.gmm_loss(model_output, targets).mean()
         targets, bg_true = targets
-        g = self.gmm_loss(model_output[:, :, :1 + 2*len(self.param_names)], targets, partial=partial).mean()
+        g = self.gmm_loss(model_output[:, :, :1 + 2*len(self.param_names)], targets).mean()
         b = self.bg_loss(model_output, bg_true).mean()
         self.last = dict(gmm=float(g.detach()), bg=float(b.detach()))
         return g + self.bg_loss_weight*b
@@ -58,8 +55,7 @@ class V1Net(nn.Module):
     Input [batch, window, H, W]; output [batch, 1, 1 + 2 * n_params, H, W] = p, mu(x, y[, z], bg, N), sigma(...), global pixel
     coordinates (x column index, y row index, pixel centre = integer), parameters scaled to physical units like the original.
 
-    cov='full_xyz' appends three dimensionless partial correlations (xy, xz, yz given x) after all legacy channels.
-    Pass the model to infer.window_rows to decode this layout. Sigma channels always contain marginal SDs.
+    cov: a stored kwarg of the removed full-covariance head (cov 'full_xyz', docs/DESIGN_HISTORY.md); only None is accepted.
 
     bg_frames = T > 1 (default 1 = the original): the background is T per-pixel maps, one per input frame (photoelectrons / px in that
     frame), from a separate head (shared 1x1 conv + grouped 1x1 conv, one group per frame, tanh x max_bg / T like the bg mean of the
@@ -73,11 +69,8 @@ class V1Net(nn.Module):
                  unet_shared_features=(48, 96), unet_combiner_features=(48, 96, 192), unet_combiner_output_features=256,
                  output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None, bg_frames=1, bg_init=2., cov=None):
         super().__init__()
-        if cov not in (None, 'full_xyz') or (cov and (not enable3D or len(xyz_scale) < 3)):
-            raise ValueError("cov must be None or 'full_xyz' with three spatial dimensions")
-        if cov and not all(np.isfinite(s) and s > 0 for s in xyz_scale[:3]):
-            raise ValueError('full_xyz requires positive finite xyz scales')
-        self.cov = cov
+        if cov is not None:
+            raise ValueError(f"V1Net cov {cov!r}: the full-covariance head (cov 'full_xyz') was removed (docs/DESIGN_HISTORY.md)")
         self.bg_frames = T = int(bg_frames)
         if T not in (1, window):
             raise ValueError(f'bg_frames {bg_frames}: 1 (one window map) or the window ({window}, one map per frame)')
@@ -115,11 +108,6 @@ class V1Net(nn.Module):
             with torch.no_grad():
                 last.weight.mul_(0.01); last.bias.fill_(float(np.arctanh(min(bg_init*T/max_bg, 0.99))))
 
-        if cov:
-            self.cov_head = nn.Conv2d(unet_combiner_output_features, 3, 1)
-            nn.init.zeros_(self.cov_head.weight)
-            nn.init.zeros_(self.cov_head.bias)
-
     @staticmethod
     def weight_init(m):                                  # kaiming normal, zero bias (as LocalizationModel.weight_init)
         if type(m) == nn.Conv2d:
@@ -134,7 +122,7 @@ class V1Net(nn.Module):
 
     def present_base_modules(self):
         """base_modules + the per-frame bg head of a bg_frames > 1 model"""
-        return [*self.base_modules, *(['output_heads_bg'] if hasattr(self, 'output_heads_bg') else []), *(['cov_head'] if self.cov else [])]
+        return [*self.base_modules, *(['output_heads_bg'] if hasattr(self, 'output_heads_bg') else [])]
 
     def head(self, feat):
         """combiner output [B, F, H, W] -> raw head output [B, 1, C, H, W] in the output layout (before output scaling).
@@ -146,15 +134,9 @@ class V1Net(nn.Module):
             z = torch.zeros_like(main[:, :1])
             m = n - 1
             main = torch.cat([main[:, :1 + k], z, main[:, 1 + k:1 + m + k], z, main[:, 1 + m + k:], self.output_heads_bg(feat)], 1)
-        if self.cov:
-            main = torch.cat((main, self.cov_head(feat)), 1)
         return main[:, None]
 
     def apply_output_scaling(self, x):
-        if self.cov:
-            partial = 0.95 * x[:, :, -3:].float().tanh()
-            x = x[:, :, :-3].clone()
-            return torch.cat((self._scale_diagonal(x), partial), 2)
         return self._scale_diagonal(x)
 
     def _scale_diagonal(self, x):
@@ -192,4 +174,4 @@ class V1Net(nn.Module):
         return self.to_global_coords(self.apply_output_scaling(self.trunk(images)))
 
     def create_loss(self, bg_loss_weight=1., **gmm_kwargs):
-        return V1NetLoss(self.param_names, bg_frames=self.bg_frames, bg_loss_weight=bg_loss_weight, cov=self.cov, **gmm_kwargs)
+        return V1NetLoss(self.param_names, bg_frames=self.bg_frames, bg_loss_weight=bg_loss_weight, **gmm_kwargs)

@@ -107,15 +107,6 @@ class V1Front:
             if 'C' in d:
                 r['C'] = d['C']
                 r['sI'] = (L.square().sum(-1) + d['C'].square().sum(-1)).sqrt()
-            if 'cov_xyz' in d:
-                units = L.new_tensor([1., 1., zpx])
-                cov = d['cov_xyz'] * units[:, None] * units[None, :]
-                r['cov_xyz'] = cov
-                # sz is the conditional SD in the chunk format; cov_xyz carries the marginals.
-                lp = torch.linalg.cholesky(cov)
-                r['sz'] = lp[:, 2, 2]
-                slope = torch.linalg.solve_triangular(lp[:, :2, :2].mT, lp[:, 2, :2, None], upper=True)
-                r['bzx'], r['bzy'] = slope[..., 0].unbind(1)
             rows.append({k_: v.float().cpu().numpy() if v.is_floating_point() else v.cpu().numpy() for k_, v in r.items()})
         if rows:
             R = {key: np.concatenate([r[key] for r in rows]) for key in rows[0]}
@@ -125,7 +116,5 @@ class V1Front:
             R = {key: np.empty(0, np.float32) for key in scalars}
             for key, shape in dict(phot_t=(T,), I=(T,), sI=(T,), L=(T, T), C=(T, 2)).items():
                 R[key] = np.empty((0, *shape), np.float32)
-            if getattr(self.net, 'cov', None):
-                R['cov_xyz'] = np.empty((0, 3, 3), np.float32)
             R.update(wstart=np.empty(0, np.int64), out=np.empty(0, bool))
         return R, dict(X0=X0, Y0=Y0, S=S, own=(own0, own1), loaded=(l0, l1))

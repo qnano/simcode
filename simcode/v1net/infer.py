@@ -66,7 +66,7 @@ def parse_rule(spec):
 
 
 @torch.no_grad()
-def window_rows(out, p_min=0.3, rule=None, rule_kw=None, model=None, cov=None):
+def window_rows(out, p_min=0.3, rule=None, rule_kw=None, model=None):
     """out [B, 1, 1 + 2 n, H, W] (V1Net output: p, mu(x, y, z, bg, N), sigma(same)) -> dict of torch arrays per detection: b (window
     index in the batch), ix, iy (the pixel of the cluster's seed), p (merged, >= p_min), mu / sigma columns x, y, z, bg, N (tensors, on the
     output's device).
@@ -75,6 +75,6 @@ def window_rows(out, p_min=0.3, rule=None, rule_kw=None, model=None, cov=None):
     from . import decode_rules as DR
     rule, kw = rule, dict(rule_kw or {})
     if rule is None: rule, kw = DEFAULT_RULE, {**DEFAULT_RULE_KW, **kw}
-    G = DR.grid_from_v1net(out, model=model, cov=cov)
+    G = DR.grid_from_v1net(out, model=model)
     r = DR.detect(G, rule, p_min=p_min, **kw)
     return r

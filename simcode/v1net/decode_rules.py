@@ -28,31 +28,21 @@ EXTRA = ()
 LAYOUTS = {11: (5, 0), 23: (11, 0), 17: (5, 6), 29: (11, 6)}
 
 
-def layout(channels, cov=None):
+def layout(channels):
     """-> (n, T) of an output with `channels` channels (LAYOUTS; otherwise n = (channels - 1) // 2, T = 0, the previous rule)."""
-    channels = int(channels) - (3 if cov else 0)
+    channels = int(channels)
     return LAYOUTS.get(channels, ((channels - 1)//2, 0))
 
 
-def grid_from_v1net(out, model=None, cov=None):
+def grid_from_v1net(out, model=None):
     """V1Net output [B, 1, 1 + 2 n (+ T), H, W] (p, mu x y z bg N, sigma ...; 3D) -> grid G. A V1NetI output (more channels: N_0.. N_5)
     additionally gives 'extra' / 'sextra' (the per-frame intensities); a bg_frames = T model's T per-frame background maps give
     'bg_t' [T, B, H, W] (G['bg'] = their sum, the window background)."""
     o = out[:, 0]
-    full = bool(cov)
-    n, T = layout(o.shape[1], cov)
-    if getattr(model, 'cov', None):
-        n, T = model.gmm_params, model.bg_frames if model.bg_frames > 1 else 0
-        full = True
+    n, T = layout(o.shape[1])
     G = dict(p=o[:, 0])
     for i, nm in enumerate(['x', 'y', 'z', 'bg', 'N']):
         G[nm] = o[:, 1 + i]; G['s' + nm] = o[:, 1 + n + i]
-    if full:
-        from .covariance import xyz_factor
-        sigma = o[:, 1+n:4+n].movedim(1, -1).float()
-        L = xyz_factor(sigma, o[:, -3:].movedim(1, -1).float())
-        with torch.autocast(o.device.type, enabled=False):
-            G['cov_xyz'] = (L @ L.mT).movedim((-2, -1), (0, 1))
     if n > 5:
         G['extra'] = o[:, 6:1 + n].transpose(0, 1); G['sextra'] = o[:, 6 + n:1 + 2*n].transpose(0, 1)
     if T:
@@ -88,9 +78,6 @@ def _rows(G, pa, mask, vals=None):
     r = dict(b=b, iy=iy, ix=ix, p=pa[b, iy, ix])
     for nm in _NAMES:
         r[nm] = (G[nm] if vals is None else vals[nm])[b, iy, ix]
-    if 'cov_xyz' in G:
-        cov = (G if vals is None else vals)['cov_xyz']
-        r['cov_xyz'] = cov[:, :, b, iy, ix].permute(2, 0, 1)
     if 'extra' in G:
         r['extra'] = (G['extra'] if vals is None else vals['extra'])[:, b, iy, ix].T
         r['sextra'] = (G['sextra'] if vals is None else vals['sextra'])[:, b, iy, ix].T
@@ -155,26 +142,9 @@ def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
     TB = 0 if bgt is None else bgt.shape[0]
     bx = [pw*0 for _ in range(TB)]                 # per-frame bg maps: p-weighted like bg (same weights -> sum_t bg_t = bg exactly)
 
-    spatial_cov = G.get('cov_xyz')
-    if spatial_cov is not None:
-        centre = torch.stack([G[nm] for nm in 'xyz'])
-        moment = torch.zeros_like(spatial_cov)
-        mean_offset = torch.zeros_like(centre)
-        spatial_weight = torch.zeros_like(p)
-
     def acc(wij, shifted):
         """seed perspective: wij [B, H, W] membership weight of the neighbour (or self) times its p; shifted(t) = the neighbour's value."""
-        nonlocal psum, moment, mean_offset, spatial_weight
-        if spatial_cov is not None:
-            # One membership weight for the joint distribution, including precision weighting.
-            w = wij / shifted(spatial_cov.diagonal(dim1=0, dim2=1).sum(-1)).clamp(min=1e-8) if prec else wij
-            delta = (shifted(centre) - centre) - mean_offset
-            total = spatial_weight + w
-            fraction = w / total.clamp_min(1e-12)
-            # Weighted parallel-axis update avoids subtracting nearly equal second moments.
-            moment += w * shifted(spatial_cov) + (spatial_weight * fraction) * delta[:, None] * delta[None, :]
-            mean_offset += fraction * delta
-            spatial_weight = total
+        nonlocal psum
         psum = psum + wij
         for nm in xw:
             sg = shifted(G[sig[nm]]) if nm in sig else torch.zeros_like(wij)
@@ -201,13 +171,6 @@ def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
         w0, w1, w2 = xw[nm]; w0 = w0.clamp(min=1e-12)
         vals[nm] = w1/w0
         if nm in sig: vals[sig[nm]] = w2/w0
-    if spatial_cov is not None:
-        denom = spatial_weight.clamp(min=1e-12)
-        cov = moment / denom
-        vals['cov_xyz'] = cov
-        for i, name in enumerate('xyz'):
-            vals[name] = centre[i] + mean_offset[i]
-            vals['s' + name] = cov[i, i].clamp(min=0).sqrt()
     if E:
         vals['extra'] = torch.stack([e[1]/e[0].clamp(min=1e-12) for e in ex]); vals['sextra'] = torch.stack([e[2]/e[0].clamp(min=1e-12) for e in ex])
     if TB:

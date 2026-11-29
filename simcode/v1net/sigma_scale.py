@@ -43,23 +43,11 @@ def apply(S, d):
     if 'crowd' in S or any(k in S and np.ndim(S[k]) == 2 for k in KEYS):
         raise ValueError('sigma_scale: 2-D crowding factors (key crowd) were removed (docs/DESIGN_HISTORY.md); use a 1-D calibration')
     if 'xyz_matrix' in S:
-        if any(k in S for k in ('sx', 'sy', 'sz')):
-            raise ValueError('xyz_matrix already calibrates all three position sigmas')
-        import torch
-        L = torch.linalg.cholesky(d['cov_xyz'])
-        A = factors(S, 'xyz_matrix', n)
-        corrected = L @ A
-        d['cov_xyz'] = corrected @ corrected.mT
-        d['sx'], d['sy'], d['sz'] = corrected.norm(dim=-1).unbind(-1)
+        raise ValueError('sigma_scale: the matrix calibration (xyz_matrix) of the full-covariance head was removed (docs/DESIGN_HISTORY.md)')
     for k in KEYS:
         if k in S and d.get(k) is not None:
             f = factors(S, k, n)
             d[k] = d[k] * (f[:, None] if d[k].ndim == 2 else f)
-    if 'cov_xyz' in d and any(k in S for k in ('sx', 'sy', 'sz')):
-        import torch
-        sd = torch.stack([d[k] for k in ('sx', 'sy', 'sz')], -1)
-        scale = sd / d['cov_xyz'].diagonal(dim1=-2, dim2=-1).sqrt()
-        d['cov_xyz'] = d['cov_xyz'] * scale[:, :, None] * scale[:, None, :]
     return d
 
 
@@ -104,8 +92,6 @@ def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=1
             E['N'].append(d['N'][r]); E['zt'].append(lab['z'][g]); E['Nt'].append(lab['N'][g])
             E['ex'].append(d['x'][r] - lab['x'][g]); E['ey'].append(d['y'][r] - lab['y'][g]); E['ez'].append(d['z'][r] - lab['z'][g])
             for k in ('sx', 'sy', 'sz'): E[k].append(d[k][r])
-            if 'cov_xyz' in d:
-                E.setdefault('cov_xyz', []).append(d['cov_xyz'][r])
             shape = (len(g), net.window)          # no per-frame intensities: position sigmas only
             E['eI'].append(np.full(shape, np.nan)); E['sI'].append(np.ones(shape))
     E = {k: np.concatenate(v) for k, v in E.items()}
@@ -141,73 +127,19 @@ def _stats(E, S, edges, zr):
     return out, tot
 
 
-def matrix_calibration(fit, check, edges, zr, method='rms'):
-    """Fit and verify in whitened coordinates, with separate scenes for assessment.
-    method 'rms' (default, the files before 2026-11-26): per photon bin the Cholesky factor of the second moment of the whitened
-    errors (whitened rms 1). 'quantile' (robust, 2026-11-26): the same shape, scaled so that the 68.27 % quantile of the squared
-    Mahalanobis radius of the fit set's errors equals the chi2(3) quantile (3.5267): the 1-sigma (68.3 %) ellipsoid holds 68.3 % of the
-    errors also when they are heavy-tailed (the rms fit over-covers the core there). The check report then also has per-bin
-    coverages at 1 and 2 sigma (per axis and ellipsoid) and whitened rms ('check_bins')."""
-    from scipy.stats import chi2, norm
-    if method not in ('rms', 'quantile'):
-        raise ValueError(f"matrix calibration method {method!r}: 'rms' or 'quantile'")
-    def residuals(e):
-        use = (e['zt'] >= zr[0]) & (e['zt'] <= zr[1])
-        bins = np.searchsorted(edges[1:-1], e['N'][use], side='right')
-        cov = e['cov_xyz'][use].astype(np.float64)
-        error = np.stack([e['e'+k][use] for k in 'xyz'], -1)
-        white = np.linalg.solve(np.linalg.cholesky(cov), error[..., None])[..., 0]
-        return bins, white
-
-    bins, w = residuals(fit)
-    if len(w) < 50:
-        raise ValueError('matrix calibration needs at least 50 matched positions')
-    q3 = chi2.ppf(chi2.cdf(1.0, 1), 3)              # 68.27 % quantile of chi2(3)
-    factors = []
-    for i in range(len(edges)-1):
-        v = w[bins == i]
-        if len(v) < 50:
-            v = w
-        A = np.linalg.cholesky(v.T @ v / len(v) + 1e-6*np.eye(3))
-        if method == 'quantile':
-            r2 = (np.linalg.solve(A, v.T)**2).sum(0)
-            A = A * np.sqrt(np.quantile(r2, chi2.cdf(1.0, 1)) / q3)
-        factors.append(A)
-    bins, w = residuals(check)
-    z = np.linalg.solve(np.asarray(factors)[bins], w[..., None])[..., 0]
-    def report(v):
-        return dict(n=len(v), rms=np.sqrt((v*v).mean(0)).tolist(), coverage=(abs(v)<=1).mean(0).tolist(),
-                    marginal_pit=[np.histogram(u, bins=10, range=(0, 1))[0].tolist() for u in norm.cdf(v).T],
-                    joint_pit=np.histogram(chi2.cdf((v*v).sum(1), 3), bins=10, range=(0, 1))[0].tolist())
-    out = dict(before=report(w), after=report(z))
-    if method != 'rms':
-        def cov12(v):
-            r2 = (v*v).sum(1)
-            return dict(n=len(v), white_rms=np.sqrt((v*v).mean(0)).tolist() if len(v) else None,
-                        cov1=(abs(v) <= 1).mean(0).tolist() if len(v) else None, cov2=(abs(v) <= 2).mean(0).tolist() if len(v) else None,
-                        ellipsoid_1sigma=float((r2 <= q3).mean()) if len(v) else None,
-                        ellipsoid_2sigma=float((r2 <= chi2.ppf(chi2.cdf(4.0, 1), 3)).mean()) if len(v) else None)
-        out['method'] = method
-        out['all'] = dict(before=cov12(w), after=cov12(z))
-        out['check_bins'] = [dict(bin=[edges[i], edges[i+1]], before=cov12(w[bins == i]), after=cov12(z[bins == i])) for i in range(len(edges)-1)]
-    return np.asarray(factors).tolist(), out
-
-
 def main(argv=None):
     import argparse, torch
     ap = argparse.ArgumentParser(description='fit the per-photon-bin sigma rescale of a detection network on held-out simulated scenes')
     ap.add_argument('--model', required=True, help='v1net.pt (v1net.json next to it)')
     ap.add_argument('--live', required=True, help='args.json of the training scenes (the run config "live")')
     ap.add_argument('--out', required=True)
-    ap.add_argument('--keys', help='comma-separated factors; default sz for legacy models, xyz_matrix for full_xyz')
+    ap.add_argument('--keys', default='sz', help='comma-separated factors (sx, sy, sz); default sz (the final design: z only)')
     ap.add_argument('--nb', type=int, default=150, help='batches of 16 windows per set (fit set + an independent check set)')
     ap.add_argument('--seed', type=int, default=777001, help='scene seed of the fit set (check set: seed + 1); not a training seed')
     ap.add_argument('--p_min', type=float, default=0.63, help='detections used: p >= p_min (the tables\' selection)')
     ap.add_argument('--zr', default=None, help='true-z range of the matched emitters (um); default 0,0.45 (4Pi scenes: -0.45,0.45)')
     ap.add_argument('--edges', default=None, help='comma-separated N-hat bin edges (default DEFAULT_EDGES; 4Pi scenes: FOURPI_EDGES)')
     ap.add_argument('--label_min', type=float, default=150.0)
-    ap.add_argument('--matrix_fit', default='rms', choices=('rms', 'quantile'),
-                    help="xyz_matrix: 'rms' (default, second moment) or 'quantile' (68.27 %% Mahalanobis-radius coverage; matrix_calibration)")
     a = ap.parse_args(argv)
     from simcode.util.proctitle import set_title; set_title('v1-sigscale')
     from simcode.v1net import infer
@@ -229,18 +161,8 @@ def main(argv=None):
     pxn = 128.0 if fourpi else 108.33
     Ef = _collect(net, S6, a.nb, a.seed, a.p_min, dev, plain, a.label_min, pxn)
     Ec = _collect(net, S6, a.nb, a.seed + 1, a.p_min, dev, plain, a.label_min, pxn)
-    default_key = 'xyz_matrix' if 'cov_xyz' in Ef else 'sz'
-    keys = [k for k in (a.keys if a.keys is not None else default_key).split(',') if k]
-    if 'xyz_matrix' in keys:
-        if 'cov_xyz' not in Ef or any(k in keys for k in ('sx', 'sy', 'sz')):
-            raise ValueError('xyz_matrix requires full_xyz and replaces sx, sy and sz')
-        matrices, report = matrix_calibration(Ef, Ec, edges, zr, a.matrix_fit)
-        S = dict(bin='N', edges=edges, xyz_matrix=matrices, check=report,
-                 seeds=[a.seed, a.seed+1], counts_fit=Ef['_counts'], counts_check=Ec['_counts'])
-        print('held-out position check', report)
-        keys.remove('xyz_matrix')
-    else:
-        S = dict(bin='N', edges=edges)
+    keys = [k for k in a.keys.split(',') if k]
+    S = dict(bin='N', edges=edges)
     raw_f, _ = _stats(Ef, None, edges, zr)
     for k in keys:
         nm = k[1:] if k != 'sNi' else 'Ni'
@@ -248,14 +170,6 @@ def main(argv=None):
         f = np.asarray(f); good = np.isfinite(f)
         f = np.interp(np.arange(len(f)), np.nonzero(good)[0], f[good])          # bins with < 50 matches: the neighbouring factor
         S[k] = [float(v) for v in f]
-    if 'xyz_matrix' in S:
-        S['fit'] = dict(model=os.path.abspath(a.model), live=os.path.abspath(a.live), batches=a.nb, p_min=a.p_min,
-                        z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'))
-        if a.matrix_fit != 'rms': S['fit']['matrix_fit'] = a.matrix_fit
-        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-        with open(a.out, 'w') as f:
-            json.dump(S, f, indent=1)
-        return
     before, tot_b = _stats(Ec, None, edges, zr); after, tot_a = _stats(Ec, S, edges, zr)
     S['fit'] = dict(model=os.path.abspath(a.model), live=os.path.abspath(a.live), seeds=[a.seed, a.seed + 1], batches=a.nb, p_min=a.p_min,
                     z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'), counts_fit=Ef['_counts'], counts_check=Ec['_counts'],

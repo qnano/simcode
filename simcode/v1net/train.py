@@ -125,21 +125,10 @@ def main(argv=None):
     if ctx.main:
         (out/'config.resolved.json').write_text(json.dumps(dict(cfg, ddp=ctx.info(cfg)) if ctx.on else cfg, indent=1))
 
-    tb = None
-    if net.cov and ctx.main:
-        from .tb import TB
-        tb = TB(out, start, model=net)
-        val_labels = [plain_labels(t, net.param_names) for _, t in vb]
-
     def validate(step):
         net.eval()
         with torch.no_grad():
-            if tb is None:
-                v = float(np.mean([float(loss_fn(net(f), t)) for f, t in vb]))
-            else:
-                outputs = [net(f) for f, _ in vb]
-                v = float(np.mean([float(loss_fn(o, t)) for o, (_, t) in zip(outputs, vb)]))
-                tb.validation(step, v, outputs, val_labels)
+            v = float(np.mean([float(loss_fn(net(f), t)) for f, t in vb]))
         net.train()
         return v
 
@@ -176,8 +165,7 @@ def main(argv=None):
     stream.close()
     if ctx.main:
         torch.save(net.state_dict(), out/'v1net.pt')
-        (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame',
-                                                      **(dict(stage='base', scene='plain') if net.cov else {}))))
+        (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame')))
     ctx.close()
 
 

@@ -1,6 +1,6 @@
 """Data-parallel training (simcode.v1net.ddp): the gradient of a 2-rank run on a fixed batch split over the ranks = the single-process
 gradient on the full batch, for the losses of the two trainers:
-  * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, V1NetLoss (window bg, per-frame bg, full covariance);
+  * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, V1NetLoss (window bg, per-frame bg);
     also the BatchNorm running statistics after the step = those of the full batch;
   * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, bg map, fraction, slope terms; with and without the
     solve anchor w_solve).
@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CU
 W = 2
 SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, unet_shared_features=(8, 16), unet_combiner_features=(8, 16, 32),
                unet_combiner_output_features=16, output_head_features=8)
-DET_CASES = [dict(), dict(bg_frames=6), dict(cov='full_xyz')]
+DET_CASES = [dict(), dict(bg_frames=6)]
 JS_CASES = [dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None), dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None, w_solve=0.5)]
 JS_MODEL = dict(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False)
 
@@ -123,7 +123,7 @@ def test_detection_gradient_equals_full_batch():
 
 
 # ------------------------------------------------------------------------------------------------ joint intensity solve
-DROW = ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz', 'bg', 'cov_xyz')
+DROW = ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz', 'bg')
 
 
 def _split_js(v, rank):
