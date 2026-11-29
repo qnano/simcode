@@ -140,6 +140,18 @@ class ScalarHead(nn.Module):
         return self.out(self.mlp(sc.float()))
 
 
+def sanitize_bgA(bgA, k_mad=6.0):
+    """Guard against unsupervised V1Net bg spikes on empty (p=0) pixels (where GMM gives zero gradient).
+    Clamps per-FOV bgA [B, H, W] to [max(0, med - k*MAD), med + k*MAD] with MAD >= 1.0 e-/window."""
+    B = bgA.shape[0]
+    flat = bgA.reshape(B, -1)
+    med = flat.median(dim=1).values[:, None, None]
+    mad = (flat - med.reshape(B, 1)).abs().median(dim=1).values[:, None, None].clamp(min=1.0)
+    lo = (med - k_mad * mad).clamp(min=0.0)
+    hi = med + k_mad * mad
+    return bgA.clamp(min=lo, max=hi)
+
+
 class JointLearnedNet(nn.Module):
     """Model C (module doc). forward(frames, head, feat, bgA, det, jf, rn2, angle=None) with jf = make_fitter(...)."""
     NHEAD = 11
@@ -148,7 +160,7 @@ class JointLearnedNet(nn.Module):
                  nn_rho=1.0, nn_iter=3, ridge=1e-6, eps=1e-3, dI_mode='scale', refine=False, refine_max=(0.25, 0.25, 0.08),
                  bf16=True, input_scale=0.01, input_offset=3., w_frames='per_frame', bg_frames='per_frame', bg_coarse=1, position_cov=False,
                  learn_bg=True, logw_clamp=4.0, logw_soft=False, logw_center=False, bg_qmax=0.0,
-                 weight_mode='logw', head_mode='patch', pos_gn_iters=0, pos_gn_max=(0.5, 0.5, 0.25), huber_tau=0.0, scale_free=True, P_head=None):
+                 weight_mode='logw', head_mode='patch', pos_gn_iters=0, pos_gn_max=(0.5, 0.5, 0.25), huber_tau=0.0, scale_free=True, P_head=None, bg_sanitize=None):
         super().__init__()
         for k_, v_ in (('w_frames', w_frames), ('bg_frames', bg_frames)):
             if v_ not in ('shared', 'per_frame'):
@@ -177,6 +189,7 @@ class JointLearnedNet(nn.Module):
         self.huber_tau = float(huber_tau)
         self.scale_free = bool(scale_free)
         self.w_shared_sym = (weight_mode == 'var_extra' and w_frames == 'shared')
+        self.bg_sanitize = (weight_mode == 'var_extra') if bg_sanitize is None else bool(bg_sanitize)
         self.proj = nn.Conv2d(n_feat, n_proj, 1)
         nA = T + self.NHEAD + n_proj                                  # frames (normalised), A's head, projected features
         # weight / background net (full window)
@@ -372,6 +385,8 @@ class JointLearnedNet(nn.Module):
         yv = frames.to(dt).reshape(Bn, Tf, HW)
         rn2m = (rn2 if torch.is_tensor(rn2) else torch.tensor(float(rn2), device=dev)).to(dt)
         rn2v = rn2m.reshape(Bn, 1, HW) if rn2m.dim() >= 2 else rn2m
+        if self.bg_sanitize and bg_t0 is None:
+            bgA = sanitize_bgA(bgA.to(dt))
         f = PI.frame_fractions(frames)
         b0 = (bgA.to(dt)[:, None]*f[:, :, None, None] if bg_t0 is None else bg_t0.to(dt)).reshape(Bn, Tf, HW)
         Pk = JI.poly_basis(H, W, K, dev, dt)

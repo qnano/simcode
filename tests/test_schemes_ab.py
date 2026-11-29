@@ -248,3 +248,15 @@ def test_train_jlearn_forwards_w_ve():
     assert abs(float(loss_on - loss_off) - 0.02 * expected_ve) < 1e-5
     loss_on.backward()
     assert ve_ratio.grad is not None and float(ve_ratio.grad.abs().mean()) > 0
+
+
+def test_sanitize_bgA():
+    from simcode.v1net.joint_learned import sanitize_bgA
+    bg = torch.full((2, 32, 32), 10.0)
+    bg[0, 5, 5] = -100.0
+    bg[0, 10, 10] = 85.0
+    bg[1, 0, 0] = -40.0
+    out = sanitize_bgA(bg)
+    assert float(out.min()) >= 0.0
+    assert float(out[0, 5, 5]) >= 4.0 and float(out[0, 10, 10]) <= 16.0
+    assert float(out[0, 15, 15]) == 10.0
