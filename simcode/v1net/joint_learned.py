@@ -651,7 +651,7 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
     per-frame Gaussian NLL / 6 of the solve's own I_solve under its sandwich variance var_solve: o needs I_solve / var_solve) -> loss, parts.
     red (simcode.v1net.ddp.Reducer, data-parallel training; default None = unchanged): every mean (emitters, bg pixels) over all ranks."""
     if red is not None:
-        return _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, w_solve, red)
+        return _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, w_solve, w_ve, red)
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     loss = nll.mean()/6
     parts = dict(nll=float(nll.mean().detach()))
@@ -678,7 +678,7 @@ def jsolve_loss(o, Ig, bg_true=None, w_bg=0.1, w_frac=0., w_slope=0., slope_bins
     return loss, parts
 
 
-def _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, w_solve, red):
+def _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope_min, w_solve, w_ve, red):
     """jsolve_loss of the global batch (red = ddp.Reducer)."""
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     m = red.mean(nll)
@@ -700,6 +700,9 @@ def _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope
     parts.update(sp)
     if st is not None:
         loss = loss + st
+    if w_ve > 0 and 've_ratio' in o:
+        l_ve = red.mean(torch.log1p(o['ve_ratio']))
+        loss = loss + w_ve * l_ve; parts['ve'] = float(l_ve.detach())
     return loss, parts
 
 

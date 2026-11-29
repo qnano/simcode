@@ -116,7 +116,7 @@ def main(argv=None):
     ap.add_argument('--steps', type=int); ap.add_argument('--out', type=Path)
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=16, size=64, halo=0, label_min=150., photon_label='detected', model={}, steps=40000, lr=2e-4,
-               weight_decay=1e-4, warmup=500, decay_every=10000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_solve=0.0, w_slope=10.0,
+               weight_decay=1e-4, warmup=500, decay_every=10000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_solve=0.0, w_slope=10.0, w_ve=0.0,
                slope_bins=[150, 400, 700, 1000, 1500, 2500, 4000], slope_chan='linear', p_joint=0.5, p_nb=0.3, sigma_scale=None, psf=None, psf_angle1=None,
                bg_start='auto', val_batches=8, log_every=500, save_every=5000, resume=True)
     cfg.update(json.loads(a.config.read_text()))
@@ -186,7 +186,7 @@ def main(argv=None):
                 if len(v['ie']) < 2: continue
                 o = run(v)
                 loss, parts = J4.fourpi_jsolve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
-                                                    cfg['slope_bins'], J.learn_bg, cfg['slope_chan'])
+                                                    cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], w_ve=cfg['w_ve'])
                 ie = v['ie']
                 Ys = J4.project(o['W'][ie], v['mu_star']); r = o['Y'][ie] - Ys
                 _, zl = J4.block_nll(r, o['Lb'][ie]); _, z0 = J4.block_nll(r, o['L0'][ie])
@@ -201,7 +201,7 @@ def main(argv=None):
         res = dict(val_nll=float(np.mean(agg['nll'])), zsd_Lb=zl.std(0).numpy().round(3).tolist(), zsd_sandwich=z0.std(0).numpy().round(3).tolist(),
                    Y0_rel_bias=float(((Y0 - Y0s).sum()/Y0s.sum())), low_signal_share=float((Y0 < 0.3*Y0s).float().mean()),
                    a_median=float(c(agg['a']).median()), matched=nm, recall=nm/max(ng, 1))
-        for k in sorted({k for p in parts_all for k in p if k.startswith(('slope', 'q_', 'logw_'))}):
+        for k in sorted({k for p in parts_all for k in p if k.startswith(('slope', 'q_', 'logw_', 've_')) or k == 've'}):
             res[k] = float(np.mean([p[k] for p in parts_all if k in p]))
         for k, v_ in res.items():
             if isinstance(v_, float): tbw.add_scalar('validation/' + k, v_, step)
@@ -232,7 +232,7 @@ def main(argv=None):
             continue
         o = run(v); prof.lap('forward')
         loss, parts = J4.fourpi_jsolve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
-                                            cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], **({'red': red} if red else {}))
+                                            cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], w_ve=cfg['w_ve'], **({'red': red} if red else {}))
         prof.lap('loss')
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')

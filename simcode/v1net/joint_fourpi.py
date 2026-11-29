@@ -274,7 +274,8 @@ def model_image(a, G):
 class JointFourPi(nn.Module):
     def __init__(self, T=6, C=4, P=15, basis=BASIS, export_flat=True, nb_basis=('inc', 'cr', 'ci'), M=6, nb_r=11.5, n_irls0=3,
                  wch=48, wblk=4, ch=64, nblk=4, hidden=192, logw_clamp=4.0, learn_bg=True, ridge=1e-6, eps=1e-3, vread=VREAD,
-                 bf16=True, a_range=(-1.0, 3.0), w_frames='per_frame', solve='field', logw_soft=False, logw_center=False, bg_qmax=0.0):
+                 bf16=True, a_range=(-1.0, 3.0), w_frames='per_frame', solve='field', logw_soft=False, logw_center=False, bg_qmax=0.0,
+                 weight_mode='logw', huber_tau=0.0):
         super().__init__()
         if w_frames not in ('per_frame', 'shared'):
             raise ValueError(f"w_frames {w_frames!r}: 'per_frame' or 'shared'")
@@ -297,14 +298,22 @@ class JointFourPi(nn.Module):
         # offset of a map is irrelevant to its (t, c) WLS block: the null direction along which the m25 / m1809 weights drifted into the
         # clamp). bg_qmax > 0: soft bound of the learned bg correction, eta = qmax tanh(eta_raw / qmax). All off by default
         # (joint_learned's options of the same names).
+        if weight_mode not in ('logw', 'var_extra'):
+            raise ValueError(f"weight_mode {weight_mode!r}: 'logw' or 'var_extra'")
+        self.weight_mode, self.huber_tau = weight_mode, float(huber_tau)
+        if self.huber_tau < 0: raise ValueError('huber_tau must be >= 0')
         self.logw_soft, self.logw_center, self.bg_qmax = bool(logw_soft), bool(logw_center), float(bg_qmax)
         if self.bg_qmax < 0: raise ValueError('bg_qmax must be >= 0')
         self.nw = T if w_frames == 'per_frame' else 1          # 'shared': frame-symmetric input, one weight / bg map for all frames
-        cin = 4*self.nw + C
+        self.w_shared_sym = (self.weight_mode == 'var_extra' and self.nw == 1)
+        cin = (5 + C) if self.w_shared_sym else (4*self.nw + C)
         self.wcin = nn.Conv2d(cin, wch, 3, padding=1)
         self.wblk = nn.Sequential(*[ResBlock(wch, (1, 2, 4, 1, 2, 1)[i % 6]) for i in range(wblk)])
         self.wout = nn.Conv2d(wch, self.nw*(2 if self.learn_bg else 1), 1)
         nn.init.zeros_(self.wout.weight); nn.init.zeros_(self.wout.bias)
+        if self.weight_mode == 'var_extra':
+            with torch.no_grad():
+                self.wout.bias[:self.nw].fill_(-3.0)           # softplus(-3)^2 ~= 0.0024 -> starts near plain Poisson WLS
         cin_e = 3*T*C + C + 2
         self.nsc = T*C + 7
         self.head = PatchTrunk(cin_e, self.nsc, T + C*self.K, ch, nblk, hidden)
@@ -315,7 +324,8 @@ class JointFourPi(nn.Module):
     def kwargs(self):
         return dict(T=self.T, C=self.C, P=self.P, w_frames=self.w_frames, solve=self.solve_mode, basis=list(self.basis), export_flat=self.export_flat, nb_basis=list(self.nb_basis), M=self.M,
                     nb_r=self.nb_r, n_irls0=self.n_irls0, logw_clamp=self.logw_clamp, learn_bg=self.learn_bg, vread=self.vread, a_range=list(self.a_range),
-                    logw_soft=self.logw_soft, logw_center=self.logw_center, bg_qmax=self.bg_qmax)
+                    logw_soft=self.logw_soft, logw_center=self.logw_center, bg_qmax=self.bg_qmax,
+                    weight_mode=self.weight_mode, huber_tau=self.huber_tau)
 
     # -------------------------------------------------------------- templates and design
     def frame_luts(self):
@@ -415,45 +425,80 @@ class JointFourPi(nn.Module):
             mu = b0 + model_image(a, G)
         return mu, a
 
-    def field_maps(self, frames, b0, own0, mu0f):
-        """weight / bg network on the native fields [B, T, C, H, W] -> m, eta [B, T, C, H, W] (eta = 0 without learn_bg)"""
+    def _field_maps_raw(self, frames, b0, own0, mu0f):
+        """weight / bg CNN on native fields [B, T, C, H, W] -> raw weight output mr [B, nw, C, H, W], eta [B, T, C, H, W]"""
         B, T, C, H, W = frames.shape
         wres = ((frames - mu0f)/(mu0f.clamp(min=self.eps) + self.vread).sqrt()).clamp(-8, 8)/2
-        if self.nw == 1:      # frame-symmetric context (frame means, residual rms): the window of every frame is the same
+        if self.w_shared_sym: # strictly frame-permutation-invariant context (widefield Scheme A v4 parity)
+            x = torch.cat([norm_photons(frames.mean(1, keepdim=True)), norm_photons(b0.mean(1, keepdim=True)),
+                           norm_photons(own0.mean(1, keepdim=True)), wres.pow(2).mean(1, keepdim=True).sqrt(),
+                           wres.mean(1, keepdim=True)], 1)
+        elif self.nw == 1:    # frame-symmetric context (frame means, residual rms)
             x = torch.cat([norm_photons(frames.mean(1, keepdim=True)), norm_photons(b0.mean(1, keepdim=True)),
                            norm_photons(own0.mean(1, keepdim=True)), wres.pow(2).mean(1, keepdim=True).sqrt()], 1)
         else:
             x = torch.cat([norm_photons(frames), norm_photons(b0), norm_photons(own0), wres], 1)    # [B, 4T, C, H, W]
-        x = x.permute(0, 2, 1, 3, 4).reshape(B*C, 4*self.nw, H, W)
+        x = x.permute(0, 2, 1, 3, 4).reshape(B*C, x.shape[1], H, W)
         oh = torch.eye(C, device=frames.device)[None].expand(B, C, C).reshape(B*C, C, 1, 1).expand(-1, -1, H, W)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
             h = self.wblk(F.gelu(self.wcin(torch.cat([x, oh], 1))))
         o = self.wout(h.float()).reshape(B, C, -1, H, W).permute(0, 2, 1, 3, 4)               # [B, nw or 2 nw, C, H, W]
         nw = self.nw
         mr = o[:, :nw]
-        if self.logw_center:
-            mr = mr - mr.mean((-1, -2), keepdim=True)
-        m = self.logw_clamp*torch.tanh(mr/self.logw_clamp) if self.logw_soft else mr.clamp(-self.logw_clamp, self.logw_clamp)
-        eta = o[:, nw:] if self.learn_bg else torch.zeros_like(m)
+        eta = o[:, nw:] if self.learn_bg else torch.zeros_like(mr)
         if self.learn_bg and self.bg_qmax > 0:
             eta = self.bg_qmax*torch.tanh(eta/self.bg_qmax)
-        return m.expand(B, T, C, H, W), eta.expand(B, T, C, H, W)
+        return mr, eta.expand(B, T, C, H, W)
 
-    def solve(self, det, nbr, y, b0p, valid, m_p, eta_p, mu0p, a_head=None):
+    def _weights_from_raw(self, mr, frames, mu0f):
+        """raw weight output mr [B, nw, C, H, W] -> (Vf, m, var_extra, ve_ratio); var_extra/ve_ratio are None in logw mode"""
+        B, T, C, H, W = frames.shape
+        mu0w = mu0f.mean(1, keepdim=True).expand_as(mu0f) if self.nw == 1 else mu0f
+        v_base = mu0w.clamp(min=self.eps) + self.vread
+        if self.weight_mode == 'var_extra':
+            v_scale = v_base[:, :self.nw]
+            raw_ve = F.softplus(mr).square()
+            ve_ratio = 20.0*torch.tanh(raw_ve/20.0)
+            var_extra = (v_scale*ve_ratio).expand(B, T, C, H, W)
+            V0 = v_base + var_extra
+            if self.huber_tau > 0:
+                rmean = ((frames - mu0f)/V0.detach().sqrt()).mean(1, keepdim=True).abs()
+                whub = torch.where(rmean > self.huber_tau, self.huber_tau/rmean.clamp(min=1e-6), torch.ones_like(rmean))
+                Vf = whub/V0
+            else:
+                Vf = 1.0/V0
+            m = -torch.log1p(var_extra/v_base)
+            return Vf, m, var_extra, ve_ratio
+        if self.logw_center:
+            mr = mr - mr.mean((-1, -2), keepdim=True)
+        m = (self.logw_clamp*torch.tanh(mr/self.logw_clamp) if self.logw_soft else mr.clamp(-self.logw_clamp, self.logw_clamp)).expand(B, T, C, H, W)
+        return torch.exp(m)/v_base, m, None, None
+
+    def field_maps(self, frames, b0, own0, mu0f):
+        """weight / bg network on the native fields [B, T, C, H, W] -> m, eta [B, T, C, H, W] (eta = 0 without learn_bg)"""
+        mr, eta = self._field_maps_raw(frames, b0, own0, mu0f)
+        _, m, _, _ = self._weights_from_raw(mr, frames, mu0f)
+        return m, eta
+
+    def solve(self, det, nbr, y, b0p, valid, m_p, eta_p, mu0p, a_head=None, Wp_override=None, ve_p=None):
         """the learned local solve from patches: y / b0p / mu0p / m_p / eta_p [n, T, C, P, P], valid [n, C, P, P] -> dict
         (Y, W, Wsum, S, L0, Lb, a, mu1, Bt, ...); a_head [n, T + C K] (stored head output) skips the head."""
         n, T, C, P, _ = y.shape
         Q = P*P
         G, Bt = self.design(det, nbr)
         vf = valid[:, None].float().reshape(n, 1, C, Q)
-        mu0w = mu0p.reshape(n, T, C, Q)
-        if self.nw == 1:      # frame-shared weights: the frame mean of the pass-0 model
-            mu0w = mu0w.mean(1, keepdim=True).expand(n, T, C, Q)
-        Wp = torch.exp(m_p.reshape(n, T, C, Q))/(mu0w.clamp(min=self.eps) + self.vread)*vf
+        if Wp_override is not None:
+            Wp = Wp_override.reshape(n, T, C, Q)*vf
+        else:
+            mu0w = mu0p.reshape(n, T, C, Q)
+            if self.nw == 1:      # frame-shared weights: the frame mean of the pass-0 model
+                mu0w = mu0w.mean(1, keepdim=True).expand(n, T, C, Q)
+            Wp = torch.exp(m_p.reshape(n, T, C, Q))/(mu0w.clamp(min=self.eps) + self.vread)*vf
         bt = b0p.reshape(n, T, C, Q) + eta_p.reshape(n, T, C, Q)*(b0p.reshape(n, T, C, Q).clamp(min=0) + 1).sqrt()
-        return self.solve_core(det, nbr, y.reshape(n, T, C, Q).float(), bt, Wp, a_head, G, Bt)
+        veq = ve_p.reshape(n, T, C, Q) if ve_p is not None else None
+        return self.solve_core(det, nbr, y.reshape(n, T, C, Q).float(), bt, Wp, a_head, G, Bt, veq)
 
-    def solve_core(self, det, nbr, yq, bt, Wp, a_head=None, G=None, Bt=None):
+    def solve_core(self, det, nbr, yq, bt, Wp, a_head=None, G=None, Bt=None, veq=None):
         """the local solve from the data, background and weight patches yq / bt / Wp [n, T, C, P*P] (pipeline: stored patches)"""
         n, T, C, Q = yq.shape; P = self.P
         if G is None:
@@ -465,7 +510,7 @@ class JointFourPi(nn.Module):
         Y = a[..., rows]
         with torch.no_grad():
             mu1 = bt + model_image(a, G)
-            V = mu1.clamp(min=self.eps) + self.vread
+            V = mu1.clamp(min=self.eps) + self.vread + (veq.detach() if veq is not None else 0.0)
             Wd = Weff.detach()
             S = torch.einsum('ntckq,ntcjq->ntckj', Wd*V[:, :, :, None], Wd)
             S = S + 1e-6*torch.diag_embed(S.diagonal(dim1=-2, dim2=-1))          # per-entry relative jitter (the rows differ by 1e6 in scale)
@@ -528,12 +573,21 @@ class JointFourPi(nn.Module):
             own0 = model_image(a0[..., :self.Kt], G[:, :, :, :self.Kt]).reshape(n, T, C, P, P)
             ownf = paint(frames.shape, b, det['ctr'], own0, frames.device)
             mu0f = b0 + ownf
-        m, eta = self.field_maps(frames.float(), b0.float(), ownf, mu0f)
+        mr, eta = self._field_maps_raw(frames.float(), b0.float(), ownf, mu0f)
+        Vf, m, var_extra, ve_ratio = self._weights_from_raw(mr, frames.float(), mu0f)
         m_p, _ = gather_patches(m, b, det['ctr'], P); eta_p, _ = gather_patches(eta, b, det['ctr'], P)
-        o = self.solve(det, nbr, y, b0p, valid, m_p, eta_p, mu0.reshape(n, T, C, P, P))
+        if var_extra is not None:
+            Vf_p, _ = gather_patches(Vf, b, det['ctr'], P)
+            ve_p, _ = gather_patches(var_extra, b, det['ctr'], P)
+            o = self.solve(det, nbr, y, b0p, valid, m_p, eta_p, mu0.reshape(n, T, C, P, P), Wp_override=Vf_p, ve_p=ve_p)
+        else:
+            o = self.solve(det, nbr, y, b0p, valid, m_p, eta_p, mu0.reshape(n, T, C, P, P))
         bgmap = b0 + eta*(b0.clamp(min=0) + 1).sqrt()
         o.update(m=m, eta=eta, bgmap=bgmap, nbr=nbr, Y0=a0[..., :1], patches=dict(y=y, b0p=b0p, mu0p=mu0.reshape(n, T, C, P, P), m_p=m_p,
                                                                                      eta_p=eta_p, valid=valid))
+        if var_extra is not None:
+            o['var_extra'] = var_extra[:, :self.nw]
+            o['ve_ratio'] = ve_ratio
         return o
 
     # -------------------------------------------------------------- field-wide variant (solve 'field')
@@ -719,14 +773,17 @@ class JointFourPi(nn.Module):
             with torch.no_grad():
                 mu0f[chv] = m0; ownf[chv] = paint(fr_c.shape, g['b'], g['ctr'], own0, frames.device)
             dets.append((chv, sel, dc)); pre.append(dict(g=g, u0=u0, own0=own0))
-        m, eta = self.field_maps(frames, b0, ownf, mu0f)
-        outs = [self._forward_field(frames[chv], b0[chv], dc, dict(pr, mu0f=mu0f[chv], m=m[chv], eta=eta[chv]))
+        mr, eta = self._field_maps_raw(frames, b0, ownf, mu0f)
+        Vf_all, m, var_extra, ve_ratio = self._weights_from_raw(mr, frames, mu0f)
+        outs = [self._forward_field(frames[chv], b0[chv], dc, dict(pr, mu0f=mu0f[chv], Vf=Vf_all[chv], m=m[chv], eta=eta[chv],
+                                                                   var_extra=None if var_extra is None else var_extra[chv],
+                                                                   ve_ratio=None if ve_ratio is None else ve_ratio[chv]))
                 for (chv, sel, dc), pr in zip(dets, pre)]
         n = len(det['b']); order = torch.cat([sel for _, sel, _ in dets])
         inv = torch.empty_like(order); inv[order] = torch.arange(n, device=order.device)
         out = {}
         for k, v in outs[0].items():
-            if k in ('m', 'eta', 'bgmap'):
+            if k in ('m', 'eta', 'bgmap', 'var_extra', 've_ratio'):
                 out[k] = torch.zeros(B, *v.shape[1:], device=v.device, dtype=v.dtype)
                 for (chv, _, _), o in zip(dets, outs): out[k][chv] = o[k]
             elif k == 'patches':
@@ -765,12 +822,12 @@ class JointFourPi(nn.Module):
             mu0f, u0, own0 = self.field_pass0(g, frames, b0)
             with torch.no_grad():
                 ownf = paint(frames.shape, g['b'], g['ctr'], own0, frames.device)
-            m, eta = self.field_maps(frames, b0, ownf, mu0f)
+            mr, eta = self._field_maps_raw(frames, b0, ownf, mu0f)
+            Vf, m, var_extra, ve_ratio = self._weights_from_raw(mr, frames, mu0f)
         else:
             g, mu0f, u0, own0, m, eta = pre['g'], pre['mu0f'], pre['u0'], pre['own0'], pre['m'], pre['eta']
+            Vf, var_extra, ve_ratio = pre['Vf'], pre['var_extra'], pre['ve_ratio']
         n = g['n']
-        mu0w = mu0f.mean(1, keepdim=True).expand_as(mu0f) if self.nw == 1 else mu0f
-        Vf = torch.exp(m)/(mu0w.clamp(min=self.eps) + self.vread)
         bt = b0 + eta*(b0.clamp(min=0) + 1).sqrt()
         A, r = self.field_system(g, Vf, Vf*(frames - bt))
         u, Ainv = self.field_ls(A, r)
@@ -782,7 +839,8 @@ class JointFourPi(nn.Module):
             mu1f = bt.detach() + model1
             Vd = Vf.detach()
             Ad = Ainv.detach()
-            S = self.field_gram(g, Ad, self.field_system(g, Vd*Vd*(mu1f.clamp(min=self.eps) + self.vread)))
+            Vf_var = mu1f.clamp(min=self.eps) + self.vread + (var_extra.detach() if var_extra is not None else 0.0)
+            S = self.field_gram(g, Ad, self.field_system(g, Vd*Vd*Vf_var))
             S = S + 1e-6*torch.diag_embed(S.diagonal(dim1=-2, dim2=-1))
             L0 = chol_robust(S)          # near-coincident detections (nearly collinear columns): round-off can make S indefinite
             trunc = None
@@ -800,12 +858,15 @@ class JointFourPi(nn.Module):
         Wx, Wsx = Weff.reshape(n, T, C, self.K, P, P), Weff.sum(-1)
         if self.nw == 1 and g['Bt'].shape[1] == 1:
             Wx, Wsx = Wx[:, 0], Wsx[:, 0]
-        V = mu1.clamp(min=self.eps) + self.vread
+        V = gather_patches(Vf_var, g['b'], g['ctr'], P)[0].reshape(n, T, C, Q) if var_extra is not None else (mu1.clamp(min=self.eps) + self.vread)
         a_head = self.cov_head(det, nbr, yq.reshape(n, T, C, Q), mu1, V, ownq, g['Bt'], S) if n else \
             torch.zeros(0, T + C*self.K, device=frames.device)
         out = dict(Y=Y, W=Wx, Wsum=Wsx, S=S, L0=L0, Lb=self.chol_learned(S, a_head), a_head=a_head, Bt=g['Bt'], own=ownq, mu1=mu1, bt=btp, Wp=Vp,
                    m=m, eta=eta, bgmap=bt, nbr=nbr, Y0=u0.permute(0, 3, 1, 2)[g['b'][:, None], g['R'][:, :1]].permute(0, 2, 3, 1),
                    patches=dict(y=yq, valid=valid), geo=g, Ainv=Ainv, Vf=Vf, n_unknowns=g['U'], n_pairs=len(g['pj']))
+        if var_extra is not None:
+            out['var_extra'] = var_extra[:, :self.nw]
+            out['ve_ratio'] = ve_ratio
         if trunc is not None:
             out['trunc_l2'] = trunc
         return out
@@ -873,7 +934,7 @@ def target_photons(Yc, Bt):
 
 
 def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_slope=10.0, slope_bins=(150, 400, 700, 1000, 1500, 2500, 4000),
-                       learn_bg=True, slope_chan='fraction', red=None):
+                       learn_bg=True, slope_chan='fraction', w_ve=0.0, red=None):
     """o = JointFourPi.forward output, ie [m] matched target indices, mu_star [m, T, C, P, P] their true own images -> loss, parts.
     red (simcode.v1net.ddp.Reducer, data-parallel training; default None = unchanged): every mean over emitters / background pixels and
     the slope terms from global sums over the ranks (loss value = the single-process loss of the global batch; the local gradients sum
@@ -899,6 +960,9 @@ def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_sl
         parts.update(sp)
         if st is not None:
             loss = loss + w_slope*st
+    if w_ve > 0 and 've_ratio' in o:
+        l_ve = mean(torch.log1p(o['ve_ratio']))
+        loss = loss + w_ve*l_ve; parts['ve'] = float(l_ve.detach())
     return loss, parts
 
 
@@ -914,6 +978,11 @@ def collapse_monitors(o, det, ie, b0, logw_clamp, ring=(4.0, 6.0)):
     m = o['m']
     res['logw_median'] = float(m.median())
     res['logw_at_bound'] = float((m.abs() >= 0.999*logw_clamp).float().mean())
+    if 've_ratio' in o:
+        ve = o['ve_ratio'].float()
+        res['ve_median'] = float(ve.median())
+        res['ve_p95'] = float(ve.quantile(0.95))
+        res['ve_at_bound'] = float((ve >= 19.9).float().mean())
     if len(ie):
         P = 15
         q = (o['bgmap'] - b0).float()
