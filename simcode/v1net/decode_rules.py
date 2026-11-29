@@ -1,9 +1,8 @@
 """Detection rules: network per-pixel grid (p, mu, sigma) -> emitters. Pure torch (GPU), deterministic, no learned parts.
 
-Grid G (dict of tensors, all [B, H, W]): p, x, y (px, absolute: pixel centre = integer), z (um), sx, sy, sz, N, sN, bg; optional
-'extra' / 'sextra' [E, B, H, W] (further per-pixel quantities that are merged like N, e.g. the per-frame intensities of V1NetI).
-Every rule returns rows: dict b, iy, ix (the pixel that represents the emitter), p (>= p_min), x, y, z, sx, sy, sz, N, sN, bg
-(+ extra, sextra [n, E]; + bg_t [n, T] for a grid with per-frame bg maps 'bg_t' [T, B, H, W], merged with the weights of bg); the caller thresholds p (rule(...) takes p_min, a lower bound only: the final threshold is a free choice).
+Grid G (dict of tensors, all [B, H, W]): p, x, y (px, absolute: pixel centre = integer), z (um), sx, sy, sz, N, sN, bg.
+Every rule returns rows: dict b, iy, ix (the pixel that represents the emitter), p (>= p_min), x, y, z, sx, sy, sz, N, sN, bg; the
+caller thresholds p (rule(...) takes p_min, a lower bound only: the final threshold is a free choice).
 
 Rules
   merge      offset-aware merging (the pipeline's rule): every pixel with p > cand_th is a candidate with its own predicted (x, y, z). Candidates whose
@@ -23,30 +22,18 @@ import torch.nn.functional as F
 EXTRA = ()
 
 
-# channel count of a V1Net-family output -> (n parameters, T per-frame bg maps): V1Net (3D) 11, V1NetI 23; with bg_frames = 6 the
-# 6 per-frame background maps are appended (17 / 29)
-LAYOUTS = {11: (5, 0), 23: (11, 0), 17: (5, 6), 29: (11, 6)}
-
-
 def layout(channels):
-    """-> (n, T) of an output with `channels` channels (LAYOUTS; otherwise n = (channels - 1) // 2, T = 0, the previous rule)."""
-    channels = int(channels)
-    return LAYOUTS.get(channels, ((channels - 1)//2, 0))
+    """-> n parameters of a detection-network output with `channels` = 1 + 2 n channels (3D: 11 -> 5)."""
+    return (int(channels) - 1)//2
 
 
 def grid_from_v1net(out, model=None):
-    """V1Net output [B, 1, 1 + 2 n (+ T), H, W] (p, mu x y z bg N, sigma ...; 3D) -> grid G. A V1NetI output (more channels: N_0.. N_5)
-    additionally gives 'extra' / 'sextra' (the per-frame intensities); a bg_frames = T model's T per-frame background maps give
-    'bg_t' [T, B, H, W] (G['bg'] = their sum, the window background)."""
+    """V1Net output [B, 1, 1 + 2 n, H, W] (p, mu x y z bg N, sigma ...; 3D) -> grid G."""
     o = out[:, 0]
-    n, T = layout(o.shape[1])
+    n = layout(o.shape[1])
     G = dict(p=o[:, 0])
     for i, nm in enumerate(['x', 'y', 'z', 'bg', 'N']):
         G[nm] = o[:, 1 + i]; G['s' + nm] = o[:, 1 + n + i]
-    if n > 5:
-        G['extra'] = o[:, 6:1 + n].transpose(0, 1); G['sextra'] = o[:, 6 + n:1 + 2*n].transpose(0, 1)
-    if T:
-        G['bg_t'] = o[:, 1 + 2*n:1 + 2*n + T].transpose(0, 1)
     return G
 
 
@@ -78,11 +65,6 @@ def _rows(G, pa, mask, vals=None):
     r = dict(b=b, iy=iy, ix=ix, p=pa[b, iy, ix])
     for nm in _NAMES:
         r[nm] = (G[nm] if vals is None else vals[nm])[b, iy, ix]
-    if 'extra' in G:
-        r['extra'] = (G['extra'] if vals is None else vals['extra'])[:, b, iy, ix].T
-        r['sextra'] = (G['sextra'] if vals is None else vals['sextra'])[:, b, iy, ix].T
-    if 'bg_t' in G:
-        r['bg_t'] = (G['bg_t'] if vals is None else vals['bg_t'])[:, b, iy, ix].T
     return r
 
 
@@ -134,13 +116,7 @@ def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
     prec = weight == 'prec'
     sig = dict(x='sx', y='sy', z='sz', N='sN')
     psum = torch.zeros_like(p)
-    ext = G.get('extra')
-    E = 0 if ext is None else ext.shape[0]
     xw = {nm: [pw*0, pw*0, pw*0] for nm in ['x', 'y', 'z', 'N', 'bg']}           # sum w, sum w v, sum w^2 s^2 (bg: p-weighted, no sigma)
-    ex = [[pw*0, pw*0, pw*0] for _ in range(E)]
-    bgt = G.get('bg_t')
-    TB = 0 if bgt is None else bgt.shape[0]
-    bx = [pw*0 for _ in range(TB)]                 # per-frame bg maps: p-weighted like bg (same weights -> sum_t bg_t = bg exactly)
 
     def acc(wij, shifted):
         """seed perspective: wij [B, H, W] membership weight of the neighbour (or self) times its p; shifted(t) = the neighbour's value."""
@@ -151,11 +127,6 @@ def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
             w = wij/sg.clamp(min=1e-4)**2 if (prec and nm in sig) else wij
             v = shifted(G[nm])
             xw[nm][0] = xw[nm][0] + w; xw[nm][1] = xw[nm][1] + w*v; xw[nm][2] = xw[nm][2] + w*sg
-        for e in range(E):
-            sg = shifted(G['sextra'][e]); w = wij/sg.clamp(min=1e-4)**2 if prec else wij
-            ex[e][0] = ex[e][0] + w; ex[e][1] = ex[e][1] + w*shifted(ext[e]); ex[e][2] = ex[e][2] + w*sg
-        for t in range(TB):
-            bx[t] = bx[t] + wij*shifted(bgt[t])
 
     ident = lambda t: t
     acc(pw*seeds.float(), ident)
@@ -171,10 +142,6 @@ def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
         w0, w1, w2 = xw[nm]; w0 = w0.clamp(min=1e-12)
         vals[nm] = w1/w0
         if nm in sig: vals[sig[nm]] = w2/w0
-    if E:
-        vals['extra'] = torch.stack([e[1]/e[0].clamp(min=1e-12) for e in ex]); vals['sextra'] = torch.stack([e[2]/e[0].clamp(min=1e-12) for e in ex])
-    if TB:
-        vals['bg_t'] = torch.stack(bx)/xw['bg'][0].clamp(min=1e-12)
     for nm in _NAMES:
         vals.setdefault(nm, G[nm])
     return _rows(G, pc, mask, vals)

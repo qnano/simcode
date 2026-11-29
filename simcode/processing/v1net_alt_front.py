@@ -6,8 +6,8 @@ The per-frame read-out (int.json "mode"):
   'jsolve'     model C (simcode.v1net.joint_learned.JointLearnedNet, the joint solve with learned weights): the detections with
                p >= the model's p_joint jointly (I_t, full 6 x 6 covariance L, per-frame bg_t at the detection); detections below p_joint:
                their own read-out with the learned weights and all joint-set emitters fixed at the solve (JointLearnedNet.own_readout),
-               L = diag(sandwich sd). Config key "jsolve": the jsolve.pt (jsolve.json next to it); optional "solve": 'soft' (default,
-               as trained) | 'nnls'. 'mean' templates only (the pass-1 front has no per-frame pattern angle).
+               L = diag(sandwich sd). Config key "jsolve": the jsolve.pt (jsolve.json next to it); optional "solve": 'soft' (the
+               only one: the exact NNLS of the previous design was removed). 'mean' templates only.
 
 Config (run_uncalibrated --v1net_int <json>, model.json key v1net_int): {"mode": "jsolve", "base" (A's v1net.pt: checked against the
 model's network), "jsolve", "solve", "p_joint" (optional; default the model's), "allow_neg_trough" (the pattern stage)}. The read-outs
@@ -63,6 +63,8 @@ class V1AltFront(V1Front):
             self.C.load_state_dict(torch.load(C['jsolve'], map_location=dev)); self.C.eval()
             self.JFc = self.C.make_fitter(M['calib'], S=self.C.S, bg_poly=self.C.K, n_irls0=self.C.n_irls0, device=dev)
             self.p_joint = float(C.get('p_joint', M['p_joint'])); self.jsolve_mode = C.get('solve', 'soft')
+            if self.jsolve_mode != 'soft':
+                raise ValueError(f"v1net_int solve {self.jsolve_mode!r}: 'soft' (the NNLS solve of the previous design was removed, docs/DESIGN_HISTORY.md)")
             self.JL = JL
         self.stats = dict(n_unconverged=0, n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
         self._cache_a_maps = True        # one forward of the detection network per batch (its maps feed the rows and the read-out)
@@ -75,7 +77,7 @@ class V1AltFront(V1Front):
         I = torch.zeros(n, T, device=dev); L = torch.zeros(n, T, T, device=dev); bg_t = torch.zeros(n, T, device=dev)
         rn2b = rn2[None].expand(frames.shape[0], *rn2.shape)
         det = {k: d_raw[k][ih] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}       # the solve sees A's raw sigmas
-        o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, solve=self.jsolve_mode, extra=True, bg_t0=self._bg_t0)
+        o = self.C(frames, head, feat, bgA, det, self.JFc, rn2b, extra=True)
         self.stats['n_unconverged'] += o['n_unconverged']
         I[ih] = o['I'].float(); L[ih] = o['L'].float(); bg_t[ih] = o['bg_t'].float()
         if self.cfg.get('use_refined_z') and 'xyz' in o:
@@ -101,7 +103,6 @@ class V1AltFront(V1Front):
                 raise RuntimeError('v1net_int: A\'s detections differ from the rows')
             self.stats['n_checked'] += 1
         bgA = out[:, 0, 4]                       # A's window-sum background map
-        self._bg_t0 = self.JL.a_bg_frames(self.A, out)     # A's per-frame bg maps (bg_frames 6 base) or None: the jsolve start
         n = len(d['b']); self.stats['n'] += n
         d = dict(d)
         I, L, bg_t = self._jsolve(frames, head, feat, bgA, d, d_raw, ctx['rn2'])

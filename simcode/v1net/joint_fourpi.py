@@ -30,9 +30,8 @@ Learned parts (zero-initialised: step 0 = the Poisson-weighted solve):
   * weight / background network on the native channel fields (channels as batch + channel one-hot; frames, b0, pass-0 own-model field,
     pass-0 weighted residual) -> per pixel, frame and channel: log-weight m (hard clamp +-logw_clamp, default 4 as jsolve_v4b; options
     logw_soft / logw_center) and background correction eta (learn_bg; option bg_qmax): W = exp(m) / (mu0 + vread), b~ = b0 + eta sqrt(b0 + 1).
-  * background start b0 (bg_start): the final setup (jsolve_v4b, 2026-11-28) uses a bg_frames 1 detection network: its window bg map
-    warped into each channel x f_tc, the (frame, channel) share of the crop medians (native_bg_start_window); a bg_frames 6 network's
-    per-frame maps x the channel share (native_bg_start) stay available. The fitted affine plane per window / frame / channel absorbs
+  * background start b0 (bg_start): the detection network's window bg map warped into each channel x f_tc, the (frame, channel) share
+    of the crop medians (native_bg_start_window). The fitted affine plane per window / frame / channel absorbs
     the smooth start error, the learned correction the rest.
   * per-detection covariance head (patch trunk on the target's 24 patches: frames, weighted residual, model of the others; own
     template; scalars) -> Lb_tc = chol(D S_tc D + 1e-3 diag(S_tc)), D = diag(exp(a_t + a_ck)), a in [-1, 3]. The coefficients are NOT
@@ -203,24 +202,6 @@ def _pair_window(Ap, bj, Rexp_j, R_i, Bs):
     return _ckpt(lambda Ap_: Ap_[bj[:, None, None], Rexp_j[:, :, None], R_i[:, None, :]].permute(0, 3, 4, 1, 2) @ Bs, Ap)
 
 
-def native_bg_start(bgreg, grids, frames, stacked=False):
-    """registered per-frame background maps of the detection network bgreg [B, T, H, W] (sum; or [B, T*C, H, W] stacked) ->
-    native per-channel start b0 [B, T, C, H, W]: bilinear at each native pixel's ch0 position (grids [B, C, H, W, 2], forward
-    map), x the channel share s_tc = median(frame t, c) / sum_c median (stacked: the channel's own map, no share)."""
-    B, T, C, H, W = frames.shape
-    out = torch.zeros(B, T, C, H, W, device=frames.device)
-    if stacked:
-        bg = bgreg.reshape(B, T, C, *bgreg.shape[-2:])
-        for c in range(C):
-            out[:, :, c] = F.grid_sample(bg[:, :, c].float(), grids[:, c], mode='bilinear', padding_mode='border', align_corners=True)
-        return out
-    med = frames.reshape(B, T, C, -1).median(-1).values.clamp(min=1e-3)
-    share = med/med.sum(2, keepdim=True)
-    for c in range(C):
-        out[:, :, c] = F.grid_sample(bgreg.float(), grids[:, c], mode='bilinear', padding_mode='border', align_corners=True)*share[:, :, c, None, None]
-    return out
-
-
 def frame_channel_fractions(frames):
     """per-(frame, channel) share f_tc [B, T, C] of the window background (sums to 1 over the T x C frame / channel crops): the median of
     each native frame / channel crop (photons) over the whole crop / tile, / its sum over the window's frames and channels. The 4Pi form
@@ -246,25 +227,16 @@ def native_bg_start_window(bgA, grids, frames, sanitize=True):
     return out
 
 
-BG_STARTS = ('auto', 'frames', 'window')
+BG_STARTS = ('auto', 'window')
 
 
 def bg_start(A, out, grids, frames, stacked=False, mode='auto'):
-    """background start of the 4Pi joint intensity solve from the detection network A's output (out = A(frames_registered)):
-    mode 'auto' (default): A's per-frame maps x the channel share (native_bg_start) for a bg_frames > 1 network, else A's window
-    bg map x f_tc (native_bg_start_window; the jsolve_v4b start, the final setup's bg_frames 1 network); 'frames': the per-frame path
-    (requires a bg_frames > 1 network); 'window': A's window bg map x f_tc for any network (a bg_frames > 1 network's window map is the
-    sum of its per-frame maps)."""
-    from .joint_learned import a_bg_frames
+    """background start of the 4Pi joint intensity solve from the detection network A's output (out = A(frames_registered)): A's window
+    bg map x f_tc (native_bg_start_window; mode 'auto' = 'window'). The per-frame start of a bg_frames > 1 network ('frames') was removed
+    with those networks (docs/DESIGN_HISTORY.md)."""
     if mode not in BG_STARTS:
-        raise ValueError(f'bg_start {mode!r}: one of {BG_STARTS}')
-    bgreg = a_bg_frames(A, out)
-    if mode == 'frames' and bgreg is None:
-        raise ValueError("bg_start 'frames': the detection network has no per-frame background maps (bg_frames 1)")
-    if bgreg is not None and mode in ('auto', 'frames'):
-        return native_bg_start(bgreg, grids, frames, stacked=stacked)
-    bgA = bgreg.sum(1) if bgreg is not None else out[:, 0, 4]
-    return native_bg_start_window(bgA, grids, frames)
+        raise ValueError(f"bg_start {mode!r}: one of {BG_STARTS} (the per-frame start 'frames' of bg_frames > 1 networks was removed)")
+    return native_bg_start_window(out[:, 0, 4], grids, frames)
 
 
 def model_image(a, G):

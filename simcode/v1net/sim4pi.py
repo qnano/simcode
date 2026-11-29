@@ -146,9 +146,6 @@ class Sim4Pi6:
         h = self.halo
         return tensor[..., h:-h, h:-h] if h else tensor
 
-    def bg_frames(self, scene):
-        return scene['bg'].float()
-
     def angles(self, scene):
         B = scene['frames'].shape[0]
         a = torch.tensor([0, 0, 0, 1, 1, 1], device=scene['frames'].device)
@@ -156,15 +153,12 @@ class Sim4Pi6:
             a = a.repeat_interleave(4)
         return a[None].expand(B, -1).long()
 
-    def make(self, scene, bg_frames=1):
+    def make(self, scene):
         lab = self.labels(scene)
         frames = scene['frames'].float()
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
-        t = build_targets(act, xyz, p['bg'], p['N'])
-        if bg_frames > 1:
-            t = (t, self.supervised_grid(self.bg_frames(scene)))
-        return frames, t
+        return frames, build_targets(act, xyz, p['bg'], p['N'])
 
     # ------------------------------------------------------------------ joint-solve helpers
     def native_centres(self, scene, b, cx, cy):

@@ -4,9 +4,8 @@ CPU tests run anywhere; the JointFourPi tests need a GPU and the 4Pi PSF <4Pi wo
 Run: CUDA_VISIBLE_DEVICES=<gpu> python tests/test_fourpi_v4b.py <4Pi work folder>  (or pytest tests/test_fourpi_v4b.py --work4pi <dir>)
 
   test_frame_channel_fractions  f_tc follows the true per-(frame, channel) share of the background (Poisson + read noise), sums to 1
-  test_bg_start                 'auto' = the per-frame path (bit for bit) for a bg_frames 6 network, the window x f_tc path for a
-                                bg_frames 1 network (b0 = warped bgA x f_tc, sum_tc b0 = bgA on identity grids); 'window' on a bg_frames 6
-                                network uses the sum of its maps; 'frames' on a bg_frames 1 network raises
+  test_bg_start                 'auto' = 'window' = the window x f_tc path (b0 = warped bgA x f_tc, sum_tc b0 = bgA on identity
+                                grids); the removed per-frame start 'frames' raises
   test_logw_options             defaults (logw_soft / logw_center / bg_qmax off) = explicit off, bit for bit; logw_soft keeps |m| < c and
                                 the gradient beyond the bound; logw_center: a common offset of the raw log-weights leaves Y unchanged;
                                 bg_qmax bounds eta; the default bound is 4 (jsolve_v4b)
@@ -50,14 +49,6 @@ def test_bg_start(work4pi=None):
     B, T, C, H, W = 2, 6, 4, 32, 40
     frames = 1 + torch.rand(B, T, C, H, W, generator=g)*torch.rand(1, T, C, 1, 1, generator=g)*3
     grids = _ident_grids(B, C, H, W)
-    # bg_frames 6 network: per-frame maps follow p, mu (5), sigma (5)
-    A6 = SimpleNamespace(gmm_params=5, bg_frames=6)
-    out6 = torch.rand(B, 1, 11 + 6, H, W, generator=g)*5
-    b_auto = J4.bg_start(A6, out6, grids, frames)
-    b_ref = J4.native_bg_start(out6[:, 0, 11:17], grids, frames)
-    assert torch.equal(b_auto, b_ref) and torch.equal(J4.bg_start(A6, out6, grids, frames, mode='frames'), b_ref)
-    bw6 = J4.bg_start(A6, out6, grids, frames, mode='window')
-    torch.testing.assert_close(bw6.sum((1, 2)), out6[:, 0, 11:17].sum(1), rtol=1e-3, atol=1e-4)
     # bg_frames 1 network: window bg = channel 4 (x, y, z, bg, N)
     A1 = SimpleNamespace(gmm_params=5, bg_frames=1)
     out1 = torch.rand(B, 1, 11, H, W, generator=g)*20
@@ -65,6 +56,7 @@ def test_bg_start(work4pi=None):
     f = J4.frame_channel_fractions(frames)
     torch.testing.assert_close(b1, out1[:, 0, 4][:, None, None]*f[..., None, None], rtol=1e-3, atol=1e-4)
     torch.testing.assert_close(b1.sum((1, 2)), out1[:, 0, 4], rtol=1e-3, atol=1e-4)
+    torch.testing.assert_close(J4.bg_start(A1, out1, grids, frames, mode='window'), b1, rtol=0, atol=0)
     try:
         J4.bg_start(A1, out1, grids, frames, mode='frames'); raise AssertionError('expected ValueError')
     except ValueError:

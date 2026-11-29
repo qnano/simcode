@@ -133,13 +133,6 @@ class Sim6:
         act[fov, pos] = 1.
         return act, out
 
-    def bg_frames(self, scene):
-        """[B, 6, H, W] true per-frame background map of the input window (photoelectrons / px / frame): the simulator's expected
-        background of every frame (AcquisitionSim.background: per-FOV level x per-angle factor x per-frame jitter, + the temporal
-        fluctuation fields in 'fluct' mode), i.e. the background part of the Poisson mean of the rendered frames. Summed over the 6 frames
-        it is the window map of the 'bg' labels."""
-        return scene['bg'][:, self.mid*W:(self.mid + 1)*W].float()
-
     def angles(self, scene):
         """[B, 6] pattern angle (step // 3) of every frame of the input window."""
         return (scene['steps'][:, self.mid*W:(self.mid + 1)*W]//3).long()
@@ -148,14 +141,10 @@ class Sim6:
         h = self.halo
         return tensor[..., h:-h, h:-h] if h else tensor
 
-    def make(self, scene, bg_frames=1):
-        """-> (frames [B, 6, H, W], targets (x, y, z, bg, N)); bg_frames > 1 (V1Net(bg_frames=6)): targets = (those GMM targets, the
-        per-frame bg maps [B, 6, H, W], self.bg_frames)."""
+    def make(self, scene):
+        """-> (frames [B, 6, H, W], targets (x, y, z, bg, N))"""
         lab = self.labels(scene)
         frames = scene['frames'][:, self.mid*W:(self.mid + 1)*W].float()
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
-        t = build_targets(act, xyz, p['bg'], p['N'])
-        if bg_frames > 1:
-            t = (t, self.supervised_grid(self.bg_frames(scene)))
-        return frames, t
+        return frames, build_targets(act, xyz, p['bg'], p['N'])

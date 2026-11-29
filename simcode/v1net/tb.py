@@ -182,42 +182,6 @@ class TB:
         w.flush()
         return dict(matched=nm, estimates=ne, gt=ng, **res)
 
-    def bg_frames(self, step, outs, maps, angles=None):
-        """Per-frame background panel bg_frames/ (bg_frames > 1 models; every log interval). Over all pixels of the validation windows:
-        relative RMSE of each frame's map, rms((bg_t - true) / true) (rel_rmse_t{t}; all frames rel_rmse_all), relative bias
-        (rel_bias_all), relative RMSE of the window sum (rel_rmse_window). Frame-to-frame ratio per window (spatial means of the maps):
-        bg_t / bg_0, rms of est - true (ratio_err_t{t}); with the pattern angle of every frame (angles [B, 6] per batch), the angle ratio
-        mean(angle-1 frames) / mean(angle-0 frames) per window: rms error (angle_ratio_rmse), mean error (angle_ratio_bias), the true
-        spread (angle_ratio_true_sd); the same per pixel (angle_ratio_px_rmse). -> scalars."""
-        T = maps[0].shape[1]
-        start = 1 + 2*(self.n_base + self.n_int)
-        est = torch.cat([o[:, 0, start:start+T].float() for o in outs]); tru = torch.cat([m.float() for m in maps])
-        w, res = self.w, {}
-        def put(k, v):
-            res[k] = float(v); w.add_scalar('bg_frames/' + k, float(v), step)
-        rel = (est - tru)/tru
-        for t in range(T):
-            put(f'rel_rmse_t{t}', rel[:, t].pow(2).mean().sqrt())
-        put('rel_rmse_all', rel.pow(2).mean().sqrt()); put('rel_bias_all', rel.mean())
-        put('rel_rmse_window', ((est.sum(1) - tru.sum(1))/tru.sum(1)).pow(2).mean().sqrt())
-        me, mt = est.mean((2, 3)), tru.mean((2, 3))                                           # [N, T] spatial means
-        for t in range(1, T):
-            put(f'ratio_err_t{t}', (me[:, t]/me[:, 0].clamp(min=1e-3) - mt[:, t]/mt[:, 0]).pow(2).mean().sqrt())
-        if angles is not None:
-            a = torch.cat([x.to(est.device) for x in angles]).float()                         # [N, T]
-            ok = (a == 0).any(1) & (a == 1).any(1)
-            if ok.any():
-                a, e, g, me, mt = a[ok], est[ok], tru[ok], me[ok], mt[ok]
-                m = lambda v, k: (v*(a == k)).sum(1)/(a == k).sum(1)
-                re, rt = m(me, 1)/m(me, 0).clamp(min=1e-3), m(mt, 1)/m(mt, 0)
-                put('angle_ratio_rmse', (re - rt).pow(2).mean().sqrt()); put('angle_ratio_bias', (re - rt).mean())
-                put('angle_ratio_true_sd', rt.std())
-                ap = a[:, :, None, None]
-                mp = lambda v, k: (v*(ap == k)).sum(1)/(ap == k).sum(1)
-                put('angle_ratio_px_rmse', (mp(e, 1)/mp(e, 0).clamp(min=1e-3) - mp(g, 1)/mp(g, 0)).pow(2).mean().sqrt())
-        w.flush()
-        return res
-
     def int_crlb(self, step, d, z, t, cr):
         """Per-frame intensity panel int_crlb/ (every tb_crlb_every steps): per bin of the frame's label photons N_i (NI_BINS), RMSE of N_i,
         the RMS CRLB (gt_ni_crlb), their ratio (1 = at the bound), mean error / RMS CRLB (bias), z-score std / mean ((N_i est - true) / sigma_i);

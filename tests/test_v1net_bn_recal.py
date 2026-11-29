@@ -5,7 +5,7 @@ import pytest
 torch = pytest.importorskip('torch')
 
 TINY = dict(window=6, enable3D=True, unet_shared_features=(4, 8), unet_combiner_features=(4, 8, 16), unet_combiner_output_features=8,
-            output_head_features=2, bg_frames=6)
+            output_head_features=2)
 
 
 def nets():

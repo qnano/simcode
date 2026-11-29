@@ -4,7 +4,7 @@ SIMCODE_DDP_BACKEND=gloo, SIMCODE_DDP_DEVICE=0), tiny network, 32 px scenes:
   * rank 0 alone writes the log / checkpoints, config.resolved.json records world size 2, batch 2 per rank (global 4);
   * the two ranks simulate different 4Pi scenes (seed + rank x 1000003) and the run resumes from last.ckpt under torchrun and in a
     single process; the saved weights load strictly in the pipeline loader (infer.load_model, no 'module.' prefix);
-  * bg_frames 6 (per-frame background maps, the final recipe) and the detected-photon labels go through the DDP path.
+  * the detected-photon labels go through the DDP path.
 Run: CUDA_VISIBLE_DEVICES=<one GPU> python -m pytest tests/test_fourpi_ddp.py [--work4pi <dir>] (default the v5 4Pi work folder)."""
 import json
 import os
@@ -21,7 +21,7 @@ PSF = f'{WORK4PI}/psf4pi/NPC_pol.json'
 REG_WORK = os.path.expanduser('~/simcode2/out/fourpi_pol_retrain')       # the 4Pi work folder with smlm/reg (registration maps)
 pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA'),
               pytest.mark.skipif(not (os.path.exists(PSF) and os.path.isdir(REG_WORK)), reason='4Pi PSF / registration work folder not available')]
-SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, input_scale=0.01, input_offset=3, bg_frames=6,
+SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, input_scale=0.01, input_offset=3,
                unet_shared_features=[8, 16], unet_combiner_features=[8, 16, 32], unet_combiner_output_features=16, output_head_features=8)
 
 

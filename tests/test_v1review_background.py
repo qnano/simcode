@@ -7,7 +7,7 @@ from simcode.processing.v1net_alt_front import V1AltFront
 def test_c_reports_background_used_in_low_probability_residual():
     f = V1AltFront.__new__(V1AltFront)
     f.stats, f.p_joint, f.jsolve_mode, f.cfg = Counter(), .5, 'soft', {}
-    f.JFc = f._bg_t0 = None
+    f.JFc = None
     frames = torch.ones(1, 6, 8, 8)
     class Readout:
         def __call__(self, *args, **kwargs):

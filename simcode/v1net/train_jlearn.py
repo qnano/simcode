@@ -2,19 +2,19 @@
 
 python -m simcode.v1net.train_jlearn --config RUN/run.json [--steps N --out DIR]
 
-Per step: a batch of live scenes (the base recipe: live args.json, size, label_min, photon_label), A (eval mode, no gradients; a bg_frames = 6 base also gives
-the per-frame background start, joint_learned.a_bg_frames) -> its
+Per step: a batch of live scenes (the base recipe: live args.json, size, label_min, photon_label), A (eval mode, no gradients) -> its
 detections (pipeline default rule 'merge'); the joint set = merged p >= p_joint; ALL of them enter the joint solve of their window.
 Loss targets: the joint-set detections matched to labels (tb.match's Hungarian rule, 1 px / 0.5 um) get the NLL of their true per-frame
 N_i ('detected' photons); unmatched detections (false positives, split duplicates, emitters below the label cut) are emitters of the
-solve (they take flux) without a target. Background term: the learned per-frame bg map vs the scene's true per-frame bg map (all pixels).
+solve (they take flux) without a target.
 Validation: val_batches fixed held-out batches (seed + 7), joint set and matched set as in training (p_joint); int_crlb/ panel by TRUE
 N_i (tb.int_crlb), bias / RMSE vs CRLB by ESTIMATED N_i (jsolve/), z-scores, fraction slope, NLL; the step-0 validation is the
-zero-initialised model = the Poisson-weighted soft-NN joint solve with the Fisher covariance (+ 3 % common-mode term).
+zero-initialised model = the Poisson-weighted joint solve with the Fisher covariance (+ 3 % common-mode term).
 
 Config keys: live, seed, batch, size, halo, label_min, photon_label, calib, base, model {JointLearnedNet kwargs}, steps, lr, weight_decay,
-warmup, decay_every, decay_gamma, grad_clip, w_bg, w_frac, w_slope, slope_bins, w_solve (default 0: the NLL anchor of I_solve, jsolve_loss), p_joint, val_batches, log_every, save_every, out, resume, psf_template
-('mean' | 'per_angle').
+warmup, decay_every, decay_gamma, grad_clip, w_slope, slope_bins, w_ve (default 0.02: the sparsity prior of the excess variance), p_joint,
+val_batches, log_every, save_every, out, resume, sigma_scale. Keys of the previous design (w_bg, w_frac, w_solve, psf_template) are
+accepted only with the final value (0, 0, 0, 'mean': RETIRED_CFG).
 Outputs: out/jsolve.pt (state dict), out/jsolve.json (model kwargs, base, calib, psf_template, p_joint), last.ckpt, train.log, tb/.
 Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jlearn --config RUN/run.json
 (simcode.v1net.ddp: per-rank scenes, ddp_batch, the jsolve_loss of the global batch (means over the matched emitters
@@ -62,7 +62,7 @@ def fraction_slope(e, t):
 
 
 def prepare(S, A, sc, p_joint, calibration=None):
-    """scene -> dict: frames, A's head / feat / bg map, det (joint set), ie (matched index into det), tgt Ni, ig, labels, rn2, bg_true, angle."""
+    """scene -> dict: frames, A's head / feat / bg map, det (joint set), ie (matched index into det), tgt Ni, ig, labels, rn2."""
     lab = S.labels(sc)
     sl = slice(S.mid*6, (S.mid + 1)*6)
     frames = sc['frames'][:, sl].float()
@@ -71,12 +71,10 @@ def prepare(S, A, sc, p_joint, calibration=None):
     det = JL.det_dict(r)
     ie, ig = PI.match_rows(r, lab)
     dev = frames.device
-    ang = (sc['steps'][:, sl].long()//3)[det['b'].long()]
-    bg_t0 = JL.a_bg_frames(A, out)                    # A's per-frame bg maps (bg_frames 6 base) or None
     return dict(frames=frames, head=head, feat=feat, bgA=out[:, 0, 4], det=det, ie=torch.as_tensor(ie, device=dev, dtype=torch.long),
                 ig=ig, Ni=lab['Ni'][torch.as_tensor(ig, device=dev, dtype=torch.long)].float(), lab=lab,
                 rn2=(sc['rn'][:, 0].float()**2) if sc.get('rn') is not None else torch.tensor(0., device=dev),
-                bg_true=sc['bg'][:, sl].float(), angle=ang, bg_t0=bg_t0, n_det=len(r['p']), n_gt=len(lab['x']))
+                n_det=len(r['p']), n_gt=len(lab['x']))
 
 
 def make_sim(cfg, seed, batch):
@@ -95,14 +93,14 @@ def prefetch_source(cfg, seed, batch, steps):
 
 
 def compute_train_loss(o, v, cfg, C, red=None):
-    """Assemble matched-emitter + per-pixel outputs for JL.jsolve_loss, forwarding ve_ratio and w_ve."""
+    """matched-emitter outputs + ve_ratio for JL.jsolve_loss"""
     ie = v['ie']
-    oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'], I_solve=o['I_solve'][ie], var_solve=o['var_solve'][ie])
-    if 've_ratio' in o:
-        oo['ve_ratio'] = o['ve_ratio']
-    return JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'] if C.learn_bg else 0., cfg['w_frac'], cfg['w_slope'],
-                          cfg['slope_bins'], w_solve=cfg['w_solve'], w_ve=cfg.get('w_ve', 0.),
-                          **({'red': red} if red else {}))
+    oo = dict(I=o['I'][ie], L=o['L'][ie], ve_ratio=o['ve_ratio'])
+    return JL.jsolve_loss(oo, v['Ni'], cfg['w_slope'], cfg['slope_bins'], w_ve=cfg['w_ve'], **({'red': red} if red else {}))
+
+
+# config keys of the previous design: accepted only with the final value (docs/DESIGN_HISTORY.md)
+RETIRED_CFG = dict(w_bg=0., w_frac=0., w_solve=0., psf_template='mean')
 
 
 def est_binned(d, e, cr):
@@ -122,9 +120,14 @@ def main(argv=None):
     ap.add_argument('--steps', type=int); ap.add_argument('--out', type=Path)
     a = ap.parse_args(argv)
     cfg = dict(seed=20261127, batch=32, size=64, halo=0, label_min=None, photon_label='detected', model={}, steps=30000, lr=5e-4,
-               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_bg=0.1, w_frac=0., w_slope=0., slope_bins=None, w_solve=0., w_ve=0., p_joint=0.5,
-               val_batches=16, log_every=500, save_every=5000, resume=True, psf_template='mean', prefetch_workers=0)
+               weight_decay=1e-4, warmup=500, decay_every=8000, decay_gamma=0.5, grad_clip=1.0, w_slope=0., slope_bins=None, w_ve=0.02, p_joint=0.5,
+               val_batches=16, log_every=500, save_every=5000, resume=True, prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
+    bad = {k: cfg[k] for k in RETIRED_CFG if k in cfg and cfg[k] != RETIRED_CFG[k]}
+    if bad:
+        raise ValueError(f'train_jlearn: {bad}: options of the previous design of the joint intensity solve, removed (docs/DESIGN_HISTORY.md); '
+                         f'only {RETIRED_CFG} is accepted')
+    cfg.update(RETIRED_CFG)
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
     ctx = ddp.Context().init()
@@ -139,8 +142,7 @@ def main(argv=None):
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         C = JL.JointLearnedNet(**mk).to(dev)
-    jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=cfg['psf_template'], device=dev)
-    per_angle = cfg['psf_template'] == 'per_angle'
+    jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, device=dev)
     S = make_sim(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg))
     from .sigma_scale import load as load_scale
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
@@ -169,7 +171,7 @@ def main(argv=None):
         s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
 
     def run(v):
-        return C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], v['angle'] if per_angle else None, bg_t0=v['bg_t0'])
+        return C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'])
 
     def validate(step):
         C.eval()
@@ -184,8 +186,7 @@ def main(argv=None):
                 D.append(e - t); Z.append((e - t)/o['sig'][ie].cpu().numpy()); Tt.append(t); E.append(e); NL.append(nll.cpu().numpy())
                 D0.append(o['I0'][ie].cpu().numpy() - t); SCL.append(o['scale'][ie].cpu().numpy())
                 RSOL.append(o['I_solve'][ie].sum(1).cpu().numpy()/np.maximum(t.sum(1), 1e-9))
-                if 've_ratio' in o:
-                    VE.append(o['ve_ratio'].detach().float().cpu().numpy().ravel())
+                VE.append(o['ve_ratio'].detach().float().cpu().numpy().ravel())
                 CR.append(tb.cr_ni[bi][v['ig']])
                 nm += len(t); ng += v['n_gt']
         C.train()

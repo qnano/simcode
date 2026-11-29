@@ -153,7 +153,7 @@ def _compare(source, local, start, stop, n=2, sequential=False):
 
 
 STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2),
-            'base_rank1': dict(stage='base', seed=20261128 + 1000003), 'bg6': dict(stage='base', model=dict(T.SMALL_A, bg_frames=6))}
+            'base_rank1': dict(stage='base', seed=20261128 + 1000003)}
 
 
 @cuda
@@ -161,10 +161,9 @@ STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2
 def test_stream_train6(case):
     from simcode.v1net import train6 as M
     cfg = dict(_cfg('train6'), **STREAMS6[case])
-    bgT = int(cfg['model'].get('bg_frames', 1))
     S = M.make_sim(cfg, cfg['seed'], cfg['batch'])
     start, stop = 3, 8
-    local = ((step, S.make(sc, bgT)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=cfg['mix_presets']), start))
+    local = ((step, S.make(sc)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=cfg['mix_presets']), start))
     _compare(functools.partial(M.prefetch_source, cfg, cfg['seed'], cfg['batch']), local, start, stop)
 
 

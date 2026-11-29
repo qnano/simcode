@@ -5,10 +5,9 @@ python -m simcode.v1net.train_jsolve4pi --config RUN/run.json [--steps N --out D
 Per step: a batch of 4Pi scenes (simcode.v1net.sim4pi.Sim4Pi6: the detection network's live args, size, label_min, photon_label),
 the detection network (eval mode, no gradients) -> its detections (rule 'merge', infer.DEFAULT_RULE_KW; p >= p_nb; z-only sigma
 calibration 'sigma_scale'); native geometry per detection (Sim4Pi6.native_centres: the channel-crop patch centre and sub-pixel rest of
-the candidate pixel, as ChannelFront.patches); background start (bg_start, joint_fourpi.bg_start): 'auto' (default) = for the final
-setup's bg_frames 1 detection network its window bg map warped into each channel x the (frame, channel) share f_tc of the crop medians
-(the widefield jsolve_v4b start; native_bg_start_window), for a bg_frames 6 network its per-frame registered maps warped into each
-channel x the channel share (native_bg_start); 'window' / 'frames' force one of them. ALL detections are targets and neighbours of the local solves; the loss uses the
+the candidate pixel, as ChannelFront.patches); background start (bg_start, joint_fourpi.bg_start): 'auto' (default) = 'window' = the
+detection network's window bg map warped into each channel x the (frame, channel) share f_tc of the crop medians
+(native_bg_start_window). ALL detections are targets and neighbours of the local solves; the loss uses the
 detections with p >= p_joint matched to labels (tb.match's Hungarian rule, 1 px / 0.5 um): Y* = W_eff . (the emitter's noiseless own
 image in its patches, Sim4Pi6.own_images). Loss: joint_fourpi.fourpi_jsolve_loss (NLL / (T C K) + w_solve anchor + w_bg background
 term over the native pixels + w_slope binned slope terms on the SIM-frame and the interference-channel fractions).
@@ -20,7 +19,7 @@ bound).
 Config keys: live, base (detection network v1net.pt), seed, batch, size, label_min, photon_label, psf (4Pi PSF of the templates;
 default the live args' psf), psf_angle1 (optional per-angle PSF), model {JointFourPi kwargs}, steps, lr, weight_decay, warmup,
 decay_every, decay_gamma, grad_clip, w_bg, w_solve (default 0 since 2026-11-28 = jsolve_v4b: no solve anchor; 1.0 before), w_slope, slope_bins, slope_chan ('linear' default | 'fraction' (the form
-before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window' | 'frames'), prefetch_workers (default 2: scene simulation and prepare in that many
+before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window'), prefetch_workers (default 2: scene simulation and prepare in that many
 worker processes ahead of the trainer, simcode.v1net.prefetch, the same per-step scene stream; 0 = in process; the older key prefetch is
 accepted), prefetch_threads (per worker, default 2), prefetch_depth (default 2), profile (per-stage timings in the log), val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
 2026-11-27: one joint system per window, frame and channel, as the widefield joint intensity solve; JointFourPi.forward_field) | 'local'

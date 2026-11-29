@@ -1,9 +1,8 @@
 """Data-parallel training (simcode.v1net.ddp): the gradient of a 2-rank run on a fixed batch split over the ranks = the single-process
 gradient on the full batch, for the losses of the two trainers:
-  * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, V1NetLoss (window bg, per-frame bg);
+  * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, V1NetLoss;
     also the BatchNorm running statistics after the step = those of the full batch;
-  * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, bg map, fraction, slope terms; with and without the
-    solve anchor w_solve).
+  * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, slope terms; with and without the excess-variance prior w_ve).
 The 2 ranks run on ONE GPU (gloo backend with CUDA tensors; NCCL refuses two ranks on one device), small models / batches: real live
 scenes of the m1809 recipe (live_v3.args.json) and the frozen base_v4 detection network for the intensity trainers.
 Run with CUDA_VISIBLE_DEVICES=<one GPU>; skipped without CUDA or the m1809 files."""
@@ -25,8 +24,8 @@ pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CU
 W = 2
 SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, unet_shared_features=(8, 16), unet_combiner_features=(8, 16, 32),
                unet_combiner_output_features=16, output_head_features=8)
-DET_CASES = [dict(), dict(bg_frames=6)]
-JS_CASES = [dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None), dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None, w_solve=0.5)]
+DET_CASES = [dict()]
+JS_CASES = [dict(w_slope=1., slope_bins=None), dict(w_slope=1., slope_bins=None, w_ve=0.02)]
 JS_MODEL = dict(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False)
 
 
@@ -97,7 +96,7 @@ def test_detection_gradient_equals_full_batch():
     sc, = S.scenes(1)
     D = []
     for case in DET_CASES:
-        f, t = S.make(sc, case.get('bg_frames', 1))
+        f, t = S.make(sc)
         torch.manual_seed(1)
         net = V1Net(**SMALL_A, **case).cuda()
         _perturb(net)
@@ -133,8 +132,8 @@ def _split_js(v, rank):
     det = {key: x[k] for key, x in v['det'].items()}
     det['b'] = det['b'] - lo
     ie = v['ie']; ki = k[ie]
-    out = dict(v, det=det, ie=new[ie[ki]], Ni=v['Ni'][ki], angle=v['angle'][k])
-    for key in ('frames', 'head', 'feat', 'bgA', 'bg_true'):
+    out = dict(v, det=det, ie=new[ie[ki]], Ni=v['Ni'][ki])
+    for key in ('frames', 'head', 'feat', 'bgA'):
         out[key] = v[key][lo:hi]
     if torch.is_tensor(v['rn2']) and v['rn2'].ndim:
         out['rn2'] = v['rn2'][lo:hi]
@@ -143,7 +142,7 @@ def _split_js(v, rank):
 
 def _js_out(o, ie):
     """the loss input of train_jlearn (matched emitters)."""
-    return dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'], I_solve=o['I_solve'][ie], var_solve=o['var_solve'][ie])
+    return dict(I=o['I'][ie], L=o['L'][ie], ve_ratio=o['ve_ratio'])
 
 
 def _js_worker(rank, tmp):
@@ -155,9 +154,9 @@ def _js_worker(rank, tmp):
     for lk, ref in zip(JS_CASES, D['cases']):
         C = JL.JointLearnedNet(input_scale=0.01, input_offset=3., **JS_MODEL).cuda(); C.load_state_dict(ref['sd0']); C.train()
         v = _split_js(D['v'], rank)
-        o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], None, bg_t0=v['bg_t0'])
+        o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'])
         ie = v['ie']
-        loss, _ = JL.jsolve_loss(_js_out(o, ie), v['Ni'], v['bg_true'], red=red, **lk)
+        loss, _ = JL.jsolve_loss(_js_out(o, ie), v['Ni'], red=red, **lk)
         loss.backward()
         ddp.allreduce_grads(C.parameters())
         res.append(dict(loss=float(loss.detach()), n=len(ie), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
@@ -183,13 +182,13 @@ def test_jsolve_gradient_equals_full_batch():
         C = JL.JointLearnedNet(input_scale=0.01, input_offset=3., **JS_MODEL).cuda()
         calibrate_inputs(C, A, S); _perturb(C); C.train()
         sd0 = {k: x.clone() for k, x in C.state_dict().items()}
-        o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'], None, bg_t0=v['bg_t0'])
+        o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'])
         ie = v['ie']
-        loss, parts = JL.jsolve_loss(_js_out(o, ie), v['Ni'], v['bg_true'], **lk)
-        assert 'slope' in parts and 'frac' in parts and (('solve' in parts) == (lk.get('w_solve', 0) > 0)), parts
+        loss, parts = JL.jsolve_loss(_js_out(o, ie), v['Ni'], **lk)
+        assert 'slope' in parts and (('ve' in parts) == (lk.get('w_ve', 0) > 0)), parts
         loss.backward()
         cases.append(dict(sd0=sd0, loss=float(loss.detach()), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
-    keep = ('frames', 'head', 'feat', 'bgA', 'det', 'ie', 'Ni', 'rn2', 'bg_true', 'angle', 'bg_t0')
+    keep = ('frames', 'head', 'feat', 'bgA', 'det', 'ie', 'Ni', 'rn2')
     with tempfile.TemporaryDirectory() as tmp:
         res = _run(_js_worker, dict(cases=cases, v={k: v[k] for k in keep}), Path(tmp))
     assert 0 < res[0]['n'] < len(v['ie'])
