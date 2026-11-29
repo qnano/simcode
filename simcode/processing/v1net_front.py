@@ -70,9 +70,9 @@ class V1Front:
         zfocus = float(cal['focus'])
         rows = []
         ctx = dict(rn2=torch.tensor(cal['rn2'][Y0:Y0 + S, X0:X0 + S], device=dev), X0=X0, Y0=Y0)
+        t_net = time.time()
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]
-            t_ = time.time()
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
             if getattr(self, '_cache_a_maps', False):
                 from simcode.v1net import patch_int as _PI
@@ -84,7 +84,6 @@ class V1Front:
             d_raw = d
             if self.sscale is not None: d = self.SS.apply(self.sscale, d)
             if len(d['b']): d = self.intensities(x, d, d_raw, ctx)
-            sync(); timing['net'] = timing.get('net', 0) + time.time() - t_
             b = d['b']
             if len(b) == 0: continue
             I = d["Ni"]
@@ -107,9 +106,9 @@ class V1Front:
             if 'C' in d:
                 r['C'] = d['C']
                 r['sI'] = (L.square().sum(-1) + d['C'].square().sum(-1)).sqrt()
-            rows.append({k_: v.float().cpu().numpy() if v.is_floating_point() else v.cpu().numpy() for k_, v in r.items()})
-        if rows:
-            R = {key: np.concatenate([r[key] for r in rows]) for key in rows[0]}
+            rows.append({k_: v.float() if v.is_floating_point() else v for k_, v in r.items()})      # on the device until the chunk ends
+        if rows:      # one host copy per column and chunk (2026-11-29, PERF item 10: no per-batch synchronisation)
+            R = {key: torch.cat([r[key] for r in rows]).cpu().numpy() for key in rows[0]}
             R['wstart'] = R['wstart'].astype(np.int64)
         else:
             scalars = 'x y sx sy z sz bzx bzy p phot bg tc frame x_det y_det N_net sN_net'.split()
@@ -117,4 +116,5 @@ class V1Front:
             for key, shape in dict(phot_t=(T,), I=(T,), sI=(T,), L=(T, T), C=(T, 2)).items():
                 R[key] = np.empty((0, *shape), np.float32)
             R.update(wstart=np.empty(0, np.int64), out=np.empty(0, bool))
+        sync(); timing['net'] = timing.get('net', 0) + time.time() - t_net
         return R, dict(X0=X0, Y0=Y0, S=S, own=(own0, own1), loaded=(l0, l1))
