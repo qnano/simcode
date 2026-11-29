@@ -149,3 +149,35 @@ def test_pattern_depth_unbiased_with_allow_neg_trough():
     m_unb, _ = PE.fit_depth(D_unb, D_unb['clean'], K, psi, np.ones(6), eps, 150, verbose=lambda *a: None)
     assert abs(m_unb[0] - m_true) < 0.03, f'Expected unbiased m ~ {m_true}, got {m_unb[0]:.3f}'
     assert abs(m_strict[0] - m_true) > abs(m_unb[0] - m_true), 'Strict I>0 filter should bias dim m'
+
+
+def test_sparse_gram_exact_equivalence():
+    from simcode.v1net import joint_intensity as JI, sparse_gram as SG
+    torch.manual_seed(7)
+    Bn, Tf, H, W, S, K = 3, 6, 64, 64, 15, 3
+    n = 48
+    b = torch.randint(0, Bn, (n,))
+    cx = torch.randint(0, W, (n,))
+    cy = torch.randint(0, H, (n,))
+    g = torch.rand(n, 1, S, S, dtype=torch.float64)
+    w = torch.rand(Bn, Tf, H * W, dtype=torch.float64) + 0.1
+    resid = torch.randn(Bn, Tf, H * W, dtype=torch.float64)
+    Pk = JI.poly_basis(H, W, K, 'cpu', dtype=torch.float64)
+    bg = torch.randn(Bn, Tf, H * W, dtype=torch.float64)
+    u_e = torch.rand(n, Tf, dtype=torch.float64) * 50.0
+
+    G, slot, _ = JI.design(g, b, cx, cy, Bn, H, W)
+    N = G.shape[2]
+    Gf = torch.cat([G, Pk[None, None].expand(Bn, 1, K, H * W)], 2).expand(Bn, Tf, N + K, H * W)
+    u_full = torch.zeros(Bn, Tf, N + K, dtype=torch.float64); u_full[b, :, slot] = u_e
+    mu_d = bg + torch.einsum('btj,btjq->btq', u_full, Gf)
+    Gw = Gf * w[:, :, None]
+    A_d = torch.einsum('btiq,btjq->btij', Gw, Gf)
+    r_d = torch.einsum('btiq,btq->bti', Gw, resid)
+
+    slot2, N2 = JI.pack(b, Bn)
+    mu_s = SG.scatter_add_stamps(bg, g, b, cx, cy, u_e, H, W)
+    A_s, r_s = SG.sparse_gram(g, b, slot2, cx, cy, Bn, max(N2, 1), w, resid, Pk, H, W)
+    assert (mu_s - mu_d).abs().max() < 1e-11
+    assert (A_s - A_d).abs().max() < 1e-11
+    assert (r_s - r_d).abs().max() < 1e-11
