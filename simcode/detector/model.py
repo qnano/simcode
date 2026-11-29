@@ -1,178 +1,118 @@
-"""
-The detector network of the 4Pi baseline front (processing/fourpi.py front 'v10', analysis/fourpi/train_det4pi.py) and of the first
-design's pass 1 and pass 2 (one class, `Detector`; the pass-2 detector is the same network with illumination inputs).
-
-Fully convolutional U-Net (3 levels, residual blocks, GroupNorm) on a T-frame window (photons [B,T,H,W]) -> per pixel of the
-native 108 nm grid: detection logit, sub-pixel offset (dx, dy) in [-1.5, 1.5] px relative to the pixel centre, log-sigma
-of the offset. Input: a per-frame stem (2 conv layers, weights shared over the frames) -> T x stem_ch channels + the
-normalised window mean, fused by the input conv. Normalisation sign(x) log1p(|x| / 30) on photons (layers.blocks.norm_photons);
-the window mean uses the same scale.
-illum = True (pass 2): the illumination pattern estimated after pass 1 as input ([B,2T,H,W], the first design's pass-2 input):
-  the stem's first conv gets 2 extra input channels per frame (frame_t, cos_t, sin_t), so it can demodulate frame t with its
-  own illumination, and the fusion conv gets the 2T illumination maps (cin_il). Trained from a pass-1 detector with these
-  extra weights zero (detector.train), i.e. starting exactly at the pass-1 detector.
-With norm='pixel' (2026-11-21), each residual block normalizes only its channel vector.
-origin=(movie_x, movie_y) aligns the two strided convolutions to the sensor grid. Replicate padding
-on both sides is removed before candidate selection, so offsets and illumination retain crop coordinates.
-Along either axis a classifier output depends on 97 input pixels. For output phases 0..3 the left
-halos are 50,51,48,49 and the right halos are 46,45,48,47 (bilinear upsampling, align_corners=False).
-A bare 64x64 training window therefore includes boundary context at every output.
-Candidate selection: detector/select.py.
-
-Checkpoints ({'model': state dict, 'args': training arguments, 'step'}) are read by load(): pass 1 or pass 2 follows from
-the state dict (the illumination weights cin_il), the channel widths and the window length T (default 6; plain 4Pi: 1)
-from the args; every detector checkpoint since 2026-11-09 has the native-grid output (args 'up' = 1); since 2026-11-15 the
-args carry the tag arch = ARCH.
-init_T(net, sd): a T-frame detector from a 6-frame state dict (the input conv's per-frame slots summed: on T identical
-frames ... the start equals the 6-frame detector on a window of 6 copies of the frame when T = 1).
-"""
-from functools import partial
-
+"""V1Net / V1NetLoss: SFLocalizationModel (preprint v1, smlmtorch) without the intensity U-Net. See __init__.py."""
+import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from simcode.layers.blocks import ResBlock, norm_photons
-from simcode.util.repeatable import upsample_bilinear2
 
-ARCH = 'detector'       # architecture tag of the checkpoints trained since 2026-11-15 (training args 'arch'; earlier ones carry none)
+from .gmm_loss import GMMLoss
+from .unet import UNet, Conv
 
 
-class Detector(nn.Module):
-    def __init__(self, T=6, ch=(48, 96, 160), stem_ch=16, illum=False, dxy_range=1.5, norm='group'):
+def build_targets(active, xyz, bg, photons):
+    """GMM targets [batch, 1, max_spots, 1 + 5]: columns [active, x, y, z, bg, N] (the order of V1Net.param_names).
+    active [B, S] (0/1), xyz [B, S, 3] (x, y: pixels, pixel centre = integer; z: um), bg [B, S], photons [B, S]."""
+    return torch.cat([active[..., None], xyz, bg[..., None], photons[..., None]], dim=-1)[:, None]
+
+
+class V1NetLoss(nn.Module):
+    """The preprint GMM loss (+ count loss) on the centre-frame output; mirrors SFLocalizationModelLoss with num_intensities = 1."""
+    def __init__(self, param_names, **gmm_kwargs):
         super().__init__()
-        self.T, self.illum, self.dxy_range = T, bool(illum), dxy_range
-        self.norm = norm
-        block = partial(ResBlock, norm=norm)
-        c0, c1, c2 = ch
-        self.stem = nn.Sequential(nn.Conv2d(1, stem_ch, 3, padding=1), nn.GELU(),
-                                  nn.Conv2d(stem_ch, stem_ch, 3, padding=1), nn.GELU())
-        self.cin = nn.Conv2d(T * stem_ch + 1, c0, 3, padding=1)
-        self.e0 = nn.Sequential(block(c0), block(c0))
-        self.d1 = nn.Conv2d(c0, c1, 3, stride=2, padding=1)
-        self.e1 = nn.Sequential(block(c1), block(c1))
-        self.d2 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
-        self.e2 = nn.Sequential(block(c2, 1), block(c2, 2))
-        self.u1 = nn.Conv2d(c2, c1, 1)
-        self.r1 = block(c1)
-        self.u0 = nn.Conv2d(c1, c0, 1)
-        self.r0 = block(c0)
-        self.head = nn.Sequential(nn.Conv2d(c0, c0, 3, padding=1), nn.GELU(), nn.Conv2d(c0, 4, 1))
-        nn.init.constant_(self.head[-1].bias, 0.0)
-        with torch.no_grad():
-            self.head[-1].bias[0] = -4.0
-        if illum:      # pass 2: the pass-1 layers above (same construction order) + the illumination inputs
-            self.stem[0] = nn.Conv2d(3, stem_ch, 3, padding=1)
-            self.cin_il = nn.Conv2d(2 * T, c0, 3, padding=1, bias=False)
-            nn.init.zeros_(self.cin_il.weight)
+        self.param_names = param_names
+        self.gmm_loss = GMMLoss(len(param_names), **gmm_kwargs)
+        self.last = {}
 
-    def load_pass1(self, sd):
-        """pass-1 detector state dict -> this pass-2 detector, the illumination weights zero (= the pass-1 detector)"""
-        own = self.state_dict()
-        for k, v in sd.items():
-            if k == 'stem.0.weight':
-                w = torch.zeros_like(own[k]); w[:, :1] = v; own[k] = w
-            else:
-                own[k] = v
-        nn.init.zeros_(self.cin_il.weight)
-        own['cin_il.weight'] = torch.zeros_like(own['cin_il.weight'])
-        self.load_state_dict(own)
-
-    def forward(self, frames, illum=None, *, return_features=False, origin=(0, 0)):
-        """frames [B,T,H,W] photons, illum [B,2T,H,W] (pass 2 only) -> dict logit [B,H,W],
-        dxy [B,2,H,W] (px, rel. to pixel centre), log_sig [B,H,W]. Optionally expose the native-grid activations used by the final
-        classifier (2026-11-21)."""
-        if self.illum and illum is None: raise ValueError('a pass-2 detector needs the illumination maps')
-        B, T, H, W = frames.shape
-        left, top = (origin[0] % 4, origin[1] % 4) if self.norm == 'pixel' else (0, 0)
-        ph, pw = (-H - top) % 4, (-W - left) % 4
-        if ph or pw or left or top:
-            frames = F.pad(frames, (left, pw, top, ph), mode='replicate')
-            if self.illum: illum = F.pad(illum, (left, pw, top, ph), mode='replicate')
-        m = norm_photons(frames.mean(1, keepdim=True))
-        Hp, Wp = frames.shape[-2:]
-        if self.illum:
-            f = norm_photons(frames)
-            s = self.stem(torch.stack([f, illum[:, :T], illum[:, T:]], 2).reshape(B * T, 3, Hp, Wp)).reshape(B, -1, Hp, Wp)
-            x = F.gelu(self.cin(torch.cat([s, m], 1)) + self.cin_il(illum))
-        else:
-            s = self.stem(norm_photons(frames).reshape(B * T, 1, Hp, Wp)).reshape(B, -1, Hp, Wp)
-            x = F.gelu(self.cin(torch.cat([s, m], 1)))
-        if self.norm == 'pixel':
-            x = x.contiguous(memory_format=torch.channels_last)
-        s0 = self.e0(x)
-        s1 = self.e1(self.d1(F.gelu(s0)))
-        x = self.e2(self.d2(F.gelu(s1)))
-        x = upsample_bilinear2(self.u1(F.gelu(x))) + s1
-        x = self.r1(x)
-        x = upsample_bilinear2(self.u0(F.gelu(x))) + s0
-        x = self.r0(x)
-        if return_features:
-            features = self.head[1](self.head[0](F.gelu(x)))
-            o = self.head[2](features)[..., top:top+H, left:left+W]
-        else:
-            o = self.head(F.gelu(x))[..., top:top+H, left:left+W]
-        result = dict(logit=o[:, 0], dxy=torch.tanh(o[:, 1:3]) * self.dxy_range, log_sig=-5.0 + 6.0 * torch.sigmoid(o[:, 3]))
-        if return_features:
-            result['features'] = features[..., top:top+H, left:left+W]
-        return result
+    def forward(self, model_output, targets):
+        return self.gmm_loss(model_output, targets).mean()
 
 
-def focal_w(logits, label, ign, wpos, gamma=2.0, alpha=0.75):
-    """focal loss of the detection logits (label 0 / 1 maps, ign = ignored pixels, wpos = per-pixel positive weights), per positive"""
-    p = torch.sigmoid(logits)
-    ce = F.binary_cross_entropy_with_logits(logits, label, reduction='none')
-    pt = p * label + (1 - p) * (1 - label)
-    w = (alpha * label * wpos + (1 - alpha) * (1 - label)) * (~ign).float()
-    return (w * (1 - pt) ** gamma * ce).sum() / label.sum().clamp(min=1)
+class V1Net(nn.Module):
+    """Shared per-frame U-Net -> combiner U-Net over the window -> main output head (grouped 1x1 convs, one group per output).
+    Input [batch, window, H, W]; output [batch, 1, 1 + 2 * n_params, H, W] = p, mu(x, y[, z], bg, N), sigma(...), global pixel
+    coordinates (x column index, y row index, pixel centre = integer), parameters scaled to physical units like the original.
 
+    cov: a stored kwarg of the removed full-covariance head (cov 'full_xyz', docs/DESIGN_HISTORY.md); only None is accepted.
 
-def crop_arguments(det, origin):
-    """Only pixel-norm calls need the movie-grid phase. Bounded integers also bound compile variants."""
-    if getattr(det, 'norm', 'group') == 'pixel':
-        return {'origin': (origin[0] % 4, origin[1] % 4)}
-    return {}
+    bg_frames / bg_init: stored kwargs of the removed per-frame background maps (bg_frames > 1, docs/DESIGN_HISTORY.md); only bg_frames 1
+    is accepted (bg_init has no effect then).
+    """
+    def __init__(self, window=3, max_intensity=20000., max_bg=100., xyz_scale=(1., 1., 1.), enable3D=True,
+                 unet_shared_features=(48, 96), unet_combiner_features=(48, 96, 192), unet_combiner_output_features=256,
+                 output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None, bg_frames=1, bg_init=2., cov=None):
+        super().__init__()
+        if cov is not None:
+            raise ValueError(f"V1Net cov {cov!r}: the full-covariance head (cov 'full_xyz') was removed (docs/DESIGN_HISTORY.md)")
+        if int(bg_frames) != 1:
+            raise ValueError(f'V1Net bg_frames {bg_frames}: the per-frame background maps (bg_frames > 1) were removed (docs/DESIGN_HISTORY.md); 1 only')
+        xyz_scale = list(xyz_scale)[:3 if enable3D else 2]
+        names = ['x', 'y', 'z'][:len(xyz_scale)]
+        self.param_names = [*names, 'bg', 'N']
+        param_scale = [*xyz_scale, max_bg, max_intensity]
+        self.gmm_params = n = len(param_scale)
+        self.window, self.enable3D = window, enable3D
+        self.input_scale, self.input_offset = input_scale, input_offset
+        self.xy_param_ix = [0, 1]
+        self.bg_ix = len(names)                     # index of 'bg' in param_names
+        self.n_head = n                             # parameters of the main head layout (x, y[, z], bg, N)
+        self.register_buffer('output_scale', torch.tensor([1, *param_scale, *param_scale], dtype=torch.float32), persistent=False)
+        self.eps_features = 1 + n + np.arange(n)
+        self.sigmoid_features = [0, *(1 + n + np.arange(n))]
+        self.tanh_features = np.arange(1, n + 1)
+        act = unet_act if unet_act is not None else nn.ELU()
+        unet_shared_features, unet_combiner_features = list(unet_shared_features), list(unet_combiner_features)
+        self.unet_shared = UNet(1, unet_shared_features, unet_shared_features[0], act, batch_norm=unet_batch_norm)
+        self.unet_combiner = UNet(unet_shared_features[0]*window, unet_combiner_features, unet_combiner_output_features, act,
+                                  batch_norm=unet_batch_norm)
+        main = 1 + 2*n                                   # p, mu, sigma
+        self.output_heads_layer_main = nn.Sequential(
+            Conv(unet_combiner_output_features, output_head_features*main, activation=nn.ELU(), batch_norm=False),
+            nn.Conv2d(output_head_features*main, main, kernel_size=1, stride=1, groups=main))
+        self.apply(self.weight_init)
 
+    @staticmethod
+    def weight_init(m):                                  # kaiming normal, zero bias (as LocalizationModel.weight_init)
+        if type(m) == nn.Conv2d:
+            nn.init.kaiming_normal_(m.weight)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
 
-def n_params(m):
-    return sum(p.numel() for p in m.parameters())
+    def prepare_input(self, images):
+        return ((images.float() - self.input_offset)*self.input_scale)[:, :, None]
 
+    base_modules = ('unet_shared', 'unet_combiner', 'output_heads_layer_main')      # the base (stage-1) modules of every V1Net
 
-def build(args=None, illum=False):
-    """a new detector with the window length T and channel widths of the training arguments (defaults if absent: T = 6)"""
-    args = args or {}
-    return Detector(args.get('T', 6), tuple(args.get('ch', (48, 96, 160))), args.get('stem_ch', 16), illum=illum,
-                    norm=args.get('norm', 'group'))
+    def present_base_modules(self):
+        return list(self.base_modules)
 
+    def head(self, feat):
+        """combiner output [B, F, H, W] -> raw head output [B, 1, C, H, W] in the output layout (before output scaling)."""
+        return self.output_heads_layer_main(feat)[:, None]
 
-def init_T(net, sd):
-    """pass-1 state dict of a detector with another window length -> net (T frames): every weight copied except the
-    input conv, whose per-frame stem slots are summed into one and spread evenly over net's T slots (the window-mean
-    slot copied). For T = 1 the start is the source detector applied to copies of the frame."""
-    own = net.state_dict(); w = sd['cin.weight']; S = net.stem[0].out_channels
-    T0 = (w.shape[1] - 1) // S; T = net.T
-    for k, v in sd.items():
-        if k != 'cin.weight': own[k] = v
-    ws = w[:, :T0 * S].reshape(w.shape[0], T0, S, *w.shape[2:]).sum(1) / T
-    own['cin.weight'] = torch.cat([ws[:, None].expand(-1, T, -1, -1, -1).reshape(w.shape[0], T * S, *w.shape[2:]), w[:, T0 * S:]], 1)
-    net.load_state_dict(own)
+    def apply_output_scaling(self, x):
+        return self._scale_diagonal(x)
 
+    def _scale_diagonal(self, x):
+        x[:, :, self.tanh_features] = x[:, :, self.tanh_features].tanh()
+        x[:, :, self.sigmoid_features] = x[:, :, self.sigmoid_features].sigmoid()
+        x[:, :, self.eps_features] = torch.clip(x[:, :, self.eps_features], min=0) + 1e-3     # DECODE trick: no near-zero sigmas
+        return x*self.output_scale[None, None, :, None, None]
 
-def is_pass2(sd):
-    """True for the state dict of a pass-2 detector (illumination inputs)"""
-    return 'cin_il.weight' in sd
+    def to_global_coords(self, output):
+        _, _, _, height, width = output.shape
+        output = output.clone()
+        output[:, :, 1 + self.xy_param_ix[1]] += torch.arange(height, dtype=torch.float32, device=output.device)[None, None, :, None]
+        output[:, :, 1 + self.xy_param_ix[0]] += torch.arange(width, dtype=torch.float32, device=output.device)[None, None, None, :]
+        return output
 
+    def trunk(self, images):
+        """Shared per-frame features -> combiner -> main head (before output scaling). images [B, window, H, W]."""
+        b, frames, h, w = images.shape
+        assert frames == self.window
+        x = self.prepare_input(images).reshape(b*frames, 1, h, w)
+        x = self.unet_shared(x).reshape(b, -1, h, w)
+        return self.head(self.unet_combiner(x))
 
-def load(ck, dev='cuda'):
-    """detector checkpoint (path; relative paths resolved in the models directory) -> (Detector in eval mode, args).
-    net.illum tells whether it needs the illumination maps (pass 2)."""
-    from simcode.config import resolve
-    c = torch.load(resolve(ck), map_location=dev, weights_only=False)
-    return from_checkpoint(c.get('detector', c), ck, dev)
+    def forward(self, images):
+        return self.to_global_coords(self.apply_output_scaling(self.trunk(images)))
 
-
-def from_checkpoint(c, ck, dev):
-    a = c.get('args') or {}
-    if a.get('arch', ARCH) != ARCH or a.get('up', 1) != 1 or a.get('inp', 'stem') != 'stem':
-        raise ValueError(f"{ck}: detector arch {a.get('arch')!r} / output grid up={a.get('up')} / input {a.get('inp')!r} is not supported (native grid, per-frame stem)")
-    net = build(a, illum=is_pass2(c['model'])).to(dev); net.load_state_dict(c['model']); net.eval()
-    return net, a
+    def create_loss(self, **gmm_kwargs):
+        return V1NetLoss(self.param_names, **gmm_kwargs)
