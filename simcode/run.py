@@ -186,16 +186,10 @@ def v1_files(settings):
     if settings.get('v1net_int'):
         alt = alt_config(settings['v1net_int'])
         files.update(base=alt['base'], base_meta=str(Path(alt['base']).with_name('v1net.json')))
-        mode = alt['mode']
-        if mode in ('jfit', 'pint', 'jfit_pint'):
-            files['template_psf'] = alt['psf']
-        if mode != 'jfit':
-            key = 'jsolve' if mode == 'jsolve' else 'pint'
-            files[key] = alt[key]
-            meta = Path(alt[key]).with_name(key + '.json')
-            files[key + '_meta'] = str(meta)
-            if key == 'jsolve':
-                files['template_psf'] = read_paths(meta, ('calib',))['calib']
+        files['jsolve'] = alt['jsolve']
+        meta = Path(alt['jsolve']).with_name('jsolve.json')
+        files['jsolve_meta'] = str(meta)
+        files['template_psf'] = read_paths(meta, ('calib',))['calib']
     return files
 
 

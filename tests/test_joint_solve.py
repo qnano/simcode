@@ -3,7 +3,6 @@ Joint prior / intensity covariance in the pattern solve (2026-11-17). CPU, no mo
 (or pytest tests)
   - the solve's cost (fast _eval, c = 0 and c > 0) equals the explicit joint Gaussian cost e_J^T Sigma_J^-1 e_J (+ log det
     of the nuisance part) with Sigma_J built from L_J = [[diag(sp), 0], [C, L]] and the nuisance term added to its intensity block
-  - nll_joint = the explicit 8 x 8 Gaussian NLL minus the prior part
   - reference and fast solve agree with a nonzero C
 """
 import math, os, sys
@@ -69,22 +68,6 @@ def test_cost_equals_explicit_joint():
         assert torch.allclose(cost.double(), ref.double(), rtol=2e-4, atol=1e-3), (cmult, (cost - ref).abs().max())
 
 
-def test_nll_joint():
-    from simcode.v1net.patch_int import nll_joint
-    I, L, r0, sp, pt, Cj, B = _case(32, 1)
-    n, T = I.shape
-    Ig = I + 10 * torch.randn(n, T)
-    ep = 0.1 * torch.randn(n, 2)                                              # true - prior
-    nll, _ = nll_joint(Ig, I, L, Cj, ep / sp)
-    LJ = torch.zeros(n, T + 2, T + 2); LJ[:, 0, 0] = sp[:, 0]; LJ[:, 1, 1] = sp[:, 1]; LJ[:, 2:, :2] = Cj; LJ[:, 2:, 2:] = L
-    e = torch.cat([ep, Ig - I], 1)[..., None]
-    z = torch.linalg.solve_triangular(LJ, e, upper=False)[..., 0]
-    full = 0.5 * (z ** 2).sum(1) + torch.log(LJ.diagonal(dim1=1, dim2=2)).sum(1)
-    prior = 0.5 * ((ep / sp) ** 2).sum(1) + torch.log(sp).sum(1)
-    const = torch.log((Ig.clamp(min=0).sum(1) / 6 + 30).sqrt()) * 6
-    assert torch.allclose(nll + const, full - prior, rtol=1e-4, atol=1e-3)
-
-
 def test_reference_vs_fast():
     from simcode.solve import solve as SV, solve_fast as MF
     I, L, r0, sp, pt, Cj, B = _case(48, 2)
@@ -140,5 +123,5 @@ def test_solve_cal():
 
 
 if __name__ == '__main__':
-    for f in (test_cost_equals_explicit_joint, test_nll_joint, test_reference_vs_fast, test_kinetic_average, test_solve_cal):
+    for f in (test_cost_equals_explicit_joint, test_reference_vs_fast, test_kinetic_average, test_solve_cal):
         f(); print('ok', f.__name__)

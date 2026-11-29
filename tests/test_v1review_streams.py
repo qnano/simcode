@@ -25,15 +25,15 @@ def test_validation_stream_restores_outside_rng():
 
 
 def test_input_statistics_use_a_separate_scene(monkeypatch):
-    from simcode.v1net import train_pint
+    from simcode.v1net import train_jlearn
     sim = Sim6.__new__(Sim6)
     sim.seed, sim.batch, sim.mid = 17, 1, 1
     sim.live = SimpleNamespace(source=SimpleNamespace(batch=lambda n: {'frames': torch.rand(n, 18, 4, 4)}))
-    monkeypatch.setattr(train_pint.PI, 'a_maps', lambda A, frames, shared=False: (None, frames, frames + 1) + ((frames,) if shared else ()))
+    monkeypatch.setattr(train_jlearn.PI, 'a_maps', lambda A, frames: (None, frames, frames + 1))
     calibration = []
     readout = SimpleNamespace(set_input_stats=lambda head, feat: calibration.append(head.clone()))
     for count in (1, 3):
         val = list(sim.scenes(count, seed=24))[0]['frames'][:, 6:12]
-        train_pint.calibrate_inputs(readout, None, sim)
+        train_jlearn.calibrate_inputs(readout, None, sim)
         assert not torch.equal(calibration[-1], val)
     assert torch.equal(*calibration)

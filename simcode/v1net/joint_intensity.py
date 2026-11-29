@@ -1,4 +1,4 @@
-"""Joint pure-intensity fit per 6-frame window (alternative to the learned per-frame intensities of V1NetI / PatchIntNet).
+"""Joint pure-intensity fit per 6-frame window: pass 0 of the joint intensity solve (joint_learned.JointLearnedNet).
 
 Positions are FIXED at network A's detections (the frozen V1Net base: x, y, z, sx, sy, sz, window N, window bg map; the pipeline's
 detection rule, decode_rules 'merge'); only the per-frame intensities I_{j,t} (>= 0) and a smooth per-frame background correction are
@@ -12,7 +12,7 @@ fitted, per window b and frame t independently:
     photons; only the information decreases). Stamp size S (default 41 = the label support; smaller S only saves time and cuts tails
     that the labels count -> a fixed known bias, so 41 is the default). 'per_angle' templates give one g per frame.
   * b0_t = A's window-sum background map (A's bg channel at every pixel) x f_t, f_t = the frame's share of the window's FOV median
-    levels (patch_int.frame_fractions; the same per-frame background start as network B), a FIXED map.
+    levels (patch_int.frame_fractions), a FIXED map.
   * P_k: a per-window, per-frame smooth correction (bg_poly = 0: none; 1: constant; 3: 1, x, y (default); 6: + x^2, xy, y^2), coordinates
     scaled to [-1, 1] over the window; free sign (no constraint). On a large FOV the same basis per tile (tile the image with a halo
     of S // 2 px: the dense per-window design below is the 64 x 64 evaluation scenes' / tiles' formulation).
@@ -26,12 +26,7 @@ Covariance: the Fisher information F = G W G^T at the final mu (W = 1 / (mu + rn
 (marginalised): var(I_{j,t}) = (F^-1)_jj. Frames are independent given the positions, so the 6 x 6 block per emitter is diagonal.
 Conditioning: per emitter the variance inflation factor vif = (F^-1)_jj F_jj (>= 1; 1 = isolated, large = an ill-conditioned close
 pair whose split is poorly determined), and the condition number of the Jacobi-scaled F per window-frame.
-Position uncertainty (posunc): a fixed-position intensity fit under a position error is biased low (template mismatch). Per emitter
-(isolated approximation, weights W of the fit), the expected ratio kappa = E_delta[<g(x_A), g(x_A + delta)>_W / <g(x_A), g(x_A)>_W]
-over delta ~ N(0, diag(s^2)), s = A's sx, sy, sz x pos_scale, by the unscented transform (6 sigma points +- sqrt(3) s per axis);
-the corrected estimate I / kappa, and var_pos = I^2 Var_delta[ratio] / kappa^2 added to the Fisher variance.
 """
-import math
 import warnings
 import torch
 
@@ -169,16 +164,12 @@ class JointIntensityFit:
         self.S, self.K, self.n_irls, self.ridge, self.eps, self.device = S, int(bg_poly), int(n_irls), float(ridge), float(eps), device
 
     @torch.no_grad()
-    def fit(self, frames, bgA_map, b, x, y, z, rn2=0., N_init=None, angle=None, sxyz=None, pos_scale=1.0, cov=True, cond=True,
-            neighbour_fixed=None, b0=None):
+    def fit(self, frames, bgA_map, b, x, y, z, rn2=0., N_init=None, angle=None, cov=True, cond=True, b0=None):
         """frames [B, T, H, W] (photons), bgA_map [B, H, W] (A's window-sum bg channel), detections b, x, y, z [n] (window index, px, um),
         rn2: read-noise variance map [B, H, W] / scalar, N_init [n] (A's window N: the IRLS start, split by f_t; None: 0), angle [n, T]
-        pattern angle per frame ('per_angle' templates), sxyz [n, 3] A's position sigmas (-> the position-uncertainty variant).
-        b0: optional [B, T, H, W] fixed background maps replacing A's split map (diagnostics: the true background).
-        neighbour_fixed: optional [n, T] intensities of the detections used as a fixed neighbour model (hybrid: only the own
-        intensity is fitted, the others subtracted at these values; None = the joint fit).
-        -> dict I [n, T], sig [n, T] (Fisher), bg_coef [B, T, K], vif [n, T], cond [B, T], free [n, T], and with sxyz: kappa [n, T],
-        I_pc = I / kappa, sig_pc (Fisher + position variance)."""
+        pattern angle per frame ('per_angle' templates). b0: optional [B, T, H, W] fixed background maps replacing A's split map
+        (diagnostics: the true background).
+        -> dict I [n, T], sig [n, T] (Fisher), bg_coef [B, T, K], vif [n, T], cond [B, T], free [n, T], mu [B, T, H, W]."""
         dev, dt = frames.device, torch.float32
         B, Tf, H, W = frames.shape
         y_ = frames.to(dt).reshape(B, Tf, H*W)
@@ -210,12 +201,6 @@ class JointIntensityFit:
         cons = torch.cat([torch.ones(N, dtype=torch.bool, device=dev), torch.zeros(self.K, dtype=torch.bool, device=dev)])
         pad = torch.cat([1 - mask, torch.zeros(B, self.K, device=dev)], 1)[:, None].expand(B, Tf, N + self.K)   # padded slots
         resid = y_ - b0
-        fixed_model = None
-        if neighbour_fixed is not None:          # hybrid: the model of all OTHER detections at fixed intensities
-            fixed_model = torch.zeros(B, Tf, N, device=dev, dtype=dt)
-            fixed_model[b, :, slot] = neighbour_fixed.to(dt)
-        if fixed_model is not None:              # weights from the fixed neighbour model (+ the bg coefficients)
-            u[..., :N] = fixed_model
         n_unconverged = 0
         converged = torch.ones(B * Tf, dtype=torch.bool, device=dev)
 
@@ -234,32 +219,13 @@ class JointIntensityFit:
                 Gw = Gf*w[:, :, None]
                 A = torch.einsum('btiq,btjq->btij', Gw, Gf)
                 r = torch.einsum('btiq,btq->bti', Gw, resid)
-            if fixed_model is not None:
-                # hybrid / independent: (1) the bg coefficients with ALL detections at the fixed model m, (2) each detection's own
-                # intensity alone: I_j = max(0, (r_j - sum_{k != j} A_jk m_k - A_jc c) / A_jj)
-                Aee, Aec, Acc = A[..., :N, :N], A[..., :N, N:], A[..., N:, N:]
-                m = fixed_model
-                if self.K:
-                    rc = r[..., N:] - torch.einsum('btjc,btj->btc', Aec, m)
-                    c = torch.linalg.solve(Acc + 1e-9*torch.eye(self.K, device=dev), rc[..., None])[..., 0]
-                else:
-                    c = torch.zeros(B, Tf, 0, device=dev, dtype=dt)
-                dE = Aee.diagonal(dim1=-2, dim2=-1)
-                rj = r[..., :N] - torch.einsum('btjk,btk->btj', Aee, m) + dE*m - torch.einsum('btjc,btc->btj', Aec, c)
-                Ij = (rj/dE.clamp(min=1e-30)).clamp(min=0)*(1 - pad[..., :N])
-                own = torch.cat([Ij, c], -1)
-                free = torch.cat([Ij > 0, torch.ones_like(c, dtype=torch.bool)], -1).reshape(B*Tf, -1)
-                u = torch.cat([m, c], -1)
-                continue
             A = A*(1 - pad)[..., :, None]*(1 - pad)[..., None, :] + torch.diag_embed(pad)
             r = r*(1 - pad)
             sol, free, converged = nnls(A.reshape(B*Tf, N + self.K, N + self.K), r.reshape(B*Tf, -1), cons, ridge=self.ridge)
             n_unconverged += int((~converged).sum())
             u = sol.reshape(B, Tf, N + self.K)
-        if fixed_model is not None:
-            u_model, u = u, own
         out = dict(converged=converged.view(B, Tf), n_unconverged=n_unconverged, I=u[b, :, slot], bg_coef=u[..., N:], free=free.reshape(B, Tf, -1)[b, :, slot])
-        mu = _eval_mu(u if fixed_model is None else u_model)
+        mu = _eval_mu(u)
         out['mu'] = mu.reshape(B, Tf, H, W)
         if cov:
             w = 1./(mu.clamp(min=self.eps) + rn2m)
@@ -267,11 +233,6 @@ class JointIntensityFit:
                 A, _ = SG.sparse_gram(g_dt, b, slot, cx, cy, B, N, w, None, Pk, H, W, pairs=pairs)
             else:
                 A = torch.einsum('btiq,btjq->btij', Gf*w[:, :, None], Gf)
-            if fixed_model is not None:     # own intensity given the neighbours and the bg: 1 / A_jj
-                out['sig'] = A[..., :N, :N].diagonal(dim1=-2, dim2=-1).clamp(min=1e-30).rsqrt()[b, :, slot]
-                out['vif'] = torch.ones_like(out['sig'])
-                cov = False
-        if cov:
             A = A*(1 - pad)[..., :, None]*(1 - pad)[..., None, :] + torch.diag_embed(pad)
             dA = A.diagonal(dim1=-2, dim2=-1)
             A = A + self.ridge*torch.diag_embed(dA)
@@ -285,39 +246,4 @@ class JointIntensityFit:
                 As = A*sc[..., :, None]*sc[..., None, :]
                 ev = torch.linalg.eigvalsh(As)
                 out['cond'] = ev[..., -1]/ev[..., 0].clamp(min=1e-30)
-            out['w'] = w
-        if sxyz is not None and len(b):
-            k, vr = self.position_kappa(x, y, z, sxyz*pos_scale, angle, out['w'].reshape(B, Tf, H, W), b, cx, cy, g)
-            out['kappa'] = k
-            out['I_pc'] = out['I']/k.clamp(min=0.2)
-            if cov:
-                out['sig_pc'] = (out['sig']**2/k.clamp(min=0.2)**2 + out['I_pc']**2*vr).sqrt()
-        out.pop('w', None)
         return out
-
-    @torch.no_grad()
-    def position_kappa(self, x, y, z, s, angle, w, b, cx, cy, g0):
-        """expected ratio kappa [n, T] = E[<g_A, g(x_A + delta)>_W] / <g_A, g_A>_W and Var of the ratio, delta ~ N(0, diag s^2)
-        (unscented transform, 6 sigma points); weights W of the fit at the stamp pixels (clipped stamps: outside-FOV pixels weight 0)."""
-        n, Tg, S, _ = g0.shape
-        B, Tf, H, W = w.shape
-        o = torch.arange(S, device=w.device) - S//2
-        py = cy[:, None] + o[None]; px = cx[:, None] + o[None]
-        v = (((py >= 0) & (py < H))[:, :, None] & ((px >= 0) & (px < W))[:, None, :]).float()
-        ws = w[b.long()[:, None, None, None], torch.arange(Tf, device=w.device)[None, :, None, None],
-               py.clamp(0, H - 1)[:, None, :, None], px.clamp(0, W - 1)[:, None, None, :]]*v[:, None]      # [n, T, S, S]
-        gA = g0.expand(n, Tf, S, S)
-        den = (gA*gA*ws).sum((2, 3)).clamp(min=1e-30)
-        rs = []
-        h = math.sqrt(3.)
-        for ax in range(3):
-            for sgn in (-1., 1.):
-                d = torch.zeros(n, 3, device=w.device); d[:, ax] = sgn*h*s[:, ax].float()
-                cx2 = cx.float(); cy2 = cy.float()
-                off = torch.stack([x.float() + d[:, 0] - cx2, y.float() + d[:, 1] - cy2], 1)
-                gt = self.tmpl(off, z.float() + d[:, 2], angle)
-                gt = (gt[:, None] if gt.dim() == 3 else gt).expand(n, Tf, S, S)
-                rs.append((gA*gt*ws).sum((2, 3))/den)
-        R = torch.stack(rs)                       # [6, n, T]
-        kappa = R.mean(0)
-        return kappa, R.var(0, unbiased=False)/kappa.clamp(min=0.2)**2

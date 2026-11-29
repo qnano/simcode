@@ -78,8 +78,8 @@ def build_parser():
     ap.add_argument('--v1net_pass2_meta', default='')
     ap.add_argument('--v1net_sigma_scale', default='', help='json of the per-photon-bin sigma rescale of a V1NetI model (model.json key '
                     'v1net_sigma_scale; simcode/v1net/sigma_scale.py), applied to the network sigmas at inference')
-    ap.add_argument('--v1net_int', default='', help='json of another per-frame intensity read-out at the V1NetI detections (model.json key '
-                    'v1net_int; processing/v1net_alt_front.py: network B, the joint intensity fit, jfit fractions x B total); default the V1NetI head')
+    ap.add_argument('--v1net_int', default='', help='json of the per-frame intensity read-out at the detections (model.json key v1net_int; '
+                    'processing/v1net_alt_front.py: the joint intensity solve)')
     ap.add_argument('--cov_scale_fit', type=int, default=0, choices=(0, 1), help='pattern stage: fit the covariance scale a of the network '
                     'intensity covariance together with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2); '
                     'solve/brightness_noise_fit.estimate_scale; pattern_est.pt cov_scale, used by every solve); 0 = c only (default)')
@@ -133,10 +133,7 @@ def photon_scale(a):
     if a.v1net_int:
         from simcode.processing.v1net_alt_front import alt_config
         alt = alt_config(config.resolve(a.v1net_int))
-        if alt['mode'] == 'jfit':
-            return V1_PHOT_RATIO
-        net = 'jsolve' if alt['mode'] == 'jsolve' else 'pint'
-        meta = Path(alt[net]).with_name(net + '.json')
+        meta = Path(alt['jsolve']).with_name('jsolve.json')
         default = 'detected'
     else:
         meta = Path(metadata_path(config.resolve(a.v1net), config.resolve(a.v1net_meta)))

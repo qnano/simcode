@@ -17,7 +17,7 @@ warmup, decay_every, decay_gamma, grad_clip, w_bg, w_frac, w_slope, slope_bins, 
 ('mean' | 'per_angle').
 Outputs: out/jsolve.pt (state dict), out/jsolve.json (model kwargs, base, calib, psf_template, p_joint), last.ckpt, train.log, tb/.
 Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jlearn --config RUN/run.json
-(simcode.v1net.ddp, as train_pint: per-rank scenes, ddp_batch, the jsolve_loss of the global batch (means over the matched emitters
+(simcode.v1net.ddp: per-rank scenes, ddp_batch, the jsolve_loss of the global batch (means over the matched emitters
 and the bg pixels of all ranks), gradients summed over the ranks, rank 0 calibration (broadcast) / validation / I/O).
 Scene prefetch (optional, off by default): prefetch_workers N (simcode.v1net.prefetch: scene simulation + prepare, i.e. labels, the
 frozen A's maps / detections / background start, matching, in N worker processes ahead of the trainer, each with its own copy of A;
@@ -35,13 +35,30 @@ import torch
 from .sim6 import Sim6
 from .train import lr_at, run_tag, torch_backend
 from .tb import TB
-from .train_pint import calibrate_inputs, load_base, fraction_slope
+from .infer import load_base
 from . import patch_int as PI
 from . import joint_learned as JL
 from . import ddp
 from . import prefetch
 
 EST_BINS = ((30, 100), (100, 300), (300, 1000))
+
+
+def calibrate_inputs(C, A, S):
+    """input standardisation of the joint intensity solve C (head / feature statistics of the frozen A) on a calibration batch disjoint
+    from training and validation (seed + 19)"""
+    scene, = S.scenes(1, seed=S.seed + 19)
+    frames = scene['frames'][:, S.mid*6:(S.mid + 1)*6].float()
+    out, head, feat = PI.a_maps(A, frames)
+    C.set_input_stats(head, feat)
+
+
+def fraction_slope(e, t):
+    """OLS slope of the estimated per-frame fractions N_i / sum_i N_i on the true ones (v1net_m*/scripts/compare_bias.py); emitters whose
+    estimated window sum is <= 0.1 x the true one are left out (the read-out can be ~0 / negative there: the fractions are undefined)."""
+    k = e.sum(1) > 0.1*t.sum(1); e, t = e[k], t[k]
+    fe = e/np.maximum(e.sum(1, keepdims=True), 1e-9); ft = t/np.maximum(t.sum(1, keepdims=True), 1e-9)
+    return float(np.polyfit(ft.ravel(), fe.ravel(), 1)[0]) if len(e) > 10 else float('nan')
 
 
 def prepare(S, A, sc, p_joint, calibration=None):

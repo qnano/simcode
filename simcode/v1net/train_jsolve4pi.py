@@ -101,7 +101,7 @@ def prepare(S, A, sc, cfg, calibration):
 def prefetch_source(cfg, seed, batch, steps):
     """(prefetch worker) scene simulation + prepare (labels, frozen detection network, native geometry, background start, matching,
     own images) of the absolute steps, as the in-process loop (own frozen detection network)"""
-    from .train_pint import load_base
+    from .infer import load_base
     from .sigma_scale import load as load_scale
     A, _ = load_base(cfg['base'], 'cuda')
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
@@ -130,7 +130,7 @@ def main(argv=None):
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
-    from .train_pint import load_base
+    from .infer import load_base
     A, MA = load_base(cfg['base'], dev)
     live = json.loads(Path(cfg['live']).read_text())
     psf = cfg['psf'] or live['psf']
@@ -287,7 +287,7 @@ class Profile:
 
 def load_jsolve4pi(weights, dev='cuda'):
     """jsolve4pi.pt (+ jsolve4pi.json next to it) -> (detection network A in eval mode, JointFourPi in eval mode with its LUT(s), meta)"""
-    from .train_pint import load_base
+    from .infer import load_base
     M = json.loads((Path(weights).parent/'jsolve4pi.json').read_text())
     A, _ = load_base(M['base'], dev)
     J = J4.JointFourPi(**dict(dict(solve='local'), **M['model'])).to(dev)     # files written before the 'solve' key: the local solve

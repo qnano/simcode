@@ -1,9 +1,9 @@
 """Scene prefetch of the v1net trainers (simcode.v1net.prefetch, config prefetch_workers):
   * the prefetched training stream = the in-process stream, bit for bit: the batches themselves (train6 base, mixed presets, pass-2
     illumination scenes with the random pattern perturbation, the illumination scenes of the pattern-aware detection network (stage
-    p2det, illum_mix default / 'emitter'), a rank-1 seed; train_pint; train_jlearn; the plain trainer's sequential
+    p2det, illum_mix default / 'emitter'), a rank-1 seed; train_jlearn; the plain trainer's sequential
     stream), from a resume step, 2 workers;
-  * end to end: every trainer (train6, train_pint, train_jlearn, train) with prefetch_workers 0 vs 2, 2 steps + a resume to 4, single
+  * end to end: every trainer (train6, train_jlearn, train) with prefetch_workers 0 vs 2, 2 steps + a resume to 4, single
     process and torchrun (2 ranks on one GPU, gloo), deterministic CUDA kernels: identical weights and logged losses;
   * Prefetch itself (CPU): order, worker errors, clean shutdown (end, exception, SIGINT, SIGKILL of the parent: no orphan workers).
 Run with CUDA_VISIBLE_DEVICES=<one GPU>; the CUDA tests are skipped without CUDA or the m1809 / Tubulin files."""
@@ -170,24 +170,9 @@ def test_stream_train6(case):
 
 
 @cuda
-@pytest.mark.parametrize('case', ['plain', 'nb_sh'])
-def test_stream_pint(case):
-    from simcode.v1net import train_pint as M
-    from simcode.v1net.train_pint import load_base
-    cfg = _cfg('train_pint', nb_pmin=0.2)
-    nbp, shared = (0.2, True) if case == 'nb_sh' else (None, False)
-    A, _ = load_base(cfg['base'], 'cuda')
-    S = M.make_sim(cfg, cfg['seed'], cfg['batch'])
-    start, stop = 2, 6
-    local = ((step, M.prepare(S, A, sc, cfg['p_min_train'], False, nbp, shared)) for step, sc in
-             enumerate(S.training_scenes(stop - start, start), start))
-    _compare(functools.partial(M.prefetch_source, cfg, cfg['seed'], cfg['batch'], nbp, shared), local, start, stop)
-
-
-@cuda
 def test_stream_jlearn():
     from simcode.v1net import train_jlearn as M
-    from simcode.v1net.train_pint import load_base
+    from simcode.v1net.infer import load_base
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True      # the trainer's settings
     cfg = _cfg('train_jlearn')
     A, _ = load_base(cfg['base'], 'cuda')

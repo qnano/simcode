@@ -1,9 +1,7 @@
 """Data-parallel training (simcode.v1net.ddp): the gradient of a 2-rank run on a fixed batch split over the ranks = the single-process
-gradient on the full batch, for the losses of the three trainers:
+gradient on the full batch, for the losses of the two trainers:
   * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, V1NetLoss (window bg, per-frame bg, full covariance);
     also the BatchNorm running statistics after the step = those of the full batch;
-  * patch intensity network (train_pint): pint_loss with the ddp.Reducer (plain, joint + binned slope term), gradients summed by
-    ddp.allreduce_grads;
   * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, bg map, fraction, slope terms; with and without the
     solve anchor w_solve).
 The 2 ranks run on ONE GPU (gloo backend with CUDA tensors; NCCL refuses two ranks on one device), small models / batches: real live
@@ -28,8 +26,6 @@ W = 2
 SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, unet_shared_features=(8, 16), unet_combiner_features=(8, 16, 32),
                unet_combiner_output_features=16, output_head_features=8)
 DET_CASES = [dict(), dict(bg_frames=6), dict(cov='full_xyz')]
-PINT_CASES = [(dict(ch=16, nblk=2, n_proj=4, hidden=32, bf16=False), dict()),
-              (dict(ch=16, nblk=2, n_proj=4, hidden=32, bf16=False, joint=True, pos_refine=True), dict(w_slope=1., slope_bins=[0, 600], slope_min=5))]
 JS_CASES = [dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None), dict(w_bg=0.1, w_frac=0.1, w_slope=1., slope_bins=None, w_solve=0.5)]
 JS_MODEL = dict(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False)
 
@@ -126,71 +122,6 @@ def test_detection_gradient_equals_full_batch():
                 assert _rel(r['sd'][k], ref['sd'][k]) < 1e-4, (case, k)
 
 
-# ------------------------------------------------------------------------------------------------ patch intensity network
-ROW = ('b', 'x', 'y', 'z', 'bg', 'N', 'p', 'sx', 'sy', 'cov_xyz', 'angle')
-
-
-def _split_pint(P, rank):
-    frames, head, feat, sel, tgt = P
-    b = len(frames)//W; lo, hi = rank*b, (rank + 1)*b
-    k = (sel['b'] >= lo) & (sel['b'] < hi)
-    s = {key: (v[k] if key in ROW else (v[lo:hi] if torch.is_tensor(v) else v)) for key, v in sel.items()}
-    s['b'] = s['b'] - lo
-    t = {key: tgt[key][k] for key in ('Ni', 'bgi', 'txy')}
-    return frames[lo:hi], head[lo:hi], feat[lo:hi], s, t
-
-
-def _pint_worker(rank, tmp):
-    from simcode.v1net import ddp, patch_int as PI
-    from simcode.v1net.train_pint import run_B, pos_of
-    ctx, D = _init(rank, tmp)
-    tmpl = PI.PSFTemplate(CALIB, 21, device='cuda')
-    red = ddp.Reducer()
-    res = []
-    for (mk, lk), ref in zip(PINT_CASES, D['cases']):
-        B = PI.PatchIntNet(**mk).cuda(); B.load_state_dict(ref['sd0']); B.train()
-        frames, head, feat, sel, tgt = _split_pint(D['prep'], rank)
-        o = run_B(B, frames, head, feat, sel, tmpl)
-        loss, _ = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], 0.1, pos_of(sel, tgt) if B.joint else None, red=red, **lk)
-        loss.backward()
-        ddp.allreduce_grads(B.parameters())
-        res.append(dict(loss=float(loss.detach()), n=len(tgt['Ni']), grads={n: p.grad.clone().cpu() for n, p in B.named_parameters() if p.requires_grad}))
-    if rank == 0:
-        torch.save(res, Path(tmp)/'res.pt')
-    ctx.close()
-
-
-def test_pint_gradient_equals_full_batch():
-    from simcode.v1net import patch_int as PI
-    from simcode.v1net.train_pint import load_base, prepare, run_B, pos_of, calibrate_inputs
-    _exact()
-    A, _ = load_base(str(BASE))
-    S = _sim(4, 64)
-    sc, = S.scenes(1)
-    frames, head, feat, sel, tgt, _ = prepare(S, A, sc, 0.3)
-    tmpl = PI.PSFTemplate(CALIB, 21, device='cuda')
-    cases = []
-    for mk, lk in PINT_CASES:
-        torch.manual_seed(1)
-        B = PI.PatchIntNet(input_scale=0.01, input_offset=3., **mk).cuda()
-        calibrate_inputs(B, A, S); _perturb(B); B.train()
-        sd0 = {k: v.clone() for k, v in B.state_dict().items()}
-        o = run_B(B, frames, head, feat, sel, tmpl)
-        loss, parts = PI.pint_loss(o, tgt['Ni'], tgt['bgi'], 0.1, pos_of(sel, tgt) if B.joint else None, **lk)
-        if lk.get('w_slope'):
-            assert any(k.startswith('slope') for k in parts), parts        # the slope term is active in the test batch
-        loss.backward()
-        cases.append(dict(sd0=sd0, loss=float(loss.detach()), grads={n: p.grad.clone().cpu() for n, p in B.named_parameters() if p.requires_grad}))
-    prep = (frames, head, feat, {k: v for k, v in sel.items()}, {k: tgt[k] for k in ('Ni', 'bgi', 'txy')})
-    with tempfile.TemporaryDirectory() as tmp:
-        res = _run(_pint_worker, dict(cases=cases, prep=prep), Path(tmp))
-    assert res[0]['n'] > 0 and res[0]['n'] < len(tgt['Ni'])          # rank 0 held a part of the emitters
-    for (mk, lk), ref, r in zip(PINT_CASES, cases, res):
-        assert abs(r['loss'] - ref['loss']) <= 1e-5*abs(ref['loss']) + 1e-6, (mk, r['loss'], ref['loss'])
-        g0 = torch.cat([g.ravel() for g in ref['grads'].values()]); g1 = torch.cat([r['grads'][n].ravel() for n in ref['grads']])
-        assert _rel(g1, g0) < 1e-4, (mk, _rel(g1, g0))
-
-
 # ------------------------------------------------------------------------------------------------ joint intensity solve
 DROW = ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz', 'bg', 'cov_xyz')
 
@@ -237,7 +168,8 @@ def _js_worker(rank, tmp):
 
 def test_jsolve_gradient_equals_full_batch():
     from simcode.v1net import joint_learned as JL
-    from simcode.v1net.train_pint import load_base, calibrate_inputs
+    from simcode.v1net.infer import load_base
+    from simcode.v1net.train_jlearn import calibrate_inputs
     from simcode.v1net.train_jlearn import prepare
     _exact()
     A, _ = load_base(str(BASE))

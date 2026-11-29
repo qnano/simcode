@@ -55,6 +55,20 @@ def metadata_path(weights, meta=None):
     return meta
 
 
+def load_base(path, dev='cuda'):
+    """the frozen detection network A of the trainers and read-outs: v1net.pt (+ v1net.json next to it) -> (A in eval mode, no
+    gradients, its metadata)"""
+    import json
+    from pathlib import Path
+    from .model import V1Net
+    M = json.loads((Path(path).parent/META_JSON).read_text())
+    A = V1Net(**M['model']).to(dev)
+    A.load_state_dict(torch.load(path, map_location=dev)); A.eval()
+    for p in A.parameters():
+        p.requires_grad_(False)
+    return A, M
+
+
 def load_model(weights, meta=None, dev='cuda', allow_base=False):
     """v1net.pt (+ its v1net.json: next to it, or the path `meta`) -> (net in eval mode, meta dict). Only a V1NetI (stage 'int', with the
     per-frame intensities) can feed the pattern step: a base V1Net (stage 'base') is refused, unless allow_base (a front-end that

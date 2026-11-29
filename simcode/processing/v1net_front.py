@@ -101,9 +101,8 @@ class V1Front:
             else:
                 if getattr(self, '_cache_a_maps', False):
                     from simcode.v1net import patch_int as _PI
-                    _shared = bool(getattr(self, '_cache_a_shared', False))
-                    out, _head, _feat, *_sh = _PI.a_maps(getattr(self, 'A', self.net), x, shared=_shared)
-                    ctx['_a_maps'] = (out, _head, _feat, _sh[0] if _shared else None)
+                    out, _head, _feat = _PI.a_maps(getattr(self, 'A', self.net), x)
+                    ctx['_a_maps'] = (out, _head, _feat)
                 else:
                     out = self.net(x)
             d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.net)

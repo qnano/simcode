@@ -730,7 +730,7 @@ def _jsolve_loss_global(o, Ig, bg_true, w_bg, w_frac, w_slope, slope_bins, slope
 def slope_term(I, Ig, w_slope, slope_bins=None, slope_min=20, red=None):
     """the modulation-slope term (conditional unbiasedness of the fractions: OLS slope est on true = 1) -> (term or None, parts):
     w_slope (slope - 1)^2 over all emitters, or with slope_bins the mean over the bins of the TRUE window photons (edges slope_bins,
-    last bin open; bins with >= slope_min emitters) of (slope - 1)^2, x w_slope. Used by jsolve_loss and patch_int.pint_loss.
+    last bin open; bins with >= slope_min emitters) of (slope - 1)^2, x w_slope. Used by jsolve_loss.
     red (ddp.Reducer): the emitter counts and the slopes over the emitters of all ranks."""
     parts = {}
     cnt = (lambda n: n) if red is None else red.count

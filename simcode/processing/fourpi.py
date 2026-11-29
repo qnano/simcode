@@ -240,7 +240,7 @@ def context_joint(c):
     the 4Pi joint intensity solve (fourpi.joint_solve: jsolve4pi.pt) + the z-only sigma calibration (fourpi.sigma_scale, default the
     joint solve's); FourPiSolve on the solve's K read-outs with their per-frame effective windows"""
     from simcode.v1net.train_jsolve4pi import load_jsolve4pi
-    from simcode.v1net.train_pint import load_base
+    from simcode.v1net.infer import load_base
     from simcode.v1net.sigma_scale import load as load_scale
     f = c['fourpi']
     if not f.get('joint_solve'): raise ValueError(f"{c['name']}: fourpi.front 'joint' needs fourpi.joint_solve (jsolve4pi.pt)")

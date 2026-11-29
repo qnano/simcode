@@ -1,4 +1,4 @@
-"""Optional data-parallel training of the v1net trainers (train6, train, train_pint, train_jlearn) on several GPUs.
+"""Optional data-parallel training of the v1net trainers (train6, train, train_jlearn) on several GPUs.
 
 Off by default: `python -m simcode.v1net.train6 --config run.json` is a single process and runs the unchanged code path (Context.on is
 False, nothing below is called). Under torchrun the trainers run one process per GPU:

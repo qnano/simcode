@@ -1,4 +1,4 @@
-"""Scene prefetch for the v1net trainers (train6, train, train_pint, train_jlearn, train_jsolve4pi): worker processes simulate (and
+"""Scene prefetch for the v1net trainers (train6, train, train_jlearn, train_jsolve4pi): worker processes simulate (and
 prepare) the next training batches while the GPU trains on the current one.
 
 Config keys (all trainers): prefetch_workers (default 0 = everything in the trainer process, the unchanged code path; N > 0: N

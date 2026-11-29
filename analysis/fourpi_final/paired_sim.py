@@ -129,7 +129,7 @@ class V5Front:
 
 class JointFront:
     def __init__(self, a, live):
-        from simcode.v1net.train_pint import load_base
+        from simcode.v1net.infer import load_base
         from simcode.v1net.sigma_scale import load as load_scale
         from simcode.v1net import joint_fourpi as J4
         from simcode.v1net.train_jsolve4pi import lut_of, load_jsolve4pi, psf_use

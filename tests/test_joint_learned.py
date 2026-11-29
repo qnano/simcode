@@ -124,7 +124,7 @@ def test_own_readout(jf):
 @pytest.mark.skipif(not os.path.exists(BASE), reason='base_v4 not available')
 def test_A_frozen_bit_identical(jf):
     """a training step of C leaves A's parameters and outputs bit-identical (A eval, no gradients, not in the optimizer)."""
-    from simcode.v1net.train_pint import load_base
+    from simcode.v1net.infer import load_base
     A, _ = load_base(BASE, 'cpu')
     sd0 = {k: v.clone() for k, v in A.state_dict().items()}
     fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)

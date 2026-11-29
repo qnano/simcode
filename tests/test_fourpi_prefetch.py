@@ -56,7 +56,7 @@ def _js_cfg(live, **kw):
 
 def test_stream_jsolve4pi(tmp_path):
     from simcode.v1net import train_jsolve4pi as M
-    from simcode.v1net.train_pint import load_base
+    from simcode.v1net.infer import load_base
     from simcode.v1net.sim4pi import Sim4Pi6
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True      # the trainer's settings
     cfg = _js_cfg(F._live(tmp_path))
