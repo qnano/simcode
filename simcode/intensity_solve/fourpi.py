@@ -216,7 +216,7 @@ def native_bg_start_window(bgA, grids, frames, sanitize=True):
     the registered channel sum, or the 24 stacked planes) of a bg_frames 1 network) -> native start b0 [B, T, C, H, W] =
     bilinear at each native pixel's ch0 position (grids [B, C, H, W, 2], forward map) x f_tc (frame_channel_fractions): the widefield
     jsolve_v4b start (A's window bg x the frame's share of the FOV median), per frame AND channel."""
-    from .joint_learned import sanitize_bgA
+    from .widefield import sanitize_bgA
     B, T, C, H, W = frames.shape
     bg_use = sanitize_bgA(bgA.float()) if sanitize else bgA.float()
     f = frame_channel_fractions(frames)
