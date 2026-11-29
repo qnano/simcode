@@ -230,7 +230,7 @@ class JointLearnedNet(nn.Module):
             poly0 = torch.einsum('btk,kq->btq', o0['bg_coef'], Pk) if K else torch.zeros_like(mu0)
             model0 = mu0 - b0 - poly0
             wres0 = ((yv - mu0)/(mu0.clamp(min=eps) + rn2v).sqrt()).clamp(-8, 8)/2
-            g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle, (H, W))                       # [n, Tg, S, S]
+            g, cx, cy = o0['stamps']                                     # [n, Tg, S, S]: pass 0's stamps (the same positions)
             I0 = o0['I']
         aI = self.a_inputs(frames, head, feat)
         rs = lambda v: v.reshape(Bn, Tf, H, W)
@@ -271,9 +271,12 @@ class JointLearnedNet(nn.Module):
             mask = torch.zeros(Bn, N, device=dev, dtype=dt)
             if n:
                 mask[b, slot] = 1.
-            pairs = SG._overlap_pairs_s(b, cx, cy, self.S)
+            geom = o0['geom'] if (o0.get('geom') is not None and jf.S == self.S) else None    # pass 0's geometry and overlap pairs
+            if geom is None:
+                geom = SG.geometry(g, b, cx, cy, Tf, H, W, dt, pairs=SG._overlap_pairs_s(b, cx, cy, self.S))
+            pairs = (geom['pi'], geom['pj']) if n else None
             pad = (1 - mask)[:, None].expand(Bn, Tf, N)
-            A, r = SG.sparse_gram(g, b, slot, cx, cy, Bn, N, Wt, yv - bl_solve, Pk_solve, H, W, pairs=pairs)
+            A, r = SG.sparse_gram(g, b, slot, cx, cy, Bn, N, Wt, yv - bl_solve, Pk_solve, H, W, pairs=pairs, geom=geom)
             Gf = Gw = None
         else:
             G, slot, mask = JI.design(g, b, cx, cy, Bn, H, W)                        # [B, Tg, N, HW]
@@ -283,7 +286,7 @@ class JointLearnedNet(nn.Module):
             Gw = Gf*Wt[:, :, None]
             A = torch.einsum('btiq,btjq->btij', Gw, Gf)
             r = torch.einsum('btiq,btq->bti', Gw, yv - bl_solve)
-            pairs = None
+            pairs = geom = None
         keep = 1 - pad
         A = A*keep[..., :, None]*keep[..., None, :] + torch.diag_embed(pad)
         r = r*keep
@@ -300,7 +303,7 @@ class JointLearnedNet(nn.Module):
                 V = mu1.clamp(min=eps) + rn2v + var_extra.detach()
                 Ainv = torch.cholesky_inverse(Lf.detach())
                 Wd = Wt.detach()
-                Mm, _ = SG.sparse_gram(g.detach(), b, slot, cx, cy, Bn, N, Wd*Wd*V, None, Pk_solve, H, W, pairs=pairs)
+                Mm, _ = SG.sparse_gram(g.detach(), b, slot, cx, cy, Bn, N, Wd*Wd*V, None, Pk_solve, H, W, pairs=pairs, geom=geom)
             else:
                 mu1 = bl_solve.detach() + torch.einsum('btj,btjq->btq', ud, Gf.detach())
                 V = mu1.clamp(min=eps) + rn2v + var_extra.detach()

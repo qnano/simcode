@@ -185,12 +185,13 @@ class JointIntensityFit:
             if len(b):
                 mask[b, slot] = 1.
             pairs = SG._overlap_pairs_s(b, cx, cy, self.S)
+            geom = SG.geometry(g_dt, b, cx, cy, Tf, H, W, dt, pairs=pairs)          # the stamps' geometry: once per fit
             Gf = None
         else:
             G, slot, mask = design(g_dt, b, cx, cy, B, H, W)              # [B, Tg, N, HW]
             N = G.shape[2]
             Gf = torch.cat([G, Pk[None, None].expand(B, G.shape[1], self.K, H*W)], 2).expand(B, Tf, N + self.K, H*W)
-            pairs = None
+            pairs = geom = None
         b0 = (bg_start(bgA_map.to(dt), frames.to(dt)) if b0 is None else b0.to(dt)).reshape(B, Tf, H*W)
         rn2m = (rn2 if torch.is_tensor(rn2) else torch.tensor(float(rn2), device=dev)).to(dt)
         rn2m = rn2m.reshape(B, 1, H*W) if rn2m.dim() >= 2 else rn2m
@@ -214,7 +215,7 @@ class JointIntensityFit:
             mu = _eval_mu(u)
             w = 1./(mu.clamp(min=self.eps) + rn2m)                          # [B, T, HW]
             if use_sparse:
-                A, r = SG.sparse_gram(g_dt, b, slot, cx, cy, B, N, w, resid, Pk, H, W, pairs=pairs)
+                A, r = SG.sparse_gram(g_dt, b, slot, cx, cy, B, N, w, resid, Pk, H, W, pairs=pairs, geom=geom)
             else:
                 Gw = Gf*w[:, :, None]
                 A = torch.einsum('btiq,btjq->btij', Gw, Gf)
@@ -227,10 +228,11 @@ class JointIntensityFit:
         out = dict(converged=converged.view(B, Tf), n_unconverged=n_unconverged, I=u[b, :, slot], bg_coef=u[..., N:], free=free.reshape(B, Tf, -1)[b, :, slot])
         mu = _eval_mu(u)
         out['mu'] = mu.reshape(B, Tf, H, W)
+        out['stamps'], out['geom'] = (g, cx, cy), geom          # for the solves that follow at the same positions (JointLearnedNet)
         if cov:
             w = 1./(mu.clamp(min=self.eps) + rn2m)
             if use_sparse:
-                A, _ = SG.sparse_gram(g_dt, b, slot, cx, cy, B, N, w, None, Pk, H, W, pairs=pairs)
+                A, _ = SG.sparse_gram(g_dt, b, slot, cx, cy, B, N, w, None, Pk, H, W, pairs=pairs, geom=geom)
             else:
                 A = torch.einsum('btiq,btjq->btij', Gf*w[:, :, None], Gf)
             A = A*(1 - pad)[..., :, None]*(1 - pad)[..., None, :] + torch.diag_embed(pad)
