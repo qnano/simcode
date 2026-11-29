@@ -80,6 +80,8 @@ def build_parser():
     ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
     ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment in a 6-frame cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
     ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: estimate per-step piezo phase drift dphi [6,K] with spatial split-half EB shrinkage')
+    ap.add_argument('--depth_vs_nn', type=int, default=0, choices=(0, 1), help='pattern stage: also the depth-vs-isolation diagnostic '
+                    '(the depth at nn_min 2 / 3 / 4 / 5 px, pattern_est.json depth_vs_nn; 4 extra depth fits, the pattern is the same)')
     ap.add_argument('--allow_neg_trough', type=int, default=-1, help='1: allow negative trough frames in pattern estimation (per-angle sum > 0); 0: require all I > 0; -1: auto from v1net_int json')
     return ap
 
@@ -238,7 +240,7 @@ def _run_stages(a, movie, log):
             P, info, clean = estimate_pattern(R, movie.shape, nn_min=a.nn_min, min_phot=a.min_phot * a.phot_scale, verbose=say, clean_rows=True,
                                               phot_scale=a.phot_scale, allow_neg_trough=allow_neg,
                                               per_step_drift=bool(a.per_step_drift),
-                                              pattern_frames=(a.pattern_frames or None))
+                                              pattern_frames=(a.pattern_frames or None), depth_vs_nn=bool(a.depth_vs_nn))
             t_pat = time.time() - t0; t0 = time.time()
             # the dataset's brightness noise c on the same clean emitter-windows (pattern_estimation step 6); every solve of the
             # run (pass 1, pass 2) uses it (solve.pattern_cal)

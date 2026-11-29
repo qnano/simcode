@@ -602,7 +602,8 @@ def denoise_eps_with_drift(eps_knots, se_blocks, drift_xy, kf=150, smooth=3, rid
     return cm_out, info
 
 
-def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0, allow_neg_trough=False, per_step_drift=False, step_blk_frames=2000, drift_xy=None, pattern_frames=None):
+def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0, allow_neg_trough=False, per_step_drift=False, step_blk_frames=2000, drift_xy=None, pattern_frames=None,
+                     depth_vs_nn=False):
     """full estimation from pass-1 rows R (dict of concatenated arrays), steps 1-5 (incl. the per-orientation intensity map
     P['relmap'], estimate_relmap; always on since 2026-11-19). Returns (pattern dict, info) (+ the indices into R of the clean
     emitter-windows with clean_rows).
@@ -610,7 +611,9 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     models, for which the photon constants here were set (row weight cap 4000 of fit_steps, depth bins of fit_depth, RELMAP_PHB): they
     are multiplied by it. 1 = model photons; a read-out with detected photon labels gives detected photons (photoelectrons in the
     image), ~0.7 x the model photons at the paper heights (processing/v1net_front.V1_PHOT_RATIO). min_phot is applied as given (the
-    caller scales it)."""
+    caller scales it).
+    depth_vs_nn (default off, 2026-11-29): the crowding-dilution diagnostic, the depth refitted at nn_min 2 / 3 / 4 / 5 px (info
+    'depth_vs_nn' of pattern_est.json; it does not change the pattern)."""
     pf, aos = parse_pattern_frames(pattern_frames)
     D = select(R, nn_min=nn_min, min_phot=min_phot, allow_neg_trough=allow_neg_trough, pattern_frames=pf)
     verbose(f'pattern estimation: {len(D["w"])} localizations, on-through {D["on"].sum()}, clean (nn >= {nn_min}, '
@@ -622,7 +625,8 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     eps = np.zeros((2, nk)); m = np.array([0.9, 0.9])
     hist = []
     for it in range(n_iter):
-        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
+        if it == 0:          # later iterations start from the previous iteration's last fit_steps (the same eps: the same result)
+            psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
         eps_new, einfo = fit_eps(D, sel, K, psi, rel, m, kf=kf, n_knots=nk, verbose=verbose, pattern_frames=pf)
         eps = eps_new - eps_new.mean(1, keepdims=True)                     # total drift (Z is solved without eps)
         psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
@@ -641,20 +645,21 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     dme_drift_info = None
     if drift_xy is not None:
         eps, dme_drift_info = denoise_eps_with_drift(eps, einfo['se'], drift_xy, kf=kf, verbose=verbose, pattern_frames=pf)
-    # depth vs isolation (crowding-dilution diagnostic)
+    # depth vs isolation (crowding-dilution diagnostic, on request)
     nn_diag = {}
-    for nnm in (2.0, 3.0, 4.0, 5.0):
-        s_ = D['on'] & (D['nn'] >= nnm) & (D['phot'] >= min_phot)
-        mm, _ = fit_depth(D, s_, K, psi, rel, eps, kf, verbose=lambda *a: None, pbins=pb, pattern_frames=pf)
-        nn_diag[str(nnm)] = mm.tolist()
-    verbose(f'  depth vs nn_min: {nn_diag}')
+    if depth_vs_nn:
+        for nnm in (2.0, 3.0, 4.0, 5.0):
+            s_ = D['on'] & (D['nn'] >= nnm) & (D['phot'] >= min_phot)
+            mm, _ = fit_depth(D, s_, K, psi, rel, eps, kf, verbose=lambda *a: None, pbins=pb, pattern_frames=pf)
+            nn_diag[str(nnm)] = mm.tolist()
+        verbose(f'  depth vs nn_min: {nn_diag}')
     m_step = np.array([m[aos[s]] for s in range(6)], dtype=np.float32)
     P = dict(k=torch.tensor(K, dtype=torch.float32), phi=torch.tensor(psi, dtype=torch.float32),
              m=torch.tensor(m_step, dtype=torch.float32), logrel=torch.tensor(np.log(rel), dtype=torch.float32),
              dphi=torch.tensor(eps, dtype=torch.float32), knot_frames=kf,
              angle_of_step=aos.tolist(), pattern_frames=pf,
              note='estimated from pass-1 pattern-free localizations (simcode/processing/pattern_estimation.py)')
-    info = dict(k=kinfo, hist=hist, depth=dinfo, depth_vs_nn=nn_diag, eps_se=einfo['se'].tolist(), eps_n=einfo['n'].tolist(),
+    info = dict(k=kinfo, hist=hist, depth=dinfo, **({'depth_vs_nn': nn_diag} if depth_vs_nn else {}), eps_se=einfo['se'].tolist(), eps_n=einfo['n'].tolist(),
                 n_clean=int(sel.sum()), n_on=int(D['on'].sum()), n=int(len(D['w'])), min_phot=float(min_phot), phot_scale=float(phot_scale),
                 pattern_frames=pf,
                 **({'step_drift': step_drift_info} if step_drift_info is not None else {}),
