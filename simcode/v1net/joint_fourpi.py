@@ -858,7 +858,8 @@ class JointFourPi(nn.Module):
         Wx, Wsx = Weff.reshape(n, T, C, self.K, P, P), Weff.sum(-1)
         if self.nw == 1 and g['Bt'].shape[1] == 1:
             Wx, Wsx = Wx[:, 0], Wsx[:, 0]
-        V = gather_patches(Vf_var, g['b'], g['ctr'], P)[0].reshape(n, T, C, Q) if var_extra is not None else (mu1.clamp(min=self.eps) + self.vread)
+        ve_p = gather_patches(var_extra.detach(), g['b'], g['ctr'], P)[0].reshape(n, T, C, Q) if var_extra is not None else 0.0
+        V = mu1.clamp(min=self.eps) + self.vread + ve_p
         a_head = self.cov_head(det, nbr, yq.reshape(n, T, C, Q), mu1, V, ownq, g['Bt'], S) if n else \
             torch.zeros(0, T + C*self.K, device=frames.device)
         out = dict(Y=Y, W=Wx, Wsum=Wsx, S=S, L0=L0, Lb=self.chol_learned(S, a_head), a_head=a_head, Bt=g['Bt'], own=ownq, mu1=mu1, bt=btp, Wp=Vp,

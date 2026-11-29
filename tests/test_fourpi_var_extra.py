@@ -152,3 +152,24 @@ def test_fourpi_var_extra_chunks_and_gradients():
     assert all(bool(torch.isfinite(p.grad).all()) for p in J.parameters() if p.grad is not None)
     cm = collapse_monitors(o, det, ie, b0, J.logw_clamp)
     assert all(k in cm for k in ('ve_median', 've_p95', 've_at_bound', 'logw_median'))
+
+
+def test_fourpi_var_extra_border_detection():
+    """Detections near the crop border (where valid==0 pixels exist in the patch) must keep V > 0 and finite a_head/Lb."""
+    lut = _get_lut()
+    from test_fourpi_joint import _scene
+    from simcode.v1net.joint_fourpi import JointFourPi
+    frames, _, b0, det, _, _ = _scene(lut, nw=1, sep=2.0, noise=True, seed=41, H=40)
+    # Move first detection right onto the border (ctr = 1 -> patch extends outside [0, H))
+    det = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in det.items()}
+    det['ctr'][0] = 1
+    det['x'][0] = 1.0
+    det['y'][0] = 1.0
+    J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
+                    learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
+    J.lut = lut
+    with torch.no_grad():
+        o = J(frames, b0, det)
+    assert not bool(o['patches']['valid'][0].all()), 'expected out-of-border pixels in patch'
+    for k in ('Y', 'W', 'S', 'L0', 'Lb', 'a_head', 'var_extra', 've_ratio'):
+        assert bool(torch.isfinite(o[k]).all()), f'non-finite {k} on border detection'
