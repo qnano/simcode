@@ -1,3 +1,0 @@
-batch 16 scene frames []
-scene simulation (SimLive)   wall   278.3 ms/step  process-cpu   277.0 ms  cuda-kernel-busy   245.4 ms (profiler on, overhead included)
-packet conversion            wall     0.7 ms/step  process-cpu     0.7 ms  cuda-kernel-busy     0.0 ms (profiler on, overhead included)

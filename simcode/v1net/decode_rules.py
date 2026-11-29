@@ -6,17 +6,16 @@ Every rule returns rows: dict b, iy, ix (the pixel that represents the emitter),
 (+ extra, sextra [n, E]; + bg_t [n, T] for a grid with per-frame bg maps 'bg_t' [T, B, H, W], merged with the weights of bg); the caller thresholds p (rule(...) takes p_min, a lower bound only: the final threshold is a free choice).
 
 Rules
-  nms        R0 / R1  DECODE's SpatialIntegration (3 x 3 non-maximum suppression, p summed over the cross neighbourhood, clamped to 1,
-                      parameters of the maximum pixel). raw_th 0.5 = DECODE's native rule (R1), raw_th 0.05 = the v1 rule (R0).
-  merge      R2       offset-aware merging: every pixel with p > cand_th is a candidate with its own predicted (x, y, z). Candidates whose
+  merge      offset-aware merging (the pipeline's rule): every pixel with p > cand_th is a candidate with its own predicted (x, y, z). Candidates whose
                       predicted positions coincide (lateral distance <= sqrt(r0^2 + k^2 (s_i^2 + s_j^2)), z gate likewise, 5 x 5 pixel
                       neighbourhood) are one emitter: greedy in decreasing p, a seed takes all not yet taken candidates inside its gate.
                       p = sum of the cluster's p (clamped to 1), position / photons = p-weighted (or precision-weighted) mean;
                       sigma of the merged value = the same weighted mean of the members' sigmas (the members' predictions come from
                       the same pixels, i.e. fully correlated estimates: averaging them does not shrink the uncertainty).
                       Candidates with distinct predicted positions stay separate even in adjacent pixels.
-  merge_soft R3       R2's seeds, but the p mass of a candidate inside the gates of several seeds is shared by distance
-                      (weights exp(-sharp d^2), normalised over the seeds) -> cluster p = its share of the mass.
+  decode     DECODE's SpatialIntegration (3 x 3 non-maximum suppression, p summed over the cross neighbourhood, clamped to 1,
+                      parameters of the maximum pixel) with raw_th 0.5, DECODE's native rule (for comparisons with DECODE).
+The rules 'v1' (nms with raw_th 0.05), merge_soft and merge2 were removed (docs/DESIGN_HISTORY.md).
 """
 import torch
 import torch.nn.functional as F
@@ -100,8 +99,8 @@ def _rows(G, pa, mask, vals=None):
     return r
 
 
-def nms(G, raw_th=0.05, p_min=None, split_th=0.6):
-    """R0 (raw_th 0.05, the v1 rule) / R1 (raw_th 0.5, DECODE's native rule)."""
+def nms(G, raw_th=0.5, p_min=None, split_th=0.6):
+    """DECODE's spatial integration (raw_th 0.5: DECODE's native rule, 'decode')."""
     pa = aggregate_p(G['p'], raw_th)
     return _rows(G, pa, pa > raw_th if p_min is None else (pa > raw_th) & (pa >= p_min))
 
@@ -119,14 +118,12 @@ def _gate(G, R, r0, k, rz):
     return offs, torch.stack(d2)
 
 
-def _merge(G, soft, cand_th, r0, k, rz, R, weight, sharp, iters, p_min, mass_cap=None, grid_out=False):
+def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
     p = G['p']
     B, H, W = p.shape
     cand = p > cand_th
     offs, d2 = _gate(G, R, r0, k, rz)
     link = [cand & _shift(cand, dy, dx, False) & (d2[i] <= 1.) for i, (dy, dx) in enumerate(offs)]
-    if mass_cap is not None:         # two clusters whose joint p mass exceeds the cap are two emitters whatever their distance
-        link = [l & ((p + _shift(p, dy, dx)) <= mass_cap) for l, (dy, dx) in zip(link, offs)]
     ids = torch.arange(B*H*W, device=p.device).view(B, H, W)
     key = torch.where(cand, p.double() + 1e-9*(1. - ids.double()/(B*H*W)), torch.full_like(p, -1., dtype=torch.double))   # deterministic tie-break
     # greedy seeds: a candidate is a seed when no not-yet-taken linked candidate has a higher key; a seed takes all its linked candidates
@@ -146,13 +143,6 @@ def _merge(G, soft, cand_th, r0, k, rz, R, weight, sharp, iters, p_min, mass_cap
         owner = torch.where(new, bid, owner); U = U & ~new; seeds |= S
     seeds |= U                                     # leftovers (iteration cap): own clusters
     owner = torch.where(U, ids, owner)
-    # weights of the members j of seed i
-    if soft:
-        kern = torch.exp(-sharp*d2)
-        Z = seeds.float()                                           # self kernel 1
-        for i, (dy, dx) in enumerate(offs):
-            Z = Z + (link[i] & _shift(seeds, dy, dx, False)).float()*kern[i]
-        Z = torch.where(Z > 0, Z, torch.ones_like(Z))
     pw = p*cand.float()
     prec = weight == 'prec'
     sig = dict(x='sx', y='sy', z='sz', N='sN')
@@ -202,10 +192,7 @@ def _merge(G, soft, cand_th, r0, k, rz, R, weight, sharp, iters, p_min, mass_cap
     for i, (dy, dx) in enumerate(offs):
         sh = lambda t, dy=dy, dx=dx: _shift(t, dy, dx)
         pj = _shift(pw, dy, dx)
-        if soft:
-            wij = link[i].float()*kern[i]/_shift(Z, dy, dx, 1.)*pj
-        else:
-            wij = (link[i] & (_shift(owner, dy, dx, -1) == ids)).float()*pj
+        wij = (link[i] & (_shift(owner, dy, dx, -1) == ids)).float()*pj
         acc(wij*seeds.float(), sh)
     pc = psum.clamp(0., 1.)
     mask = seeds & (pc >= (0. if p_min is None else p_min)) & (psum > 0)
@@ -227,39 +214,20 @@ def _merge(G, soft, cand_th, r0, k, rz, R, weight, sharp, iters, p_min, mass_cap
         vals['bg_t'] = torch.stack(bx)/xw['bg'][0].clamp(min=1e-12)
     for nm in _NAMES:
         vals.setdefault(nm, G[nm])
-    if grid_out:        # cluster grid (p = unclamped mass at the seed pixels, 0 elsewhere) for a second level
-        C = {nm: torch.where(seeds, vals[nm], G[nm]) for nm in _NAMES}
-        C['p'] = torch.where(seeds, psum, torch.zeros_like(psum))
-        if E: C['extra'], C['sextra'] = vals['extra'], vals['sextra']
-        if spatial_cov is not None: C['cov_xyz'] = torch.where(seeds, cov, spatial_cov)
-        if TB: C['bg_t'] = torch.where(seeds[None], vals['bg_t'], bgt)
-        return C
     return _rows(G, pc, mask, vals)
 
 
 def merge(G, cand_th=0.03, r0=0.5, k=1.0, rz=0.3, R=2, weight='p', iters=12, p_min=None):
-    """R2: offset-aware merging, hard assignment (see module docstring). r0 px / rz um: gate widths at zero sigma, k: sigma multiplier."""
-    return _merge(G, False, cand_th, r0, k, rz, R, weight, 0., iters, p_min)
+    """offset-aware merging, hard assignment (see module docstring). r0 px / rz um: gate widths at zero sigma, k: sigma multiplier."""
+    return _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min)
 
 
-def merge_soft(G, cand_th=0.03, r0=0.5, k=1.0, rz=0.3, R=2, weight='p', sharp=2.0, iters=12, p_min=None):
-    """R3: R2 + p-mass sharing between the clusters (candidate p split by distance to the seeds whose gate it is in)."""
-    return _merge(G, True, cand_th, r0, k, rz, R, weight, sharp, iters, p_min)
+RULES = dict(merge=merge)
 
 
-def merge2(G, cand_th=0.03, r0=0.45, k=1.0, rz=0.3, R=2, weight='p', iters=12, r2=1.0, k2=1.0, mass_cap=1.2, p_min=None):
-    """R4: two-level merge. Level 1 = R2 (tight gate r0, k). Level 2 merges the resulting clusters that are still within a wider gate
-    (r2, k2) provided their joint p mass stays <= mass_cap: two clusters that each carry ~1 unit of mass are two emitters, a 0.5 + 0.4
-    pair of fragments of one emitter is one."""
-    C = _merge(G, False, cand_th, r0, k, rz, R, weight, 0., iters, None, grid_out=True)
-    return _merge(C, False, 1e-6, r2, k2, rz, R, weight, 0., iters, p_min, mass_cap=mass_cap)
-
-
-RULES = dict(nms=nms, merge=merge, merge_soft=merge_soft, merge2=merge2)
-
-
-def detect(G, rule='merge_soft', p_min=None, **kw):
-    """rule: a name of RULES or 'v1' (nms raw_th 0.05, the previous pipeline rule) / 'decode' (nms raw_th 0.5)."""
-    if rule == 'v1': return nms(G, 0.05, p_min, **kw)
+def detect(G, rule='merge', p_min=None, **kw):
+    """rule: 'merge' or 'decode' (nms raw_th 0.5, DECODE's native rule)."""
     if rule == 'decode': return nms(G, 0.5, p_min, **kw)
+    if rule not in RULES:
+        raise ValueError(f"detection rule {rule!r}: 'merge' or 'decode' (the rules 'v1', merge_soft and merge2 were removed, docs/DESIGN_HISTORY.md)")
     return RULES[rule](G, p_min=p_min, **kw)

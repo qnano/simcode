@@ -1,8 +1,0 @@
-batch 16 scene frames []
-[W1123 01:25:42.589909353 CUDACachingAllocator.cpp:3933] memory allocation failed with OOM on device 0 while trying to allocate 1210056704 bytes (free: 979369984, total: 25296044032).
-scene simulation (SimLive)   wall   277.5 ms/step  process-cpu   276.2 ms  cuda-kernel-busy   244.8 ms (profiler on, overhead included)
-packet conversion            wall     0.7 ms/step  process-cpu     0.7 ms  cuda-kernel-busy     0.0 ms (profiler on, overhead included)
-DECODE update (tgt+fwd+bwd)  wall   387.7 ms/step  process-cpu   590.5 ms  cuda-kernel-busy   368.2 ms (profiler on, overhead included)
-net fwd+bwd only             wall   304.0 ms/step  process-cpu   304.1 ms  cuda-kernel-busy   297.6 ms (profiler on, overhead included)
-SUM wall (sim+pkt+update): 665.9 ms/step = 1.50 steps/s (shared GPU)
-SUM cuda kernel busy: 612.9 ms/step

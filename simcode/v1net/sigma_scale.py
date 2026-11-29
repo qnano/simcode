@@ -6,12 +6,7 @@ The base network's z uncertainty is too small (rms z-score ~2.3 on the m1809 SIM
   {"bin": "N", "edges": [0, 200, ...] (window photons of the network, detected photons), "sz": [f_0, ...] (one factor per bin),
    optional "sx" / "sy" / "sNi" (same form), "fit": {...} (how it was fitted), "note": ...}
 Factor of a detection = the factor of its bin (no interpolation). Only the keys present are applied.
-Crowding (2026-11-25, optional): a key given as a 2-D list [photon bin][crowding bin] needs "crowd": {"var": "p_sum", "radius_px": r,
-"edges": [...]}: the crowding of a detection = the sum of p of the OTHER detections of the same window (all rows of window_rows, p >=
-the stored candidate p) within r px (crowd_sum); its bin selects the column. 1-D keys (the format before) are unchanged; a json
-without 2-D keys gives bit-identical sigmas. The 2-D lateral factors (sx, sy) of the new design are fitted on GT-matched pass-1 rows of a
-papersim movie (sigcal/scripts/prior_cal.py + fit_crowd_json below), as network A's position prior is ~2x too wide in crowded scenes
-(z-score 0.46-0.67 on Dexp1-4, brainstorm_locs/FUNNEL.md section 3) while it is calibrated on the sparser training-recipe scenes.
+The 2-D factors per [photon bin][crowding bin] (key "crowd") were removed (docs/DESIGN_HISTORY.md): a json with them is refused.
 
 Fit (python -m simcode.v1net.sigma_scale --model <v1net.pt> --live <args.json> --out <json>): scenes of simcode.v1net.sim6.Sim6 (the training
 recipe, a seed not used in training, photon_label 'detected'), the pipeline's detection rule (infer.window_rows, default rule, p >= p_min),
@@ -26,7 +21,6 @@ import numpy as np
 KEYS = ('sx', 'sy', 'sz', 'sNi')
 DEFAULT_EDGES = (0, 200, 400, 700, 1000, 1500, 2500, 1e9)
 FOURPI_EDGES = (0, 400, 800, 1500, 2500, 4000, 6000, 1e9)        # 4Pi-SIMFLUX detection network: window photons of all four channels
-DEFAULT_CROWD = dict(var='p_sum', radius_px=3.0, edges=[0, 0.25, 0.75, 1.5, 3.0, 1e9])
 
 
 def load(spec):
@@ -42,41 +36,12 @@ def factors(S, key, n):
     return f[torch.bucketize(n, e, right=True)]
 
 
-def crowd_sum(d, r, chunk=4096):
-    """per detection: sum of p of the other detections of the same window (d['b']) within r px (torch)"""
-    import torch
-    b, x, y, p = d['b'], d['x'].float(), d['y'].float(), d['p'].float()
-    out = torch.zeros_like(p)
-    for c0 in range(0, len(b), chunk):
-        sl = slice(c0, c0 + chunk)
-        D2 = (x[sl, None] - x[None]) ** 2 + (y[sl, None] - y[None]) ** 2
-        M = ((D2 <= r * r) & (b[sl, None] == b[None])).float()
-        out[sl] = M @ p - p[sl]                       # minus itself (distance 0)
-    return out
-
-
-def is2d(S, k):
-    return k in S and np.ndim(S[k]) == 2
-
-
-def factors2d(S, key, n, cr):
-    import torch
-    e = torch.as_tensor(np.asarray(S['edges'], np.float64)[1:-1], dtype=n.dtype, device=n.device)
-    ce = torch.as_tensor(np.asarray(S['crowd']['edges'], np.float64)[1:-1], dtype=n.dtype, device=n.device)
-    f = torch.as_tensor(np.asarray(S[key], np.float64), dtype=n.dtype, device=n.device)
-    return f[torch.bucketize(n, e, right=True), torch.bucketize(cr.to(n.dtype), ce, right=True)]
-
-
 def apply(S, d):
-    """d: window_rows dict (tensors) -> d with the sigmas of the keys in S rescaled (2-D keys: by photon bin and crowding bin)"""
+    """d: window_rows dict (tensors) -> d with the sigmas of the keys in S rescaled"""
     n = d[S.get('bin', 'N')].float()
     d = dict(d)
-    cr = None
-    if any(is2d(S, k) for k in KEYS):
-        C = S['crowd']
-        if C.get('var', 'p_sum') != 'p_sum': raise ValueError(f"sigma_scale crowd var {C.get('var')!r}: only 'p_sum'")
-        cr = crowd_sum(d, float(C['radius_px']))
-        d['crowd'] = cr
+    if 'crowd' in S or any(k in S and np.ndim(S[k]) == 2 for k in KEYS):
+        raise ValueError('sigma_scale: 2-D crowding factors (key crowd) were removed (docs/DESIGN_HISTORY.md); use a 1-D calibration')
     if 'xyz_matrix' in S:
         if any(k in S for k in ('sx', 'sy', 'sz')):
             raise ValueError('xyz_matrix already calibrates all three position sigmas')
@@ -88,7 +53,7 @@ def apply(S, d):
         d['sx'], d['sy'], d['sz'] = corrected.norm(dim=-1).unbind(-1)
     for k in KEYS:
         if k in S and d.get(k) is not None:
-            f = factors2d(S, k, n, cr) if is2d(S, k) else factors(S, k, n)
+            f = factors(S, k, n)
             d[k] = d[k] * (f[:, None] if d[k].ndim == 2 else f)
     if 'cov_xyz' in d and any(k in S for k in ('sx', 'sy', 'sz')):
         import torch
@@ -96,36 +61,6 @@ def apply(S, d):
         scale = sd / d['cov_xyz'].diagonal(dim1=-2, dim2=-1).sqrt()
         d['cov_xyz'] = d['cov_xyz'] * scale[:, :, None] * scale[:, None, :]
     return d
-
-
-def fit_crowd_json(base, tables, keys=('sx', 'sy'), nmin=200, note=''):
-    """a sigma_scale json = base (its 1-D keys, e.g. sz, kept) + 2-D factors of `keys` from prior_cal tables (list over photon bins of
-    lists over crowding bins of {n, q68_x, q68_y}; several movies' tables are pooled by n-weighted q68). Cells with < nmin matches take
-    the factor of the nearest filled cell of the same photon bin (else of the same crowding bin, else 1)."""
-    S = dict(base); T0 = tables[0]
-    nb, nc = len(T0), len(T0[0])
-    for k in keys:
-        a = 'q68_' + k[1]
-        F = np.full((nb, nc), np.nan); Nn = np.zeros((nb, nc))
-        for T in tables:
-            for i in range(nb):
-                for j in range(nc):
-                    c = T[i][j]
-                    if c['n'] and np.isfinite(c[a]):
-                        F[i, j] = np.nansum([F[i, j] * Nn[i, j] if np.isfinite(F[i, j]) else 0, c[a] * c['n']]) / (Nn[i, j] + c['n'])
-                        Nn[i, j] += c['n']
-        F[Nn < nmin] = np.nan
-        for i in range(nb):
-            g = np.isfinite(F[i])
-            if g.any() and not g.all(): F[i, ~g] = np.interp(np.nonzero(~g)[0], np.nonzero(g)[0], F[i, g])
-        for j in range(nc):
-            g = np.isfinite(F[:, j])
-            if g.any() and not g.all(): F[~g, j] = np.interp(np.nonzero(~g)[0], np.nonzero(g)[0], F[g, j])
-        F[~np.isfinite(F)] = 1.0
-        S[k] = F.round(4).tolist()
-    S.setdefault('crowd', dict(DEFAULT_CROWD))
-    if note: S['note_crowd'] = note
-    return S
 
 
 # ---------------------------------------------------------------------------------------------------- fit
@@ -155,8 +90,7 @@ def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=1
     for f6, labels in calibration_batches(S6, nb, seed, dev, net, plain, label_min):
         lab = {k: v.cpu().numpy() for k, v in labels.items()}
         with torch.no_grad():
-            d = infer.window_rows(net(*f6) if isinstance(f6, tuple) else net(f6), p_min=p_min, model=net, rule='v1' if plain else None,
-                                  raw_th=.05 if plain else .1)
+            d = infer.window_rows(net(*f6) if isinstance(f6, tuple) else net(f6), p_min=p_min, model=net)
         if isinstance(f6, tuple):
             f6 = f6[0]
         d = {k: v.float().cpu().numpy() if hasattr(v, 'cpu') else v for k, v in d.items()}

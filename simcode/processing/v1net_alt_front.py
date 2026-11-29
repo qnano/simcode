@@ -132,7 +132,7 @@ class V1AltFront(V1Front):
         cached = ctx.pop('_a_maps', None) if isinstance(ctx, dict) else None
         out, head, feat = cached if cached is not None else PI.a_maps(self.A, frames)
         if not self.pass2 and self.stats['n_checked'] < 4:          # A's detections = the V1NetI's rows (same rule, p_min)
-            rA = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
+            rA = self.infer.window_rows(out, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
             if len(rA['b']) != len(d['b']) or float((rA['x'] - d['x']).abs().max()) > 1e-3:
                 raise RuntimeError('v1net_int: A\'s detections differ from the V1NetI rows')
             self.stats['n_checked'] += 1
@@ -152,7 +152,7 @@ class V1AltFront(V1Front):
         """pass 2 (module doc): p2_only flag and, with det_prior 'base', A's pattern-free prior (x, y, z, sx, sy, sz) of every row"""
         from simcode.solve.z_conditioning import link_pass1
         from simcode.v1net import decode_rules as DR
-        rA = self.infer.window_rows(outA, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
+        rA = self.infer.window_rows(outA, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
         if self.sscaleA is not None and len(rA['b']):
             rA = self.SS.apply(self.sscaleA, rA)
         j = link_pass1(rA['b'], rA['x'], rA['y'], d['b'], d['x'], d['y'], r=1.0)

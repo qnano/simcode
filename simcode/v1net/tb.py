@@ -39,7 +39,7 @@ def detections(out, p_th=0.5, model=None, rule=None):
     p >= p_th -> est [n, C] in the network's column layout (p, mu ..., sigma ...), frame index [n]."""
     from .infer import window_rows
     from .decode_rules import layout
-    r = window_rows(out.detach().float(), p_min=p_th, model=model, rule=rule, raw_th=.05 if rule == 'v1' else .1)
+    r = window_rows(out.detach().float(), p_min=p_th, model=model, rule=rule)
     n = model.gmm_params if model is not None else layout(out.shape[2])[0]
     cols = [r['p']] + [r[k] for k in ('x', 'y', 'z', 'bg', 'N')]
     if n > 5 and r['Ni'] is not None: cols += [r['Ni'][:, i] for i in range(r['Ni'].shape[1])]

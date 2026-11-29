@@ -128,7 +128,7 @@ def main(argv=None):
     tb = None
     if net.cov and ctx.main:
         from .tb import TB
-        tb = TB(out, start, model=net, rule="v1")
+        tb = TB(out, start, model=net)
         val_labels = [plain_labels(t, net.param_names) for _, t in vb]
 
     def validate(step):

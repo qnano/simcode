@@ -1,41 +1,7 @@
-"""Rows from V1Net outputs: the DECODE spatial-integration post-processing (non-maximum suppression in 3 x 3, p summed over the
-cross neighbourhood and clamped to 1, rows where that exceeds raw_th, parameters of the maximum pixel), so that the two networks are
-compared with the same detection rule."""
-import numpy as np
+"""The detection network's files and rows: load_base (the frozen network of the trainers and read-outs), load_model (the pipeline's
+network with its v1net.json), DEFAULT_CAL (the default solve calibration), the detection rule (parse_rule, window_rows: decode_rules,
+default 'merge')."""
 import torch
-import torch.nn.functional as F
-
-
-def aggregate_p(p, raw_th, split_th=0.6):
-    """p [B, H, W] -> aggregated p [B, H, W] (DECODE SpatialIntegration._nms, norm_sum)."""
-    clip = torch.where(p > raw_th, p, torch.zeros_like(p))[:, None]
-    mask1 = torch.eq(p[:, None], F.max_pool2d(clip, 3, 1, padding=1)).float()
-    filt = torch.tensor([[0., 1., 0.], [1., 1., 1.], [0., 1., 0.]], device=p.device)[None, None]
-    conv = F.conv2d(p[:, None], filt, padding=1)
-    mask2 = (p*(1 - mask1[:, 0]) > split_th).float()[:, None]
-    return torch.clamp(mask1*conv + mask2*conv, 0., 1.)[:, 0]
-
-
-@torch.no_grad()
-def rows(out, raw_th=0.5, cov=None):
-    """out [B, 1, 11, H, W] (V1Net output, 3D) -> dict of numpy arrays: frame (index in the batch), x, y (px, centre = integer),
-    z (um), N (photoelectrons), bg, sx, sy, sz (um), sN, sbg, p (aggregated)."""
-    o = out[:, 0]
-    pa = aggregate_p(o[:, 0], raw_th)
-    b, y, x = torch.nonzero(pa > raw_th, as_tuple=True)
-    g = lambda c: o[b, c, y, x].float().cpu().numpy()
-    names = ['x', 'y', 'z', 'bg', 'N']
-    r = dict(frame=b.cpu().numpy(), p=pa[b, y, x].cpu().numpy())
-    n = len(names)
-    for i, nm in enumerate(names):
-        r[nm] = g(1 + i)
-        r['s' + nm] = g(1 + n + i)
-    if cov:
-        from .covariance import xyz_factor
-        sd = o[b, 1+n:4+n, y, x].float()
-        L = xyz_factor(sd, o[b, -3:, y, x].float())
-        r['cov_xyz'] = (L @ L.mT).cpu().numpy()
-    return r
 
 
 # ---------------------------------------------------------------------------------------------------- pipeline: model files
@@ -103,11 +69,10 @@ def load_model(weights, meta=None, dev='cuda', allow_base=False):
 
 DEFAULT_RULE = 'merge'          # detection rule of pass 1 (simcode.v1net.decode_rules): the winner of the sim comparison (v1net_nms/RESULT.md)
 DEFAULT_RULE_KW = dict(r0=0.6, k=1.0, cand_th=0.05)
-PREVIOUS_RULE = 'v1'            # raw_th 0.05 + 3 x 3 aggregation (the rule of the first v1 port; select with rule='v1')
 
 
 def parse_rule(spec):
-    """None / '' -> the default; 'name' -> (name, {}) for the previous rules ('v1', 'decode') or the default parameters of the name;
+    """None / '' -> the default; 'name' -> (name, {}) for 'decode' or the default parameters of the name;
     a json string / dict {'rule': name, ...kwargs} -> (name, kwargs)."""
     import json
     if not spec: return DEFAULT_RULE, dict(DEFAULT_RULE_KW)
@@ -118,21 +83,16 @@ def parse_rule(spec):
 
 
 @torch.no_grad()
-def window_rows(out, raw_th=0.1, p_min=0.3, rule=None, rule_kw=None, model=None, cov=None):
+def window_rows(out, p_min=0.3, rule=None, rule_kw=None, model=None, cov=None):
     """out [B, 1, 1 + 2 n, H, W] (V1NetI output: p, mu(x, y, z, bg, N, N_0..N_5), sigma(same)) -> dict of numpy / torch arrays per
     detection: b (window index in the batch), ix, iy (the pixel of the maximum / the cluster's seed), p (aggregated, >= p_min), mu / sigma
     columns x, y, z, bg, N and Ni [n, 6], sNi [n, 6] (tensors, on the output's device).
-    rule: a name of decode_rules.detect ('v1' = raw_th (0.1) + 3 x 3 aggregation, the previous rule; 'merge', 'merge_soft', 'merge2',
-    'decode'); None = DEFAULT_RULE with DEFAULT_RULE_KW; rule_kw overrides its keyword arguments. raw_th only belongs to 'v1'."""
+    rule: a name of decode_rules.detect ('merge', 'decode'); None = DEFAULT_RULE with DEFAULT_RULE_KW; rule_kw overrides its keyword
+    arguments."""
     from . import decode_rules as DR
     rule, kw = rule, dict(rule_kw or {})
     if rule is None: rule, kw = DEFAULT_RULE, {**DEFAULT_RULE_KW, **kw}
-    if rule == 'v1': kw.setdefault('raw_th', raw_th)
     G = DR.grid_from_v1net(out, model=model, cov=cov)
-    if rule == 'v1':
-        pa = DR.aggregate_p(G['p'], kw['raw_th'])
-        r = DR._rows(G, pa, (pa > kw['raw_th']) & (pa >= p_min))
-    else:
-        r = DR.detect(G, rule, p_min=p_min, **kw)
+    r = DR.detect(G, rule, p_min=p_min, **kw)
     r['Ni'], r['sNi'] = r.pop('extra', None), r.pop('sextra', None)        # None for a base V1Net (no intensity branch)
     return r

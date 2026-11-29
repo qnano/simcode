@@ -71,7 +71,7 @@ def build_parser():
     ap.add_argument('--solve_batch', type=int, default=16384)
     # the model's networks (simcode/v1net; processing/v1net_front.py, v1net_alt_front.py)
     ap.add_argument('--v1net', default='', help='weights (v1net.pt, its v1net.json next to it) of a V1NetI model: pass 1 with it; pass 2 = its pass-1 solve')
-    ap.add_argument('--v1net_rule', default='', help='detection rule of --v1net pass 1 (simcode.v1net.decode_rules): a name or a json {"rule": name, kwargs}; default merge, "v1" = the previous rule')
+    ap.add_argument('--v1net_rule', default='', help='detection rule of --v1net pass 1 (simcode.v1net.decode_rules): a name (merge, decode) or a json {"rule": name, kwargs}; default merge')
     ap.add_argument('--v1net_meta', default='', help='the v1net.json of --v1net if not next to the weights')
     ap.add_argument('--v1net_pass2', default='', help='weights of the pass-2 model (stage p2: the intensity net with the illumination input) of a V1NetI model; '
                     'without it pass 2 = the pass-1 solve')

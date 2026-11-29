@@ -200,11 +200,6 @@ class PlainSim:
         return dict(frames=frames, bg=b, gt=gt, nb=nb, rn=torch.full((1, 1, 1, 1), self.p['rn_adu'] / self.p['adu_per_e'], device=dev))
 
 
-def centre_gt(gt, t):
-    """the ground truth with onf / phot restricted to frame t (the detector targets: emitters ON in the centre frame)"""
-    return dict(gt, onf=gt['onf'][:, t:t + 1], phot=gt['phot'][:, t:t + 1])
-
-
 def make_sim(c, size, halo=0):
     """the PlainSim of a plain config c (simcode/plain/config.py) for a size x size supervised square with a halo of context"""
     from simcode.plain import config as pconf

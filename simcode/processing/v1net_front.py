@@ -26,13 +26,12 @@ V1_PHOT_RATIO = 0.70   # (2026-11-25) detected / model photons at the paper heig
                       # photons in the image, the detector / emitter models the PSF-model total; the v4 PSF of 1809/2 collects 0.69-0.72 of it at
                       # the emitters' heights (papersim gen.json collected_p50 0.69 / 0.72); the pattern estimation's photon constants and min_phot
                       # are scaled by it (run_uncalibrated --phot_scale)
-RAW_TH = 0.1          # rule 'v1' (DECODE nms): pixels with aggregated p above this are candidates; stored from CAND_PMIN
 
 
 class V1Front:
     ALLOW_BASE = False      # a base V1Net (no per-frame intensities) only with another intensity read-out (V1AltFront)
 
-    def __init__(self, weights, meta=None, dev='cuda', raw_th=RAW_TH, px_nm=108.33, pass2=False, rule=None, sigma_scale=None, illum_relmap=False):
+    def __init__(self, weights, meta=None, dev='cuda', px_nm=108.33, pass2=False, rule=None, sigma_scale=None, illum_relmap=False):
         """sigma_scale: json path / dict of simcode.v1net.sigma_scale (per-photon-bin factors of the network sigmas), None = none;
         illum_relmap (pass 2 only, default off): the pattern's per-orientation intensity map (pattern_est.pt relmap) multiplies the
         relative intensity of every frame's illumination input per pixel"""
@@ -44,8 +43,8 @@ class V1Front:
             raise ValueError('illum_relmap: pass 2 only')
         if pass2 != (self.meta.get('stage') in ('p2', 'p2det')):
             raise ValueError(f'{weights}: stage {self.meta.get("stage")!r}; pass {2 if pass2 else 1} needs a stage {"p2" if pass2 else "int"} model')
-        self.infer, self.dev, self.raw_th, self.px_nm = infer, dev, raw_th, px_nm
-        self.rule, self.rule_kw = infer.parse_rule(rule)        # detection rule (simcode.v1net.decode_rules); 'v1' = the previous raw_th + 3 x 3 rule
+        self.infer, self.dev, self.px_nm = infer, dev, px_nm
+        self.rule, self.rule_kw = infer.parse_rule(rule)        # detection rule (simcode.v1net.decode_rules; default merge)
         assert self.net.window == T
         unets = [getattr(self.net, k, None) for k in ('unet_shared', 'unet_combiner', 'unet_intensity')]
         self.stride = max((2 ** len(u.encoders) for u in unets if u is not None), default=4)
@@ -105,7 +104,7 @@ class V1Front:
                     ctx['_a_maps'] = (out, _head, _feat)
                 else:
                     out = self.net(x)
-            d = self.infer.window_rows(out, self.raw_th, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
+            d = self.infer.window_rows(out, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d
             if self.sscale is not None: d = self.SS.apply(self.sscale, d)
             ctx['wstart'] = torch.tensor(st, device=dev) + l0      # absolute first frame of every window (pass-2 read-outs)

@@ -86,69 +86,6 @@ def lu(lo, hi, *n):
     return torch.exp(math.log(lo) + (math.log(hi) - math.log(lo)) * torch.rand(*n, device=dev))
 
 
-def psf_div_bank(rs, dv, seed=0):
-    """(2026-11-11 PSF-shape mismatch; used by analysis/simreal/sim_movie_r.py SIM_PSFDIV) PSF-diversity bank: n PSFs, each = calib +
-    Gaussian Zernike jitter (sd zsd waves on the Noll indices `noll`) + base_dz {noll: waves} + focus shift base_df + U(+-fr/2) um,
-    width x 1 + wr (U - 0.5), and an anisotropic Gaussian image blur sx = max(0, base_blur[0] + blur_r (2U - 1)), sy likewise (px;
-    added to the calibration's blur covariance, rendered by the model: psf_perturbation.build_psf). keep_old: prepend the existing
-    (calib + weak jitter) PSFs (rs.psfs), unblurred. Entries as rs.psfs (a pair per entry for a per-angle calibration). Own
-    generator (seed 4321 + seed): no global draws."""
-    from simcode.simulate.psf_perturbation import build_psf
-    g = torch.Generator().manual_seed(4321 + seed)
-    zl = rs.sim.c['zernike_noll']; nz = len(zl)
-    out = list(rs.psfs) if dv.get('keep_old', True) else []
-    for i in range(int(dv.get('n', 12))):
-        u = torch.rand(5, generator=g)
-        zd = torch.zeros(nz)
-        for j in dv.get('noll', [5, 6, 7, 8]): zd[zl.index(j)] = float(torch.randn(1, generator=g)) * dv.get('zsd', 0.04)
-        for j, v in dv.get('base_dz', {}).items(): zd[zl.index(int(j))] += v
-        fs = dv.get('base_df', 0.0) + (float(u[0]) - 0.5) * dv.get('fr', 0.06)
-        w = 1.0 + dv.get('wr', 0.0) * (float(u[1]) - 0.5)
-        bb = dv.get('base_blur', [0.0, 0.0]); br = dv.get('blur_r', 0.0)
-        sx = max(0.0, bb[0] + br * (2 * float(u[2]) - 1)); sy = max(0.0, bb[1] + br * (2 * float(u[3]) - 1))
-        out.append(build_psf(rs.sim, w, zd.to(dev), fs, blur_px=(sx, sy) if (sx > 0 or sy > 0) else None))
-    return out
-
-
-def add_halo2(psf, x, y, frac, sig, R=None):
-    """(2026-11-09, sim realism, critic 32 #3) broad emitter-correlated halo: a fraction `frac` of each emitter's light moved
-    into an exponential disc exp(-r / sig) (px) centred on the emitter (sub-pixel), normalized to the PSF's own sum on the ROI.
-    psf [N,R,R] rendered at (x, y) (ROI centre = round(x), round(y)). frac may be a scalar or [N]."""
-    R = psf.shape[-1]
-    o_ = torch.arange(R, device=psf.device, dtype=torch.float32) - R // 2
-    fx_, fy_ = x - torch.round(x), y - torch.round(y)
-    r = torch.sqrt((o_[None, None, :] - fx_[:, None, None]) ** 2 + (o_[None, :, None] - fy_[:, None, None]) ** 2)
-    h = torch.exp(-r / sig)
-    h = h / h.sum((1, 2), keepdim=True) * psf.sum((1, 2), keepdim=True)
-    f = torch.as_tensor(frac, device=psf.device, dtype=torch.float32)
-    f = f.reshape(-1, 1, 1) if f.dim() else f
-    return (1 - f) * psf + f * h
-
-
-def filament_static_map(pts, H, W, sig=1.5, up=8):
-    """(2026-11-09, critic 32 #3) unit map of filament-correlated dim static light (unresolved / out-of-focus binding along the
-    microtubules): the the acquisition simulator filament curves (emitters(...)['fil_pts'][fov] = [nfil, ns, 2] px) rasterized as lines
-    (points densified x`up`, bilinear splat, equal weight per unit length), blurred with a Gaussian of `sig` px, normalized
-    to mean 1 over the H x W FOV (all-zero map if there are no filaments). Static light = A * D added to the bg; the flat
-    bg is lowered by A so the FOV-mean bg is unchanged. Deterministic (no random draws)."""
-    if pts is None: return torch.zeros(H, W)
-    P = pts.float().cpu()                                                      # [nfil, ns, 2]
-    t = torch.linspace(0, 1, up + 1)[:-1]
-    d = (P[:, :-1, None] + (P[:, 1:] - P[:, :-1])[:, :, None] * t[None, None, :, None]).reshape(-1, 2)
-    k = int(4 * sig) + 1; Pd = k + 2
-    h = torch.zeros(H + 2 * Pd, W + 2 * Pd)
-    xx, yy = d[:, 0] + Pd, d[:, 1] + Pd
-    x0, y0 = torch.floor(xx).long(), torch.floor(yy).long(); fx, fy = xx - x0, yy - y0
-    for dx, dy, w in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
-        xi, yi = x0 + dx, y0 + dy; ok = (xi >= 0) & (xi < W + 2 * Pd) & (yi >= 0) & (yi < H + 2 * Pd)
-        h.index_put_((yi[ok], xi[ok]), w[ok], accumulate=True)
-    o = torch.arange(-k, k + 1, dtype=torch.float32); g = torch.exp(-0.5 * (o / sig) ** 2); g = g / g.sum()
-    h = torch.nn.functional.conv2d(h[None, None], g.view(1, 1, 1, -1), padding=(0, k))
-    h = torch.nn.functional.conv2d(h, g.view(1, 1, -1, 1), padding=(k, 0))[0, 0]
-    D = h[Pd:Pd + H, Pd:Pd + W]
-    return D / D.mean() if float(D.mean()) > 0 else D
-
-
 def smooth_field(n, H, W, sig):
     k = int(3 * sig); o = torch.arange(-k, k + 1, device=dev, dtype=torch.float32)
     g = torch.exp(-0.5 * (o / sig) ** 2); g = g / g.sum()

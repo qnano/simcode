@@ -1,6 +1,6 @@
-"""Input-uncertainty calibration of the SIMCODE pattern solve (2026-11-25): the crowding-dependent sigma factors of a V1NetI model
-(simcode.v1net.sigma_scale, 2-D keys) and the covariance scale a of the network intensity covariance (solve 'cov_scale',
-brightness_noise_fit.estimate_scale). a = 1 / unit factors reproduce the previous results bit for bit; the joint fit recovers a known a."""
+"""Input-uncertainty calibration of the SIMCODE pattern solve: the per-photon-bin sigma factors (simcode.v1net.sigma_scale) and the
+covariance scale a of the network intensity covariance (solve 'cov_scale', brightness_noise_fit.estimate_scale). a = 1 reproduces the
+previous results bit for bit; the joint fit recovers a known a."""
 import math
 import numpy as np
 import pytest
@@ -17,32 +17,15 @@ def _rows(n=600, seed=0):
                 sz=torch.rand(n, generator=g) + 0.1)
 
 
-def test_crowd_sum_reference():
+def test_sigma_scale_1d_and_refused_2d():
+    """1-D factors per photon bin are applied; a json with the removed 2-D crowding factors is refused"""
     from simcode.v1net import sigma_scale as SS
     d = _rows()
-    c = SS.crowd_sum(d, 3.0, chunk=97)
-    x, y, p, b = (d[k].numpy().astype(np.float64) for k in ('x', 'y', 'p', 'b'))
-    D2 = (x[:, None] - x[None]) ** 2 + (y[:, None] - y[None]) ** 2
-    M = (D2 <= 9.0) & (b[:, None] == b[None]); np.fill_diagonal(M, False)
-    assert np.allclose(c.numpy(), M @ p, atol=1e-5)
-
-
-def test_sigma_scale_2d_unit_and_compat():
-    """a json with only 1-D keys: as before (no crowding computed); unit 2-D factors: bit-identical sigmas; 2-D cells applied"""
-    from simcode.v1net import sigma_scale as SS
-    d = _rows()
-    S1 = dict(bin='N', edges=[0, 1000, 1e9], sz=[2.0, 1.5])
+    S1 = dict(bin='N', edges=[0, 1000, 1e9], sz=[2.0, 3.0])
     o1 = SS.apply(S1, d)
-    assert 'crowd' not in o1 and torch.equal(o1['sx'], d['sx'])
-    S2 = dict(S1, sx=[[1.0] * 3] * 2, sy=[[1.0] * 3] * 2, crowd=dict(var='p_sum', radius_px=3.0, edges=[0, 0.5, 2, 1e9]))
-    o2 = SS.apply(S2, d)
-    for k in ('sx', 'sy', 'sz'): assert torch.equal(o2[k], o1[k])
-    S3 = dict(S2, sx=[[0.5, 0.6, 0.7], [0.8, 0.9, 1.1]])
-    o3 = SS.apply(S3, d)
-    cr = SS.crowd_sum(d, 3.0)
-    i = (d['N'] >= 1000).long(); j = torch.bucketize(cr, torch.tensor([0.5, 2.0]), right=True)
-    F = torch.tensor(S3['sx'])
-    assert torch.allclose(o3['sx'], d['sx'] * F[i, j]) and torch.equal(o3['sy'], d['sy'])
+    assert torch.equal(o1['sx'], d['sx']) and torch.allclose(o1['sz'], d['sz'] * torch.where(d['N'] >= 1000, 3.0, 2.0))
+    with pytest.raises(ValueError):
+        SS.apply(dict(S1, sx=[[1.0] * 3] * 2, crowd=dict(var='p_sum', radius_px=3.0, edges=[0, 0.5, 2, 1e9])), d)
 
 
 def _case(n, seed=0, pitch=2.1):
@@ -133,5 +116,5 @@ def test_run_option_default_off():
 
 
 if __name__ == '__main__':
-    test_crowd_sum_reference(); test_sigma_scale_2d_unit_and_compat(); test_run_option_default_off()
+    test_sigma_scale_1d_and_refused_2d(); test_run_option_default_off()
     test_cov_scale_one_bit_identical(); test_estimate_scale_recovers_a(0.7, 0.03); test_estimate_scale_recovers_a(1.3, 0.0); print('ok')

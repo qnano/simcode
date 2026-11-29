@@ -27,7 +27,7 @@ def test_nms_kills_adjacent_pair():
     assert len(r['p']) == 1
 
 
-@pytest.mark.parametrize('rule', ['merge', 'merge_soft'])
+@pytest.mark.parametrize('rule', ['merge'])
 def test_merge_keeps_pair(rule):
     r = DR.detect(grid(PAIR), rule, p_min=0.5)
     assert len(r['p']) == 2
@@ -37,7 +37,7 @@ def test_merge_keeps_pair(rule):
     assert torch.all(r['p'] >= 0.9)                     # 0.7 + 0.3, 0.6 + 0.35
 
 
-@pytest.mark.parametrize('rule', ['merge', 'merge_soft'])
+@pytest.mark.parametrize('rule', ['merge'])
 def test_merge_single_emitter_spread(rule):
     G = grid([(3, 4, 0.5, 3.1, 4.0, 0.1, 800), (4, 4, 0.3, 3.1, 4.05, 0.1, 800), (2, 4, 0.2, 3.1, 3.95, 0.1, 800)])
     r = DR.detect(G, rule, p_min=0.5)
@@ -51,20 +51,11 @@ def test_z_gate_separates():
     assert len(DR.merge(G, p_min=0.5)['p']) == 1
 
 
-def test_soft_splits_mass():
-    # a middle pixel with p 0.5 lies between two emitters (0.9 px apart in the soft zone): hard gives it to one seed, soft splits it
-    G = grid([(2, 4, 0.9, 2.0, 4.0, 0., 1000), (3, 4, 0.5, 2.5, 4.0, 0., 1000), (4, 4, 0.9, 3.0, 4.0, 0., 1000)], s=0.0)
-    h = DR.merge(G, r0=0.55, k=0., p_min=0.1); s = DR.merge_soft(G, r0=0.55, k=0., p_min=0.1)
-    assert len(h['p']) == 2 and len(s['p']) == 2
-    # mass conserved by the soft rule before clamping: 0.9 + 0.9 + 0.5 split in two shares
-    assert torch.allclose(s['p'], torch.ones(2), atol=1e-5)
-
-
 def test_deterministic_and_batch_independent():
     G = grid(PAIR)
     G2 = {k: torch.cat([v, v]) for k, v in G.items()}
-    a = DR.merge_soft(G2, p_min=0.5)
-    b = DR.merge_soft(G2, p_min=0.5)
+    a = DR.merge(G2, p_min=0.5)
+    b = DR.merge(G2, p_min=0.5)
     assert all(torch.equal(a[k], b[k]) for k in a)
     assert (a['b'] == 0).sum() == (a['b'] == 1).sum() == 2
 
@@ -75,13 +66,3 @@ def test_extra_merged():
     r = DR.merge(G, p_min=0.5)
     o = torch.argsort(r['x'])
     assert torch.allclose(r['extra'][o][:, 1], torch.tensor([2000., 1000.]), atol=1e-2)
-
-
-def test_merge2_fragments_and_pairs():
-    # fragments of one emitter 0.7 px apart (masses 0.5 + 0.4): level 2 merges; two full emitters 0.7 px apart (0.9 + 0.9): stays two
-    G = grid([(3, 4, 0.5, 3.0, 4.0, 0., 1000), (4, 4, 0.4, 3.7, 4.0, 0., 1000)])
-    assert len(DR.merge(G, r0=0.3, k=0., p_min=0.1)['p']) == 2
-    r = DR.merge2(G, r0=0.3, k=0., r2=1.0, k2=0., p_min=0.1)
-    assert len(r['p']) == 1 and abs(float(r['p'][0]) - 0.9) < 1e-5
-    G = grid([(3, 4, 0.9, 3.0, 4.0, 0., 1000), (4, 4, 0.9, 3.7, 4.0, 0., 1000)])
-    assert len(DR.merge2(G, r0=0.3, k=0., r2=1.0, k2=0., p_min=0.1)['p']) == 2
