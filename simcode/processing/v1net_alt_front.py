@@ -155,7 +155,7 @@ class V1AltFront(V1Front):
             self.JL = JL
         self.stats = dict(n_unconverged=0, n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
         # Avoid running the identical base detection network twice per batch when pass2 is off.
-        if not self.pass2 and self.A.present_base_modules() == self.net.present_base_modules() and type(self.A) is type(self.net):
+        if not self.pass2:
             self._cache_a_maps = True
             self._cache_a_shared = self.mode in ('pint', 'jfit_pint') and self.B.nsh > 0
 

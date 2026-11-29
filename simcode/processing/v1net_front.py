@@ -102,7 +102,7 @@ class V1Front:
                 if getattr(self, '_cache_a_maps', False):
                     from simcode.v1net import patch_int as _PI
                     _shared = bool(getattr(self, '_cache_a_shared', False))
-                    out, _head, _feat, *_sh = _PI.a_maps(self.net, x, shared=_shared)
+                    out, _head, _feat, *_sh = _PI.a_maps(getattr(self, 'A', self.net), x, shared=_shared)
                     ctx['_a_maps'] = (out, _head, _feat, _sh[0] if _shared else None)
                 else:
                     out = self.net(x)
