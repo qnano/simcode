@@ -60,7 +60,7 @@ def iso_flag(key, x, y, r=R_ISO):
 def chunk_rows(d, pattern, rows_of_chunk):
     """estimator rows from the pass-1 chunk files of a pipeline output dir: rows_of_chunk {f0: row indices into pass1_<f0>.npz},
     pattern = pattern dict (pattern_est.pt). Returns a list of (o-dict, PW, b, ph, iso) per chunk, as the solve of the pass-1
-    rows takes them (inference_fast.run_chunk_pattern_solve_fast)."""
+    rows takes them (processing/pattern_solve.run_chunk_pattern_solve)."""
     from simcode.processing.common import pattern_frames
     out = []
     for f0, keep in sorted(rows_of_chunk.items()):

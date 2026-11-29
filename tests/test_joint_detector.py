@@ -15,7 +15,7 @@ from simcode.pipeline import acquisition_config, training
 from simcode.pipeline.localization_pipeline import LocalizationPipeline
 from simcode.setups.plain import PlainSetup
 from simcode.training import loop
-from simcode.training.scenes import SceneSource
+from simcode.simulate.scenes import SceneSource
 
 
 @pytest.mark.parametrize('schedule,all_labels', [('onecycle', True), ('step', False)])

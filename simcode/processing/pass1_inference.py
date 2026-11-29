@@ -128,8 +128,3 @@ class Pass1Front:
         R = {k_: np.concatenate([r_[k_] for r_ in rows]) for k_ in rows[0]}
         R['wstart'] = R['wstart'].astype(np.int64)
         return R, dict(X0=X0, Y0=Y0, S=S, own=(own0, own1), loaded=(l0, l1))
-
-
-def z_inputs(R, idx, tt):
-    """the head's z outputs of stored pass-1 rows (columns z, sz, bzx, bzy) -> z, lsz, bz of the solve input"""
-    return dict(z=tt(R['z'][idx]), lsz=torch.log(tt(R['sz'][idx])), bz=torch.stack([tt(R['bzx'][idx]), tt(R['bzy'][idx])], 1))

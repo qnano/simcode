@@ -130,7 +130,7 @@ def widefield(c, a):
     from simcode.emitter.train import parser
     from simcode.pipeline.training import T_BASE
     from simcode.processing.inference_fast import Pass1FrontFast
-    from simcode.setups.widefield import scene_source
+    from simcode.simulate.scenes import sim_scene_source
     from simcode.simulate.batches import TrainingBatches, parse_bnoise
     if a.wrap:
         from simcode.pipeline.run_with_overrides import apply
@@ -145,7 +145,7 @@ def widefield(c, a):
     calib = config.resolve(a.calib or c['psf']['file'] or model['psf'])
     gen = TrainingBatches(a.size, a.size, 6, seed=a.seed, calib=[calib], bnoise=parse_bnoise(opts.bnoise),
                           bright_tail=c['train']['bright_tail'])
-    source = scene_source(opts, gen, emitter=True)
+    source = sim_scene_source(opts, gen, emitter=True)
 
     def measure(scale):
         gen.photon_scale = scale

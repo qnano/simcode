@@ -1,4 +1,4 @@
-"""Train V1Net on the live scenes of examples.baselines.decode_replay (the same stream as the DECODE baseline).
+"""Train V1Net on the live scenes of simcode.simulate.live (the same stream as the DECODE baseline).
 
 python -m simcode.v1net.train --config RUN/run.json
 
@@ -23,7 +23,7 @@ from .model import V1Net, build_targets
 
 
 def packet_to_batch(q, threshold, device):
-    """Packet of decode_replay.packet() -> (frames [B, 3, H, W], targets [B, 1, S, 6]).
+    """Packet of simulate.live.packet() -> (frames [B, 3, H, W], targets [B, 1, S, 6]).
     Labels: the DECODE/SIMCODE rule (eligible and centre-frame photons >= threshold); x, y in pixels (pixel centre = integer, the
     simulator's convention, as DECODE's targets), z in um, photons of the centre frame (detected photoelectrons, per frame),
     bg: the centre-frame background map at the emitter's pixel."""
@@ -72,7 +72,7 @@ def run_tag(out):
 def prefetch_source(cfg, seed, batch, start, steps):
     """(prefetch worker) the training batches of the plain stream from step start (one sequential worker: steps = range(start, ...)),
     as the in-process loop: Live(seed), then the stream reseeded with seed + 1000 x start"""
-    from examples.baselines.decode_replay import Live, packet
+    from simcode.simulate.live import Live, packet
     live = Live(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'])
     torch.manual_seed(seed + 1000*start)
     for q in live.packets(len(steps), seed=seed + 1000*start):
@@ -97,7 +97,7 @@ def main(argv=None):
     if ctx.main:
         set_title('v1-plain', run_tag(cfg['out']))
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
-    from examples.baselines.decode_replay import Live, packet
+    from simcode.simulate.live import Live, packet
     seed = ctx.seed(cfg['seed'])                              # DDP: the rank's stream (rank 0 / single process: the config seed)
     live = Live(cfg['live'], seed, ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'])
     dev = 'cuda'

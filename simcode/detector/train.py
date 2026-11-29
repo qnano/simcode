@@ -4,7 +4,7 @@ import torch
 from simcode.training import loop
 from simcode.training.losses import loss_of
 from simcode.training.evaluation import eval_detector as eval_pattern_hold, heldout
-from simcode.setups.widefield import scene_source
+from simcode.simulate.scenes import sim_scene_source
 from simcode import config
 from simcode.detector.model import ARCH, build, is_pass2
 from simcode.simulate.targets import detector_targets, gt_nn, weights, supervised_targets
@@ -135,7 +135,7 @@ def train(a):
                           photon_scale=a.photon_scale, bright_tail=not a.no_bright_tail,
                           bgr=tuple(map(float, a.bgr.split(','))) if a.bgr else None)
     net = load_for_training(a.init, a.illum, a.norm) if a.init else build(args, illum=bool(a.illum)).to(dev)
-    source = scene_source(a, gen)
+    source = sim_scene_source(a, gen)
     evaluate = None
     if a.illum:
         Hd = make_pattern_hold(gen, halo=a.halo)
@@ -152,7 +152,7 @@ def train(a):
         os.makedirs(a.out, exist_ok=True)
         with open(os.path.join(a.out, 'eval_ref.json'), 'w') as f: json.dump(ref, f, indent=1)
     from simcode.training.evaluation import heldout
-    draw = scene_source(a, gen).batch
+    draw = sim_scene_source(a, gen).batch
     validation = heldout(draw, 1, a.batch, a.seed + 701) if a.eval_every > 0 else ()
     loop.train(net, source, args, args, a.out, evaluate=evaluate, validation_scenes=validation)
 

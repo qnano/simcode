@@ -11,7 +11,7 @@ import torch
 from simcode.pipeline import acquisition_config
 from simcode.simulate import targets
 from simcode.training import emitter, provenance
-from simcode.training.scenes import SceneSource, export_scene
+from simcode.simulate.scenes import SceneSource, export_scene
 
 
 @pytest.mark.parametrize('window, target', [(3, 1), (6, None)])
@@ -117,8 +117,8 @@ def test_strict_scene_step_and_logged_output_gradients(tmp_path, window):
     from simcode.plain import train as plain, config
     from simcode.simulate.batches import TrainingBatches
     from simcode.training import loop
-    from simcode.setups.plain import scene_source as plain_source
-    from simcode.setups.widefield import scene_source as pattern_source
+    from simcode.simulate.scenes import plain_scene_source as plain_source
+    from simcode.simulate.scenes import sim_scene_source as pattern_source
     psf = 'models/g13/calib_gauss1.3.psf.zip'
     def stage():
         loop.seed(24, True)

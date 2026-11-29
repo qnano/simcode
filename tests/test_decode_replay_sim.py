@@ -1,4 +1,4 @@
-"""decode_replay.SimLive: the widefield / SIM scenes of SIMCODE's pass-1 recipe seen as DECODE sums (3 windows of 6 frames).
+"""simulate.live.SimLive: the widefield / SIM scenes of SIMCODE's pass-1 recipe seen as DECODE sums (3 windows of 6 frames).
 CPU tests use a synthetic scene; the recipe test (real m1809 simulator and PSF) needs a GPU and the PSF zip and is skipped otherwise."""
 import sys
 from pathlib import Path
@@ -14,7 +14,7 @@ needs_fork = pytest.mark.skipif(not (ROOT/'decode').exists(), reason='DECODE for
 
 
 def _live(halo=4, size=24):
-    from examples.baselines import decode_replay as R
+    from simcode.simulate import live as R
     L = R.SimLive.__new__(R.SimLive)
     L.halo, L.size, L.min_on, L.label_min = halo, size, 1., 60.
     return R, L
@@ -59,7 +59,8 @@ def test_trainer_takes_the_sim_packets_cpu():
         def packets(self, n, seed=None):
             return [self.packet(_scene(self.rng)) for _ in range(n)]
     torch.manual_seed(0)
-    T = R.DecodeTrainer(ROOT/'decode/utils/reference_files/reference.yaml', Stream(1), Stream(2), 'cpu', dict(lr=6e-4))
+    from examples.baselines.decode_replay import DecodeTrainer
+    T = DecodeTrainer(ROOT/'decode/utils/reference_files/reference.yaml', Stream(1), Stream(2), 'cpu', dict(lr=6e-4))
     assert T.threshold == 60. and T.params.HyperParameter.emitter_label_photon_min == 60.     # SIMCODE's min_phot
     assert T.params.HyperParameter.channels_in == 3 and T.params.HyperParameter.arch_param.depth_union == 2
     T.update(0, T.valid[0])
@@ -69,7 +70,7 @@ def test_trainer_takes_the_sim_packets_cpu():
 @pytest.mark.skipif(not (torch.cuda.is_available() and PSF.exists()), reason='needs a GPU and the m1809 v4 PSF zip')
 def test_m1809_recipe_scenes():
     import json, tempfile
-    from examples.baselines import decode_replay as R
+    from simcode.simulate import live as R
     a = dict(halo=0, size=64, batch=4, seed=0, calib=str(PSF), photon_scale=0.8, no_bright_tail=True, bnoise='')
     with tempfile.TemporaryDirectory() as d:
         f = Path(d)/'args.json'; f.write_text(json.dumps(a))

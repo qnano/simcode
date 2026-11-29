@@ -99,10 +99,3 @@ class PlainSetup(Setup):
         r = json.load(open(info)) if info and os.path.exists(info) else {}
         return dict(table=S.get('table'), n=r.get('n'), per_frame=r.get('per_frame'), checks=[])
 
-
-def scene_source(c, sim, template=None):
-    from simcode.training.scenes import SceneSource
-    d = c['detector']
-    return SceneSource(sim.scene, sim.T, sim.T//2, d['min_on'], d['min_phot'], 1024,
-                       lambda scene, z: sim.z_px(z), tuple(map(sim.z_px, sim.p['zr'])), template,
-                       dict(camera='emccd', **c['camera']))

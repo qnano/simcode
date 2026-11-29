@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from examples.baselines import decode_replay, photon_match
-from simcode.training.scenes import SceneSource, export_scene
+from simcode.simulate.scenes import SceneSource, export_scene
 
 
 def tiny_export(folder, batches=2):

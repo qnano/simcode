@@ -61,7 +61,7 @@ def test_shared_emitter_training_writes_events(tmp_path):
     import pytest
     from simcode.detector.model import build
     from simcode.emitter.model import build_emitter
-    from simcode.setups.widefield import scene_source
+    from simcode.simulate.scenes import sim_scene_source
     from simcode.simulate.batches import TrainingBatches
     from simcode.training import loop
 
@@ -73,7 +73,7 @@ def test_shared_emitter_training_writes_events(tmp_path):
         gen = TrainingBatches(32, 32, 6, calib=['models/g13/calib_gauss1.3.psf.zip'], p_std=1)
         settings = SimpleNamespace(dens='', tau='', illum=illum, no_illum=False, pert_model='real',
                                    readout='free', med='100,400', pair_frac=.25)
-        source = scene_source(settings, gen, emitter=True)
+        source = sim_scene_source(settings, gen, emitter=True)
         detector = build(dict(T=6, shared_frame_ch=4, ch=(8,16,32), stem_ch=4), illum=illum).cuda().eval()
         with torch.no_grad():
             detector.head[-1].bias[0] = 3.

@@ -328,8 +328,8 @@ def _run_stages(a, movie, log):
             for f0, L in _solve_chunks(U, chunks):
                 info = dict(X0=int(L['X0']), Y0=int(L['Y0']))
                 tm = {}; t0 = time.time()
-                from simcode.processing.inference_fast import run_chunk_pattern_solve_fast
-                O = run_chunk_pattern_solve_fast(L, info, Pt, scal1, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
+                from simcode.processing.pattern_solve import run_chunk_pattern_solve
+                O = run_chunk_pattern_solve(L, info, Pt, scal1, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
                 tm['total'] = time.time() - t0
                 U.save(f0, **O, pattern=pf)
                 U.record(f0, tm); save_rt(f'pass2_{tag}', U)
@@ -340,7 +340,7 @@ def _run_stages(a, movie, log):
         # pass 2 of a V1NetI model: the pass-1 intensity net with the estimated pattern's illumination as input (stage p2, base frozen: the same
         # detections and positions as pass 1, new per-frame intensities + sigmas), then the same explicit pattern solve
         from simcode.processing.v1net_front import V1Front
-        from simcode.processing.inference_fast import run_chunk_pattern_solve_fast
+        from simcode.processing.pattern_solve import run_chunk_pattern_solve
         from simcode.solve.solve import pattern_cal
         p2 = V1Front(a.v1net_pass2, a.v1net_pass2_meta or None, pass2=True, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
         pf = f'{a.out}/pattern_est.pt'; Pt = torch.load(pf)
@@ -357,7 +357,7 @@ def _run_stages(a, movie, log):
             with np.load(f'{a.out}/pass1_{f0}.npz') as P1:      # base frozen: the detections are those of pass 1, row for row
                 if len(P1['x']) != len(R['x']) or not np.allclose(P1['x'], R['x'], atol=1e-2) or not np.array_equal(P1['wstart'], R['wstart']):
                     raise RuntimeError(f'v1net pass 2, chunk {f0}: the detections differ from pass 1 (the pass-2 model must have the pass-1 base)')
-            O = run_chunk_pattern_solve_fast(R, info, Pt, scal2, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
+            O = run_chunk_pattern_solve(R, info, Pt, scal2, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
             O['p1_row'] = np.flatnonzero(R['out']).astype(np.int64)
             tm['total'] = time.time() - t0
             U.save(f0, **O, pattern=pf); U.record(f0, tm); save_rt('pass2_est2', U)

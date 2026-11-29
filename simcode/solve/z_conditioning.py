@@ -87,7 +87,7 @@ def pass1_z_columns(P1, cal1, ws, xd, yd, r, s):
 
 def _linked_prior(P1, cal1, ws, xd, yd, dev):
     import json, numpy as np
-    from simcode.processing.pass1_inference import z_inputs
+    from simcode.processing.pattern_solve import z_inputs
     cal1 = json.load(open(cal1)) if isinstance(cal1, str) else cal1
     j = link_pass1(P1['wstart'], P1['x_det'], P1['y_det'], ws, xd, yd)
     tt = lambda v: torch.as_tensor(np.ascontiguousarray(v), device=dev, dtype=torch.float32)

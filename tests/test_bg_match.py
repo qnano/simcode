@@ -80,7 +80,7 @@ def test_plain_per_pixel_bg_in_range():
 
 @gpu
 def test_decode_scenes_follow_the_config(tmp_path):
-    from examples.baselines import decode_replay as R
+    from simcode.simulate import live as R
     lo, hi = _cfg_1809()['train']['bgr']
     f = tmp_path/'args.json'
     f.write_text(json.dumps(dict(halo=0, size=32, batch=4, seed=0, calib=PSF, photon_scale=.8, no_bright_tail=True, bnoise='',

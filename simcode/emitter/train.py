@@ -6,7 +6,7 @@ from simcode.util.optim import SCHEDULES
 from simcode.training.losses import hard_regularizers, loss_terms
 from simcode.training import loop
 from simcode.training.evaluation import heldout
-from simcode.setups.widefield import scene_source
+from simcode.simulate.scenes import sim_scene_source
 from simcode.emitter.monitor import modulation_metrics
 from simcode import config
 from simcode.emitter.model import (build_emitter, UNET_CH, FRAME_CH, ARCH, PSFCol, nll_joint, pad_out,
@@ -269,7 +269,7 @@ def train(a, checkpoint_callback=None, references=()):
     if a.illum: det, det_args = load_det(a.detector)
     else: args.update(heights=gen.heights())
     if a.emitter_arch == 'dense_det': args['det_ch'] = det.head[-1].in_channels
-    source = scene_source(a, gen, emitter=True)
+    source = sim_scene_source(a, gen, emitter=True)
     if args.get('derive_scaling'): args.update(source.scaling(a.readout == 'free'))
     extra = {k:args[k] for k in ('z_sigma_max','z_sigma_start','dxy_range','free_photon_limit','free_photon_start') if k in args}
     head = load_for_training(a.init, bool(a.illum), a.ch, bool(a.bf16), a.emitter_arch, a.head_ch,
@@ -300,7 +300,7 @@ def train(a, checkpoint_callback=None, references=()):
         extra = dict(band=(200,2000), extra=True) if os.path.basename(a.hold) == HOLD5_NAME or 'rs25p' in Hd else {}
         evaluate = lambda: eval_hold(head, Hd, detector=det, **extra)
     from simcode.training.evaluation import heldout
-    draw = scene_source(a, gen, emitter=True).batch
+    draw = sim_scene_source(a, gen, emitter=True).batch
     validation = heldout(draw, 1, a.batch, a.seed + 701) if a.eval_every > 0 else ()
     loop.train(head, source, vars(a), args, a.out, detector=det, detector_args=det_args, evaluate=evaluate, eval_initial=not a.illum,
                checkpoint_callback=checkpoint_callback, validation_scenes=validation)

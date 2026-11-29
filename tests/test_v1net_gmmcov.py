@@ -114,11 +114,11 @@ def test_pipeline_units_and_empty(monkeypatch):
     np.testing.assert_allclose(r['cov_xyz'][0],cov.numpy(),atol=1e-6)
     assert r['sz'][0] == pytest.approx(L[2,2].item())
     np.testing.assert_allclose(np.array([r['bzx'][0],r['bzy'][0]])@cov.numpy()[:2,:2], cov.numpy()[2,:2],atol=1e-6)
-    from simcode.processing.inference_fast import run_chunk_pattern_solve_fast
+    from simcode.processing.pattern_solve import run_chunk_pattern_solve
     from simcode.dataset import Dataset
     pattern = dict(k=[[2.8,0],[0,2.8]], phi=np.tile(2*np.pi*np.arange(3)/3,2), m=np.ones(6)*.9,
                    logrel=np.zeros(6), dphi=np.zeros((2,3)), knot_frames=1000)
-    solved = run_chunk_pattern_solve_fast(r, dict(X0=0,Y0=0), pattern, dict(prior_off=[0,0],cmult=0.,box=1.5,mix_T=1.),
+    solved = run_chunk_pattern_solve(r, dict(X0=0,Y0=0), pattern, dict(prior_off=[0,0],cmult=0.,box=1.5,mix_T=1.),
                                           dev='cpu', compile='off')
     np.testing.assert_allclose(solved['cov_xy_net'], r['cov_xyz'][r['out'],0,1])
     assert np.isfinite(solved['cov_xy']).all()

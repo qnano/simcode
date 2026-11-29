@@ -1,5 +1,9 @@
-"""Scene sources keep the simulator, target frames and units together."""
-import json
+"""Scene sources keep the simulator, target frames and units together.
+
+SceneSource / scene_packet: one scene batch with its labels and units. plain_scene_source: the plain-SMLM scenes of a stored
+plain config (simulate.live.Live); sim_scene_source: the widefield / SIM scenes of the pass-1 recipe (simulate.live.SimLive, the
+training scenes of the detection network and the joint intensity solve)."""
+import json, math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,8 +13,15 @@ import torch
 
 from simcode.io.work import atomic_savez
 
-from simcode.emitter.model import z_sigma_scaling
 from simcode.simulate.targets import assign, detector_targets, label_mask
+
+
+def z_sigma_scaling(z_range, z_max):
+    """(maximum, start) of sigma z for a training with z uniform over z_range, all in px. The maximum is DECODE's 3 z_max;
+    the start is the sd of z before anything is known. The fixed 4.5 px cap saturated for good at a z range of 15 px:
+    sigma started at 0.29 px, so Lion drove it through the cap, where the sigmoid has no gradient."""
+    low, high = z_range
+    return 3. * z_max, (high - low) / math.sqrt(12.)
 
 
 @dataclass
@@ -85,3 +96,50 @@ def export_scene(folder, step, source, scene, halo=0):
     folder = Path(folder)
     folder.mkdir(exist_ok=True, parents=True)
     atomic_savez(str(folder / f'{step:08d}.npz'), **scene_packet(source, scene, halo))
+
+
+def plain_scene_source(c, sim, template=None):
+    """the plain-SMLM scenes of a plain config c (simcode/plain/config.py) on the simulator sim (plain.simulate.make_sim)"""
+    d = c['detector']
+    return SceneSource(sim.scene, sim.T, sim.T//2, d['min_on'], d['min_phot'], 1024,
+                       lambda scene, z: sim.z_px(z), tuple(map(sim.z_px, sim.p['zr'])), template,
+                       dict(camera='emccd', **c['camera']))
+
+
+def sim_scene_source(a, gen, emitter=False):
+    """the widefield / SIM scenes of the pass-1 recipe on the generator gen (simulate.batches.TrainingBatches); a = the stage's settings"""
+    from simcode.emitter.model import PSFCol
+    from simcode.simulate.batches import EM_PHOTONS, BRIGHT_TAIL, z_target_px
+    ranges = {}
+    if a.dens: ranges['dens'] = tuple(map(float, a.dens.split(',')))
+    if a.tau: ranges['tau_r'] = tuple(map(float, a.tau.split(',')))
+    group = gen.rsm if gen.calibs else [gen.rs]
+    sims = [r['0.5nM'].sim for r in group]
+    bounds = []
+    for item in group:
+        r = item['0.5nM']
+        limits = (0., r.zmax) if r.zq is None else (float(r.zq[1][0]), float(r.zq[1][-1]))
+        if r.zclip: limits = tuple(min(max(z, r.zclip[0]), r.zclip[1]) for z in limits)
+        bounds.extend(z_target_px(z, r.sim) for z in limits)
+    cols = [PSFCol(s) for s in sims] if emitter and a.readout == 'psf' else None
+    if cols and not gen.calibs: cols = cols[0]
+    index = 0
+
+    def batch(n, preset=None):
+        nonlocal index
+        if a.illum:
+            options = dict(pair_curr=True, pert_model=a.pert_model) if emitter else dict(pair_sep=(0.3, 3.0))
+            mix = getattr(a, 'illum_mix', None) or ('paper' if emitter or index % 2 == 0 else 'det')
+            index += 1
+            o = gen.illumination_batch(n, mix=mix, **options, **ranges)
+            if a.no_illum: o = dict(o, illum_input=torch.zeros_like(o['illum_input']))
+            return o
+        if emitter:
+            options = {} if preset is None else {'preset': preset}
+            return gen.emitter_batch(n, **options, med_photons=tuple(map(float, a.med.split(','))), pair_frac=a.pair_frac,
+                                     pair_curr=True, paper=True, bright_tail=BRIGHT_TAIL, **ranges)
+        return gen.detector_batch(n, em_photons=EM_PHOTONS, **{k:v for k,v in ranges.items() if k == 'dens'})
+
+    return SceneSource(batch, gen.T, None, 1., 60., 640,
+                       lambda o, z: z_target_px(z, sims[o.get('calib_i', 0)]), (min(bounds), max(bounds)), cols,
+                       dict(camera='scmos', bnoise=getattr(a, 'bnoise', '')))

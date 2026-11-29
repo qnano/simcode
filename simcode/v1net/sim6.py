@@ -1,6 +1,6 @@
 """Live SIM scenes (the m1809 SIMCODE recipe) as 6-frame-window batches for V1Net / V1NetI.
 
-The scene is exactly examples.baselines.decode_replay.SimLive's (simcode.simulate.batches.TrainingBatches + setups.widefield.scene_source,
+The scene is exactly simcode.simulate.live.SimLive's (simcode.simulate.batches.TrainingBatches + simulate.scenes.sim_scene_source,
 the stage's stored args.json: v4 per-axis PSF with heights 0..0.7 um, photon_scale 0.8, bgr 0.5-4 / frame, dens 0.0025-0.2, 6 pattern frames
 per window with the DMD modulation): 3 windows are simulated (emitter blinking context), the CENTRE window's 6 raw frames are the input.
 Labels (SimLive.packet's rule): round(x), round(y) inside the supervised square, window photons >= min_phot (60) and >= min_on frames on.
@@ -37,7 +37,7 @@ class Sim6:
         if photon_label not in ('model', 'detected'):
             raise ValueError(f"photon_label {photon_label!r}: 'model' or 'detected'")
         self.photon_label = photon_label
-        from examples.baselines.decode_replay import SimLive
+        from simcode.simulate.live import SimLive
         self.live = SimLive(args_json, seed, batch, size=size, halo=halo)
         self.illum, self.pert_model = illum, pert_model
         self.mid = 0 if illum else 1          # index of the input window in the scene (illumination scenes: one 6-frame window, see _illum_source)
@@ -59,7 +59,7 @@ class Sim6:
         from pathlib import Path
         from types import SimpleNamespace
         from simcode import config
-        from simcode.setups.widefield import scene_source
+        from simcode.simulate.scenes import sim_scene_source
         from simcode.simulate.batches import TrainingBatches, parse_bnoise, P_STD
         a = json.loads(Path(args_json).read_text()); L = self.live
         if a.get('preset'): raise ValueError(f"live args preset {a['preset']!r}: not supported by the illumination (pass-2) scenes")
@@ -71,7 +71,7 @@ class Sim6:
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=1, no_illum=0,
                             med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), readout='free',
                             pert_model=self.pert_model, bnoise=a.get('bnoise', ''), illum_mix=self.illum_mix)
-        L.gen = gen; L.source = scene_source(e, gen, emitter=True)
+        L.gen = gen; L.source = sim_scene_source(e, gen, emitter=True)
         import torch
         torch.manual_seed(L.generator_seed)
 

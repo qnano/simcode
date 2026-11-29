@@ -100,7 +100,7 @@ def test_scaling_uses_nominal_background_range():
     S.bg_range = None                                     # no recipe range: the sampled maps (20 everywhere here)
     T = R.DecodeTrainer(ROOT/'decode/utils/reference_files/reference.yaml', S, _stream(2), 'cpu', dict(lr=6e-4))
     assert T.params.Scaling.input_offset == pytest.approx(20.) and T.params.Scaling.bg_max == pytest.approx(24.)
-    from simcode.setups.widefield import scene_source  # the live classes expose the range of their stored config / recipe
+    from simcode.simulate.scenes import sim_scene_source  # the live classes expose the range of their stored config / recipe
     assert hasattr(R.Live, 'packets') and 'bg_range' in R.Live.__init__.__code__.co_names and 'bg_range' in R.SimLive.__init__.__code__.co_names
 
 

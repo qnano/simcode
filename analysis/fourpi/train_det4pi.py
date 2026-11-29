@@ -82,7 +82,7 @@ def main():
     from simcode.util.proctitle import set_title; set_title('4pi-det')
     from simcode.detector.model import build
     from simcode.simulate.targets import detector_targets, gt_nn
-    from simcode.detector.train import focal_w
+    from simcode.detector.model import focal_w
     from simcode.detector.model import n_params
     from simcode.simulate.targets import nn_weights
     from simcode.config import resolve

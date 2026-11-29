@@ -14,7 +14,7 @@ from simcode.emitter.monitor import EmitterMonitor
 from simcode.io.work import atomic_json
 from simcode.simulate.targets import assign, complete_positives, weights
 from simcode.training import emitter, losses
-from simcode.training.scenes import export_scene
+from simcode.simulate.scenes import export_scene
 from simcode.util.checkpoint import save
 from simcode.util.optim import check_emitter_divergence, make_optimizer, make_scheduler
 

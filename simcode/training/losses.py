@@ -2,14 +2,7 @@
 import torch
 import torch.nn.functional as F
 from simcode.emitter.model import nll_joint, nll_z
-
-
-def focal_w(logits, label, ign, wpos, gamma=2.0, alpha=0.75):
-    p = torch.sigmoid(logits)
-    ce = F.binary_cross_entropy_with_logits(logits, label, reduction='none')
-    pt = p * label + (1 - p) * (1 - label)
-    w = (alpha * label * wpos + (1 - alpha) * (1 - label)) * (~ign).float()
-    return (w * (1 - pt) ** gamma * ce).sum() / label.sum().clamp(min=1)
+from simcode.detector.model import focal_w
 
 
 def offset_nll(dxy, ls, off, pm, w):

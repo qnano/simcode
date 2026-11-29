@@ -11,19 +11,12 @@ from simcode.training.evaluation import eval_detector, heldout
 from simcode.emitter.model import (ARCH as EM_ARCH, UNET_CH, FRAME_CH, PP, apply_to_candidates, build_emitter,
                                   detector_maps, candidates_from_maps)
 from simcode.plain import config as pconf
-from simcode.plain.simulate import PlainSim
+from simcode.plain.simulate import PlainSim, make_sim
 from simcode.training import loop
 from simcode.training.emitter import proposals
-from simcode.setups.plain import scene_source
+from simcode.simulate.scenes import plain_scene_source
 
 dev = 'cuda'
-
-
-def make_sim(c, size, halo=0):
-    if size < 1 or halo < 0:
-        raise ValueError("size must be positive and halo nonnegative")
-    size += 2 * halo
-    return PlainSim(c['psf'], c['psf_weights'], size, size, c['window'], **pconf.sim_kw(c))
 
 
 class Template:
@@ -69,7 +62,7 @@ def _detector(c, out, init):
         if sd['cin.weight'].shape == net.cin.weight.shape: net.load_state_dict(sd)
         else: dmodel.init_T(net, sd)
     Hd = hold_batches(sim, 16, 16, 777)
-    source = scene_source(c, sim)
+    source = plain_scene_source(c, sim)
     loop.train(net, source, d, args, out, validation_scenes=Hd,
                evaluate=lambda: eval_detector(net, Hd, source=source, halo=halo))
 
@@ -158,7 +151,7 @@ def _emitter(c, out, detector, init):
         args.update({k: e[k] for k in ('free_photon_limit', 'free_photon_start') if k in e})
     args.update({k: e[k] for k in ('z_sigma_max', 'z_sigma_start') if k in e})
     col = Template(sim.psf, sum(sim.p['zr']) / 2) if args['readout'] == 'psf' else None
-    source = scene_source(c, sim, col)
+    source = plain_scene_source(c, sim, col)
     if e.get('derive_scaling'): args.update(source.scaling(args['readout'] == 'free'))
     if e.get('frame_unet_ch') is not None: args['frame_unet_ch'] = e['frame_unet_ch']
     head = build_emitter(args, illum=False).to(dev)

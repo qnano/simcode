@@ -203,3 +203,12 @@ class PlainSim:
 def centre_gt(gt, t):
     """the ground truth with onf / phot restricted to frame t (the detector targets: emitters ON in the centre frame)"""
     return dict(gt, onf=gt['onf'][:, t:t + 1], phot=gt['phot'][:, t:t + 1])
+
+
+def make_sim(c, size, halo=0):
+    """the PlainSim of a plain config c (simcode/plain/config.py) for a size x size supervised square with a halo of context"""
+    from simcode.plain import config as pconf
+    if size < 1 or halo < 0:
+        raise ValueError("size must be positive and halo nonnegative")
+    size += 2 * halo
+    return PlainSim(c['psf'], c['psf_weights'], size, size, c['window'], **pconf.sim_kw(c))

@@ -143,7 +143,8 @@ def test_column_copies():
     """Chunk-wide host copies preserve strided views, special float values, flags and integer links."""
     x = torch.tensor([float('nan'), -0., -float('inf'), 2.], device='cuda').repeat(3, 1).T
     src = dict(x=x, b=x > 0, j=torch.arange(12, device='cuda')[::2], h=x.half())
-    host = IF._np(src)
+    from simcode.processing.pattern_solve import _np
+    host = _np(src)
     for k, v in src.items():
         same(host[k], (v.float() if v.is_floating_point() else v).cpu().numpy())
 
@@ -164,6 +165,7 @@ def test_link_distances():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_solve_prefetch():
     from simcode.processing.run_uncalibrated import _solve_chunks
+    from simcode.processing.pattern_solve import run_chunk_pattern_solve
     from simcode.io.work import Units
     pat = torch.load(os.path.join(os.path.dirname(__file__), 'data', 'pattern_est_1809_2.pt'), weights_only=False)
     cal = dict(prior_off=[0.02, -0.01], box=1.5, mix_T=1., cmult=0.)
@@ -182,8 +184,8 @@ def test_solve_prefetch():
             for f0, subset in _solve_chunks(units, [0, 12]):
                 with np.load(os.path.join(path, f'pass1_{f0}.npz')) as saved:
                     full = dict(saved)
-                a = IF.run_chunk_pattern_solve_fast(full, info, pat, cal, compile='off')
-                b = IF.run_chunk_pattern_solve_fast(subset, info, pat, cal, compile='off')
+                a = run_chunk_pattern_solve(full, info, pat, cal, compile='off')
+                b = run_chunk_pattern_solve(subset, info, pat, cal, compile='off')
                 assert a.keys() == b.keys()
                 for k in a: same(a[k], b[k])
                 seen.append(f0)

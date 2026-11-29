@@ -131,7 +131,7 @@ def fit_crowd_json(base, tables, keys=('sx', 'sy'), nmin=200, note=''):
 # ---------------------------------------------------------------------------------------------------- fit
 def calibration_batches(source, nb, seed, dev, net, plain, label_min):
     if plain:
-        from examples.baselines.decode_replay import packet
+        from simcode.simulate.live import packet
         from .train import packet_to_batch, plain_labels
         for q in source.packets(nb, seed=seed):
             frames, targets = packet_to_batch(packet(q, label_min), label_min, dev)
@@ -293,7 +293,7 @@ def main(argv=None):
     if fourpi:     # 4Pi-SIMFLUX detection network (2026-11-27): the 4Pi scenes of the run's live args, 64 px (the training size)
         S6 = Sim4Pi6(a.live, a.seed, 16, size=64, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'detected'))
     elif plain:
-        from examples.baselines.decode_replay import Live
+        from simcode.simulate.live import Live
         S6 = Live(a.live, a.seed, 16, size=40, halo=0)
     else:
         IL = meta.get('illumination') if meta.get('stage') == 'p2det' else None     # pattern-aware detection network: its illumination scenes

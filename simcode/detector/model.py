@@ -145,6 +145,15 @@ class Detector(nn.Module):
         return result
 
 
+def focal_w(logits, label, ign, wpos, gamma=2.0, alpha=0.75):
+    """focal loss of the detection logits (label 0 / 1 maps, ign = ignored pixels, wpos = per-pixel positive weights), per positive"""
+    p = torch.sigmoid(logits)
+    ce = F.binary_cross_entropy_with_logits(logits, label, reduction='none')
+    pt = p * label + (1 - p) * (1 - label)
+    w = (alpha * label * wpos + (1 - alpha) * (1 - label)) * (~ign).float()
+    return (w * (1 - pt) ** gamma * ce).sum() / label.sum().clamp(min=1)
+
+
 def crop_arguments(det, origin):
     """Only pixel-norm calls need the movie-grid phase. Bounded integers also bound compile variants."""
     if getattr(det, 'norm', 'group') == 'pixel' or getattr(det, 'shared_frame_ch', 0):

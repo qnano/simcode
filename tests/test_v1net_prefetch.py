@@ -199,7 +199,7 @@ def test_stream_jlearn():
 
 @cuda
 def test_stream_plain():
-    from examples.baselines.decode_replay import Live, packet
+    from simcode.simulate.live import Live, packet
     from simcode.v1net import train as M
     cfg = _cfg('train')
     seed, start, stop = cfg['seed'], 4, 8
