@@ -64,6 +64,7 @@ from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
 from .covariance import correlations
 from . import patch_int as PI
 from . import joint_intensity as JI
+from . import sparse_gram as SG
 
 T = 6
 
@@ -450,17 +451,31 @@ class JointLearnedNet(nn.Module):
             g = g + (dlt.T[:, :, None, None, None]*dg).sum(0)
             xyz = xyz + dlt
         # ---- learned solve
-        G, slot, mask = JI.design(g, b, cx, cy, Bn, H, W)                        # [B, Tg, N, HW]
-        N = G.shape[2]
         # In var_extra mode, anchor the affine plane to pass 0 (Poisson weights over all background pixels)
         # so the learned variance map cannot unanchor Pk by down-weighting background pixels.
         K_solve = 0 if self.weight_mode == 'var_extra' else K
         bl_solve = (bl + poly0) if self.weight_mode == 'var_extra' else bl
-        Gf = torch.cat([G.expand(Bn, Tf, N, HW), Pk[None, None].expand(Bn, Tf, K_solve, HW)], 2) if K_solve else G.expand(Bn, Tf, N, HW)
-        pad = (torch.cat([1 - mask, torch.zeros(Bn, K_solve, device=dev)], 1) if K_solve else (1 - mask))[:, None].expand(Bn, Tf, N + K_solve)
-        Gw = Gf*Wt[:, :, None]
-        A = torch.einsum('btiq,btjq->btij', Gw, Gf)
-        r = torch.einsum('btiq,btq->bti', Gw, yv - bl_solve)
+        Pk_solve = Pk[:K_solve] if K_solve else Pk[:0]
+        use_sparse = (H * W >= 4096 and H * W > 2 * self.S * self.S) and (not self.position_cov)
+        if use_sparse:
+            slot, N_raw = JI.pack(b, Bn)
+            N = max(N_raw, 1)
+            mask = torch.zeros(Bn, N, device=dev, dtype=dt)
+            if n:
+                mask[b, slot] = 1.
+            pairs = SG._overlap_pairs_s(b, cx, cy, self.S)
+            pad = (torch.cat([1 - mask, torch.zeros(Bn, K_solve, device=dev)], 1) if K_solve else (1 - mask))[:, None].expand(Bn, Tf, N + K_solve)
+            A, r = SG.sparse_gram(g, b, slot, cx, cy, Bn, N, Wt, yv - bl_solve, Pk_solve, H, W, pairs=pairs)
+            Gf = Gw = None
+        else:
+            G, slot, mask = JI.design(g, b, cx, cy, Bn, H, W)                        # [B, Tg, N, HW]
+            N = G.shape[2]
+            Gf = torch.cat([G.expand(Bn, Tf, N, HW), Pk[None, None].expand(Bn, Tf, K_solve, HW)], 2) if K_solve else G.expand(Bn, Tf, N, HW)
+            pad = (torch.cat([1 - mask, torch.zeros(Bn, K_solve, device=dev)], 1) if K_solve else (1 - mask))[:, None].expand(Bn, Tf, N + K_solve)
+            Gw = Gf*Wt[:, :, None]
+            A = torch.einsum('btiq,btjq->btij', Gw, Gf)
+            r = torch.einsum('btiq,btq->bti', Gw, yv - bl_solve)
+            pairs = None
         keep = 1 - pad
         A = A*keep[..., :, None]*keep[..., None, :] + torch.diag_embed(pad)
         r = r*keep
@@ -488,11 +503,19 @@ class JointLearnedNet(nn.Module):
         # ---- solve statistics (no gradient)
         with torch.no_grad():
             ud = u.detach()
-            mu1 = bl_solve.detach() + torch.einsum('btj,btjq->btq', ud, Gf.detach())
-            V = mu1.clamp(min=eps) + rn2v + (var_extra.detach() if var_extra is not None else 0.0)
-            Ainv = torch.cholesky_inverse(Lf.detach())
-            Wd = Wt.detach()
-            Mm = torch.einsum('btiq,btjq->btij', Gf.detach()*(Wd*Wd*V)[:, :, None], Gf.detach())
+            if use_sparse:
+                bg_s = bl_solve.detach() + (torch.einsum('btk,kq->btq', ud[..., N:], Pk_solve) if K_solve else 0.)
+                mu1 = SG.scatter_add_stamps(bg_s, g.detach(), b, cx, cy, ud[b, :, slot], H, W) if n else bg_s
+                V = mu1.clamp(min=eps) + rn2v + (var_extra.detach() if var_extra is not None else 0.0)
+                Ainv = torch.cholesky_inverse(Lf.detach())
+                Wd = Wt.detach()
+                Mm, _ = SG.sparse_gram(g.detach(), b, slot, cx, cy, Bn, N, Wd*Wd*V, None, Pk_solve, H, W, pairs=pairs)
+            else:
+                mu1 = bl_solve.detach() + torch.einsum('btj,btjq->btq', ud, Gf.detach())
+                V = mu1.clamp(min=eps) + rn2v + (var_extra.detach() if var_extra is not None else 0.0)
+                Ainv = torch.cholesky_inverse(Lf.detach())
+                Wd = Wt.detach()
+                Mm = torch.einsum('btiq,btjq->btij', Gf.detach()*(Wd*Wd*V)[:, :, None], Gf.detach())
             C = Ainv @ Mm @ Ainv
             var = C.diagonal(dim1=-2, dim2=-1)[b, :, slot].clamp(min=1e-6)
             dAd = dA.detach()
@@ -572,17 +595,29 @@ class JointLearnedNet(nn.Module):
                 return z0, frames.new_empty(0, Tf, Tf), frames.new_empty(0, Tf, 2)
             return z0, z0
         g, cx, cy = JI.stamps(jf.tmpl, x, y, z, angle, (H, W))
-        G, slot, mask = JI.design(g, b.long(), cx, cy, Bn, H, W)
-        G = G.expand(Bn, Tf, G.shape[2], H*W)
+        bl = b.long()
         res = frames.float().reshape(Bn, Tf, -1) - o['mu']
         Wt, V = o['Wt'], o['V']
+        if cov_xyz is None:
+            S = g.shape[-1]
+            o_px = torch.arange(S, device=frames.device) - S // 2
+            py = cy[:, None] + o_px[None]; px = cx[:, None] + o_px[None]
+            valid = (((py >= 0) & (py < H))[:, :, None] & ((px >= 0) & (px < W))[:, None, :]).to(g.dtype)
+            g_exp = g.expand(len(bl), Tf, S, S) * valid[:, None]
+            W_p = extract_patches(Wt.reshape(Bn, Tf, H, W), bl, cy, cx, S) * valid[:, None]
+            r_p = extract_patches(res.reshape(Bn, Tf, H, W), bl, cy, cx, S)
+            V_p = extract_patches(V.reshape(Bn, Tf, H, W), bl, cy, cx, S)
+            g2 = g_exp.square()
+            num = (g_exp * W_p * r_p).sum((2, 3))
+            den = (g2 * W_p).sum((2, 3)).clamp(min=1e-30)
+            vv = (g2 * W_p.square() * V_p).sum((2, 3))
+            return num / den, vv / den.square()
+        G, slot, mask = JI.design(g, bl, cx, cy, Bn, H, W)
+        G = G.expand(Bn, Tf, G.shape[2], H*W)
         num = torch.einsum('btjq,btq->btj', G, Wt*res)
         den = torch.einsum('btjq,btq->btj', G*G, Wt).clamp(min=1e-30)
         vv = torch.einsum('btjq,btq->btj', G*G, Wt*Wt*V)
-        bl = b.long()
         I, var = (num/den)[bl, :, slot], (vv/den**2)[bl, :, slot]
-        if cov_xyz is None:
-            return I, var
         # Differentiate the scalar matched-filter quotient with the neighbours fixed.
         derivatives = []
         for dg in self._template_grads(jf.tmpl, x, y, z, angle, cx, cy):

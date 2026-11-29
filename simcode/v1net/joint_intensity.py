@@ -36,6 +36,7 @@ import warnings
 import torch
 
 from .patch_int import PSFTemplate, frame_fractions, patch_centres, RENDER
+from . import sparse_gram as SG
 
 T = 6
 
@@ -183,11 +184,22 @@ class JointIntensityFit:
         y_ = frames.to(dt).reshape(B, Tf, H*W)
         b = b.long()
         g, cx, cy = stamps(self.tmpl, x, y, z, angle, (H, W))
-        G, slot, mask = design(g.to(dt), b, cx, cy, B, H, W)              # [B, Tg, N, HW]
-        N = G.shape[2]
+        g_dt = g.to(dt)
         Pk = poly_basis(H, W, self.K, dev, dt)
-        Gf = torch.cat([G, Pk[None, None].expand(B, G.shape[1], self.K, H*W)], 2)    # [B, Tg, N + K, HW]
-        Gf = Gf.expand(B, Tf, N + self.K, H*W)
+        use_sparse = (H * W >= 4096 and H * W > 2 * self.S * self.S)
+        if use_sparse:
+            slot, N_raw = pack(b, B)
+            N = max(N_raw, 1)
+            mask = torch.zeros(B, N, device=dev, dtype=dt)
+            if len(b):
+                mask[b, slot] = 1.
+            pairs = SG._overlap_pairs_s(b, cx, cy, self.S)
+            Gf = None
+        else:
+            G, slot, mask = design(g_dt, b, cx, cy, B, H, W)              # [B, Tg, N, HW]
+            N = G.shape[2]
+            Gf = torch.cat([G, Pk[None, None].expand(B, G.shape[1], self.K, H*W)], 2).expand(B, Tf, N + self.K, H*W)
+            pairs = None
         b0 = (bg_start(bgA_map.to(dt), frames.to(dt)) if b0 is None else b0.to(dt)).reshape(B, Tf, H*W)
         rn2m = (rn2 if torch.is_tensor(rn2) else torch.tensor(float(rn2), device=dev)).to(dt)
         rn2m = rn2m.reshape(B, 1, H*W) if rn2m.dim() >= 2 else rn2m
@@ -206,12 +218,22 @@ class JointIntensityFit:
             u[..., :N] = fixed_model
         n_unconverged = 0
         converged = torch.ones(B * Tf, dtype=torch.bool, device=dev)
+
+        def _eval_mu(uu):
+            if not use_sparse:
+                return b0 + torch.einsum('btj,btjq->btq', uu, Gf)
+            bg_p = b0 + (torch.einsum('btk,kq->btq', uu[..., N:], Pk) if self.K else 0.)
+            return SG.scatter_add_stamps(bg_p, g_dt, b, cx, cy, uu[b, :, slot], H, W) if len(b) else bg_p
+
         for it in range(self.n_irls):
-            mu = b0 + torch.einsum('btj,btjq->btq', u, Gf)
+            mu = _eval_mu(u)
             w = 1./(mu.clamp(min=self.eps) + rn2m)                          # [B, T, HW]
-            Gw = Gf*w[:, :, None]
-            A = torch.einsum('btiq,btjq->btij', Gw, Gf)
-            r = torch.einsum('btiq,btq->bti', Gw, resid)
+            if use_sparse:
+                A, r = SG.sparse_gram(g_dt, b, slot, cx, cy, B, N, w, resid, Pk, H, W, pairs=pairs)
+            else:
+                Gw = Gf*w[:, :, None]
+                A = torch.einsum('btiq,btjq->btij', Gw, Gf)
+                r = torch.einsum('btiq,btq->bti', Gw, resid)
             if fixed_model is not None:
                 # hybrid / independent: (1) the bg coefficients with ALL detections at the fixed model m, (2) each detection's own
                 # intensity alone: I_j = max(0, (r_j - sum_{k != j} A_jk m_k - A_jc c) / A_jj)
@@ -237,11 +259,14 @@ class JointIntensityFit:
         if fixed_model is not None:
             u_model, u = u, own
         out = dict(converged=converged.view(B, Tf), n_unconverged=n_unconverged, I=u[b, :, slot], bg_coef=u[..., N:], free=free.reshape(B, Tf, -1)[b, :, slot])
-        mu = b0 + torch.einsum('btj,btjq->btq', u if fixed_model is None else u_model, Gf)
+        mu = _eval_mu(u if fixed_model is None else u_model)
         out['mu'] = mu.reshape(B, Tf, H, W)
         if cov:
             w = 1./(mu.clamp(min=self.eps) + rn2m)
-            A = torch.einsum('btiq,btjq->btij', Gf*w[:, :, None], Gf)
+            if use_sparse:
+                A, _ = SG.sparse_gram(g_dt, b, slot, cx, cy, B, N, w, None, Pk, H, W, pairs=pairs)
+            else:
+                A = torch.einsum('btiq,btjq->btij', Gf*w[:, :, None], Gf)
             if fixed_model is not None:     # own intensity given the neighbours and the bg: 1 / A_jj
                 out['sig'] = A[..., :N, :N].diagonal(dim1=-2, dim2=-1).clamp(min=1e-30).rsqrt()[b, :, slot]
                 out['vif'] = torch.ones_like(out['sig'])
