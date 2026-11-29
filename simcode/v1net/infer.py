@@ -5,8 +5,8 @@ import torch
 
 
 # ---------------------------------------------------------------------------------------------------- pipeline: model files
-META_JSON = 'v1net.json'          # written next to v1net.pt by train6: model kwargs + stage ('base' | 'int')
-# solve calibration of a V1NetI model (simcode.solve.solve: box = half-width of the fringe-start box (px), mix_T = posterior
+META_JSON = 'v1net.json'          # written next to v1net.pt by train6: model kwargs + stage ('base')
+# solve calibration of a detection-network model (simcode.solve.solve: box = half-width of the fringe-start box (px), mix_T = posterior
 # temperature, prior_off = constant bias of the position prior (px)); the values of the m1809 SIMCODE models' calibration, prior_off 0:
 # the network is not calibrated on gate scenes (no cal_sim of its own), so the solve's sigma is the posterior sd of the intensity-domain solve
 DEFAULT_CAL = dict(box=1.5, mix_T=1.0, prior_off=[0.0, 0.0],
@@ -35,34 +35,17 @@ def load_base(path, dev='cuda'):
     return A, M
 
 
-def load_model(weights, meta=None, dev='cuda', allow_base=False):
-    """v1net.pt (+ its v1net.json: next to it, or the path `meta`) -> (net in eval mode, meta dict). Only a V1NetI (stage 'int', with the
-    per-frame intensities) can feed the pattern step: a base V1Net (stage 'base') is refused, unless allow_base (a front-end that
-    takes the per-frame intensities from another read-out, processing/v1net_alt_front.py; the base's rows then have no Ni)."""
-    import json, os
-    from .model_i import V1NetI, V1NetP2
+def load_model(weights, meta=None, dev='cuda'):
+    """v1net.pt (+ its v1net.json: next to it, or the path `meta`) -> (the detection network in eval mode, meta dict). Its per-frame
+    intensities come from the model's read-out (processing/v1net_alt_front.py). Stages other than 'base' (V1NetI 'int', V1NetP2 'p2',
+    V1NetD2 'p2det') were removed (docs/DESIGN_HISTORY.md) and are refused."""
+    import json
+    from .model import V1Net
     M = json.load(open(metadata_path(weights, meta)))
-    if M.get('stage') == 'p2':       # pass 2: the intensity net with the illumination input (forward(images, illum))
-        net = V1NetP2(**M['model']).to(dev)
-        net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
-        return net, M
-    if M.get('stage') == 'p2det':    # the pattern-aware detection network (forward(images, illum)); like a base V1Net: no Ni
-        if not allow_base:
-            raise ValueError(f'{weights}: a pattern-aware detection network (stage p2det) gives no per-frame intensities: only with '
-                             'another intensity read-out (processing/v1net_alt_front.py)')
-        from .model_d2 import V1NetD2
-        net = V1NetD2(**M['model']).to(dev)
-        net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
-        return net, M
-    if M.get('stage') == 'base' and allow_base:
-        from .model import V1Net
-        net = V1Net(**M['model']).to(dev)
-        net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
-        return net, M
-    if M.get('stage') != 'int':
-        raise ValueError(f'{weights}: a V1Net without the intensity branch (stage {M.get("stage")!r}) cannot feed the pattern estimation '
-                         '/ solve; use a V1NetI (stage 2, train6 stage "int")')
-    net = V1NetI(**M['model']).to(dev)
+    if M.get('stage', 'base') != 'base':
+        raise ValueError(f'{weights}: stage {M.get("stage")!r}: only detection networks (stage base) are supported (the stages int / p2 / '
+                         'p2det were removed, docs/DESIGN_HISTORY.md)')
+    net = V1Net(**M['model']).to(dev)
     net.load_state_dict(torch.load(weights, map_location=dev)); net.eval()
     return net, M
 
@@ -84,9 +67,9 @@ def parse_rule(spec):
 
 @torch.no_grad()
 def window_rows(out, p_min=0.3, rule=None, rule_kw=None, model=None, cov=None):
-    """out [B, 1, 1 + 2 n, H, W] (V1NetI output: p, mu(x, y, z, bg, N, N_0..N_5), sigma(same)) -> dict of numpy / torch arrays per
-    detection: b (window index in the batch), ix, iy (the pixel of the maximum / the cluster's seed), p (aggregated, >= p_min), mu / sigma
-    columns x, y, z, bg, N and Ni [n, 6], sNi [n, 6] (tensors, on the output's device).
+    """out [B, 1, 1 + 2 n, H, W] (V1Net output: p, mu(x, y, z, bg, N), sigma(same)) -> dict of torch arrays per detection: b (window
+    index in the batch), ix, iy (the pixel of the cluster's seed), p (merged, >= p_min), mu / sigma columns x, y, z, bg, N (tensors, on the
+    output's device).
     rule: a name of decode_rules.detect ('merge', 'decode'); None = DEFAULT_RULE with DEFAULT_RULE_KW; rule_kw overrides its keyword
     arguments."""
     from . import decode_rules as DR
@@ -94,5 +77,4 @@ def window_rows(out, p_min=0.3, rule=None, rule_kw=None, model=None, cov=None):
     if rule is None: rule, kw = DEFAULT_RULE, {**DEFAULT_RULE_KW, **kw}
     G = DR.grid_from_v1net(out, model=model, cov=cov)
     r = DR.detect(G, rule, p_min=p_min, **kw)
-    r['Ni'], r['sNi'] = r.pop('extra', None), r.pop('sextra', None)        # None for a base V1Net (no intensity branch)
     return r

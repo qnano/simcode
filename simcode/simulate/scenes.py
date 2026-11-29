@@ -57,7 +57,7 @@ def plain_scene_source(c, sim):
 
 def sim_scene_source(a, gen):
     """the widefield / SIM scenes of the pass-1 recipe on the generator gen (simulate.batches.TrainingBatches); a = the stage's settings
-    (dens, tau, med, pair_frac, bnoise; illum: the illumination scenes)"""
+    (dens, tau, med, pair_frac, bnoise)"""
     from simcode.simulate.batches import BRIGHT_TAIL, z_target_px
     ranges = {}
     if a.dens: ranges['dens'] = tuple(map(float, a.dens.split(',')))
@@ -72,10 +72,6 @@ def sim_scene_source(a, gen):
         bounds.extend(z_target_px(z, r.sim) for z in limits)
 
     def batch(n, preset=None):
-        if a.illum:
-            o = gen.illumination_batch(n, mix=getattr(a, 'illum_mix', None) or 'paper', pair_curr=True, pert_model=a.pert_model, **ranges)
-            if a.no_illum: o = dict(o, illum_input=torch.zeros_like(o['illum_input']))
-            return o
         options = {} if preset is None else {'preset': preset}
         return gen.emitter_batch(n, **options, med_photons=tuple(map(float, a.med.split(','))), pair_frac=a.pair_frac,
                                  pair_curr=True, paper=True, bright_tail=BRIGHT_TAIL, **ranges)

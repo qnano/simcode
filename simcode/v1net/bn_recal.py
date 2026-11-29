@@ -1,4 +1,4 @@
-"""BatchNorm recalibration of a trained V1Net / V1NetI (network A): fresh running statistics at FIXED weights.
+"""BatchNorm recalibration of a trained detection network (V1Net, network A): fresh running statistics at FIXED weights.
 
 python -m simcode.v1net.bn_recal --src RUN/v1net.pt --out NEW_FOLDER [--n_scenes 256 --mix 4 --seed 91170001]
 
@@ -9,7 +9,7 @@ preset (base_v5 final: window angle-ratio rms 0.098 vs 0.024 at 100k / 110k, wit
 
 Procedure: every BatchNorm layer: reset_running_stats(), momentum = None (cumulative average: every calibration forward has the same
 weight), train mode for the BN layers only, no gradients; forward n_scenes fresh scene batches of the model's OWN training recipe
-(its config.resolved.json: live args, size, halo, label_min, photon_label, batch; stage 'base' / 'int' inputs = the centre window's 6
+(its config.resolved.json: live args, size, halo, label_min, photon_label, batch; inputs = the centre window's 6
 raw frames) drawn with a FIXED seed disjoint from the training stream (seed + 1000 x step) and validation (seed + 7) seeds; `mix` scene
 batches are concatenated into one forward batch, so that a batch normalises over several preset / background-mode / depth draws (the
 between-draw variance enters the running variance). Then eval mode, momentum restored, state_dict exported to <out>/v1net.pt; the
@@ -17,9 +17,7 @@ weights are not changed (checked). <out>/v1net.json = the source's v1net.json + 
 n_scenes, batch, mix, the preset counts of the calibration scenes, the BN layer count, date); config.resolved.json is copied (the
 recipe the weights were trained with).
 
-Only stage 'base' (V1Net), 'int' (V1NetI, frames only) and 'p2det' models (2026-11-28: the pattern-aware detection network; its
-calibration forwards get the illumination input of the recipe's illumination scenes, Sim6 illum=True with the config's pert_model /
-illum_mix); a 'p2' model is refused.
+Only stage 'base' models (the stages int / p2 / p2det were removed, docs/DESIGN_HISTORY.md).
 4Pi detection networks (live args with scene 'fourpi'): the scenes of simcode.v1net.sim4pi.Sim4Pi6 (2026-11-27).
 """
 import argparse
@@ -73,15 +71,14 @@ def sha256(path):
 def calib_batches(S, n_scenes, seed, mix, dev, presets):
     """frames of n_scenes fresh scene batches (Sim6 S, fixed seed), `mix` scene batches per forward batch"""
     buf = []
-    illum = getattr(S, 'illum', False)      # Sim4Pi6: no illumination scenes
     def cat(buf):
-        return tuple(torch.cat(v) for v in zip(*buf)) if illum else torch.cat([b[0] for b in buf])
+        return torch.cat(buf)
     for sc in S.scenes(n_scenes, seed=seed):
         presets[str(sc.get('preset', '?'))] = presets.get(str(sc.get('preset', '?')), 0) + 1
         from .sim4pi import Sim4Pi6
         fr = sc['frames'] if isinstance(S, Sim4Pi6) else sc['frames'][:, S.mid*6:(S.mid + 1)*6]   # 4Pi scenes: one window (sum or stacked planes)
         f = fr.float().to(dev)
-        buf.append((f, S.illumination(sc).to(dev)) if illum else (f,))
+        buf.append(f)
         if len(buf) == mix:
             yield cat(buf); buf = []
     if buf:
@@ -104,9 +101,8 @@ def main(argv=None):
     meta = json.loads((src.parent/'v1net.json').read_text())
     cfgp = (a.config or src.parent/'config.resolved.json').resolve()
     cfg = json.loads(cfgp.read_text())
-    if meta.get('stage', 'base') not in ('base', 'int', 'p2det'):
-        raise ValueError(f"stage {meta.get('stage')!r}: only 'base' / 'int' / 'p2det' models")
-    det2 = meta.get('stage') == 'p2det'
+    if meta.get('stage', 'base') != 'base':
+        raise ValueError(f"stage {meta.get('stage')!r}: only 'base' models")
     if 'seed' in cfg and a.seed in (cfg['seed'], cfg['seed'] + 7):
         raise ValueError(f'seed {a.seed} is the training / validation seed of the run')
     if (a.out/'v1net.pt').exists():
@@ -118,8 +114,7 @@ def main(argv=None):
     ref = copy.deepcopy(net.state_dict())
     from .sim4pi import scene_source
     S = scene_source(cfg['live'], a.seed, cfg.get('batch', 16), size=cfg.get('size', 40), halo=cfg.get('halo', 0), label_min=cfg.get('label_min'),
-             photon_label=cfg.get('photon_label', 'model'),
-             **(dict(illum=True, pert_model=cfg.get('pert_model', 'real'), illum_mix=cfg.get('illum_mix')) if det2 else {}))
+             photon_label=cfg.get('photon_label', 'model'))
     presets = {}
     net, nf = recalibrate(net, calib_batches(S, a.n_scenes, a.seed, a.mix, dev, presets))
     sd = net.state_dict()

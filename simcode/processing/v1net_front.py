@@ -1,19 +1,17 @@
-"""Pass-1 front-end of a V1NetI model (simcode/v1net: the SIMFLUX preprint's network, DECODE-like GMM localization + per-frame
-intensities): a drop-in for Pass1FrontFast.run_chunk. Per 6-frame window (start every 3 frames, as pass 1) the network gives, per
-detection, x, y, z with sigmas, the total window photons N, the background and the 6 per-frame intensities N_i (photoelectrons, incl. the
-pattern modulation) with their sigmas. They are stored in the pass-1 chunk-file format, so that the pattern estimation, the brightness
-noise estimate, the explicit pattern solve (position + modulation-enhanced precision) and the tables run unchanged:
-  I = N_i, L = diag(sigma N_i) (the intensity covariance given the position prior: the network's marginals, no correlation), C = 0 (no
-  joint position / intensity covariance), x, y, sx, sy = the network's position (prior; the solve's prior centre), z, sz in px of the
-  lateral pixel (z = (the network's height - the calibration's focus) / pixel size, relative to the focal plane as the other models), bz = 0, p = the DECODE spatial-integration probability (v1net.infer.aggregate_p),
-  bg = the network's window-sum background / 6 (per frame), phot = sum(N_i); extra: N_net, sN_net (the network's own window total).
-Photon convention: a V1NetI trained with photon_label 'detected' gives DETECTED photons (photoelectrons in the image), not the PSF-model
-total of the detector / emitter models (~V1_PHOT_RATIO x); the pattern estimation scales its photon constants accordingly.
-Optional sigma rescale (model.json v1net_sigma_scale, simcode/v1net/sigma_scale.py): per-window-photon-bin factors of sx, sy, sz, sNi fitted
+"""Pass-1 front-end of a detection-network model (simcode/v1net). Per 6-frame window (start every 3 frames) the detection network gives,
+per detection (decode_rules 'merge'), x, y, z with sigmas, the window photons N and the background; the per-frame intensities N_i with
+their covariance come from the read-out of the subclass (intensities(); processing/v1net_alt_front.V1AltFront: the joint intensity
+solve). They are stored in the pass-1 chunk-file format, so that the pattern estimation, the brightness noise estimate, the explicit
+pattern solve (position + modulation-enhanced precision) and the tables run on them:
+  I = N_i, L = the read-out's Cholesky factor (default diag(sigma N_i)), C = 0 (no joint position / intensity covariance), x, y, sx, sy =
+  the network's position (prior; the solve's prior centre), z, sz in px of the lateral pixel (z = (the network's height - the
+  calibration's focus) / pixel size, relative to the focal plane), bz = 0, p = the merged probability, bg = the read-out's per-frame
+  bg (default the network's window-sum background / 6), phot = sum(N_i); extra: N_net, sN_net (the network's own window total).
+Photon convention: a read-out trained with photon_label 'detected' gives DETECTED photons (photoelectrons in the image), not the PSF-model
+total (~V1_PHOT_RATIO x); the pattern estimation scales its photon constants accordingly.
+Optional sigma rescale (model.json v1net_sigma_scale, simcode/v1net/sigma_scale.py): per-window-photon-bin factors of sx, sy, sz fitted
 on held-out simulated scenes, applied to the network outputs before the rows are formed.
-No pass 2 exists for this model type (no pattern-aware network): see processing/run_uncalibrated (the pass-2 files are the pass-1 solve).
-Exception (2026-11-28): a pattern-aware detection network (stage 'p2det', simcode.v1net.model_d2) with another intensity read-out
-(processing/v1net_alt_front.py, det_pass2) runs here with pass2=True: its illumination input is the estimated pattern of the run.
+The final design has no pass 2 (processing/run_uncalibrated: the pass-2 files are the pass-1 solve).
 """
 import time
 import numpy as np, torch
@@ -22,47 +20,33 @@ from simcode.processing.common import region, CAND_PMIN
 T = 6
 V1_CAND_PMIN = 0.2    # v1net candidates stored from this (merged) p: the best merge threshold on dense SIM scenes (v1net_nms) is ~0.2,
                       # below the CAND_PMIN 0.3 of the other model types (unchanged)
-V1_PHOT_RATIO = 0.70   # (2026-11-25) detected / model photons at the paper heights: a V1NetI model (photon_label 'detected') gives the
-                      # photons in the image, the detector / emitter models the PSF-model total; the v4 PSF of 1809/2 collects 0.69-0.72 of it at
+V1_PHOT_RATIO = 0.70   # (2026-11-25) detected / model photons at the paper heights: a read-out with photon_label 'detected' gives the
+                      # photons in the image, not the PSF-model total; the v4 PSF of 1809/2 collects 0.69-0.72 of it at
                       # the emitters' heights (papersim gen.json collected_p50 0.69 / 0.72); the pattern estimation's photon constants and min_phot
                       # are scaled by it (run_uncalibrated --phot_scale)
 
 
 class V1Front:
-    ALLOW_BASE = False      # a base V1Net (no per-frame intensities) only with another intensity read-out (V1AltFront)
-
-    def __init__(self, weights, meta=None, dev='cuda', px_nm=108.33, pass2=False, rule=None, sigma_scale=None, illum_relmap=False):
-        """sigma_scale: json path / dict of simcode.v1net.sigma_scale (per-photon-bin factors of the network sigmas), None = none;
-        illum_relmap (pass 2 only, default off): the pattern's per-orientation intensity map (pattern_est.pt relmap) multiplies the
-        relative intensity of every frame's illumination input per pixel"""
+    def __init__(self, weights, meta=None, dev='cuda', px_nm=108.33, rule=None, sigma_scale=None):
+        """sigma_scale: json path / dict of simcode.v1net.sigma_scale (per-photon-bin factors of the network sigmas), None = none"""
         from simcode.v1net import infer, sigma_scale as SS
-        self.net, self.meta = infer.load_model(weights, meta, dev, allow_base=self.ALLOW_BASE)
+        self.net, self.meta = infer.load_model(weights, meta, dev)
         self.SS = SS; self.sscale = SS.load(sigma_scale) if sigma_scale else None
-        self.pass2, self.illum_relmap = pass2, bool(illum_relmap)
-        if illum_relmap and not pass2:
-            raise ValueError('illum_relmap: pass 2 only')
-        if pass2 != (self.meta.get('stage') in ('p2', 'p2det')):
-            raise ValueError(f'{weights}: stage {self.meta.get("stage")!r}; pass {2 if pass2 else 1} needs a stage {"p2" if pass2 else "int"} model')
         self.infer, self.dev, self.px_nm = infer, dev, px_nm
         self.rule, self.rule_kw = infer.parse_rule(rule)        # detection rule (simcode.v1net.decode_rules; default merge)
         assert self.net.window == T
-        unets = [getattr(self.net, k, None) for k in ('unet_shared', 'unet_combiner', 'unet_intensity')]
+        unets = [getattr(self.net, k, None) for k in ('unet_shared', 'unet_combiner')]
         self.stride = max((2 ** len(u.encoders) for u in unets if u is not None), default=4)
 
     def intensities(self, frames, d, d_raw, ctx):
         """hook of the per-frame intensity read-out: frames [B, 6, S, S] (photons) of the batch, d = the rows (window_rows, sigmas
         rescaled), d_raw = before the sigma rescale, ctx: rn2 = the read-noise variance map of the region. Returns d with Ni [n, 6], sNi
         (marginal sds) and optionally L [n, 6, 6] (Cholesky of the full covariance; default diag(sNi)) and bg_t [n, 6] (per-frame bg per
-        pixel; default the window bg / 6). V1NetI: its own intensity head (unchanged); processing/v1net_alt_front.py: other read-outs."""
-        return d
+        pixel; default the window bg / 6). processing/v1net_alt_front.py: the joint intensity solve."""
+        raise NotImplementedError('V1Front.intensities: the per-frame read-out (processing/v1net_alt_front.V1AltFront)')
 
     @torch.no_grad()
-    def run_chunk(self, movie, cal, f0, f1, crop=(5, 5, 110), margin=5, pad=12, batch=16, timing=None, pattern=None):
-        """pattern: the estimated pattern (pattern_est.pt dict) of a pass-2 model (stage 'p2'): its per-frame illumination maps are the network's
-        extra input (processing.common.pattern_frames + pattern.illumination.illum_maps, as the pass-2 networks of the other models)."""
-        from simcode.processing.common import pattern_frames
-        from simcode.pattern import illumination as IL
-        assert self.pass2 == (pattern is not None)
+    def run_chunk(self, movie, cal, f0, f1, crop=(5, 5, 110), margin=5, pad=12, batch=16, timing=None):
         dev = self.dev
         timing = timing if timing is not None else {}
         sync = (lambda: torch.cuda.synchronize()) if str(dev).startswith('cuda') else (lambda: None)
@@ -79,7 +63,6 @@ class V1Front:
         F = frames.shape[0]
         starts = list(range(0, F - T + 1, T // 2))
         x0c, y0c, szc = crop
-        PF = pattern_frames(pattern, np.arange(l0, l1), X0, Y0, dev) if self.pass2 else None
         zpx = 1e3 / cal.get('px_nm', self.px_nm)             # um -> px of the lateral pixel
         # the network's z is the emitter HEIGHT (um, the simulator's physical z); the rows' z is relative to the calibration's focal plane
         # (px), the contract of the other models' pass-1 rows (solve/z_conditioning, simulate/batches.z_px). Fix 2026-11-26 (review #1):
@@ -91,23 +74,15 @@ class V1Front:
             st = starts[bi:bi + batch]
             t_ = time.time()
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
-            if self.pass2:
-                pw = torch.stack([PF[s0:s0 + T] for s0 in st])
-                il = IL.illum_maps(pw, S, S)
-                if self.illum_relmap and pattern.get('relmap') is not None:
-                    il = relmap_illum(il, pw, pattern['relmap'], X0, Y0)
-                out = self.net(x, il)
+            if getattr(self, '_cache_a_maps', False):
+                from simcode.v1net import patch_int as _PI
+                out, _head, _feat = _PI.a_maps(getattr(self, 'A', self.net), x)
+                ctx['_a_maps'] = (out, _head, _feat)
             else:
-                if getattr(self, '_cache_a_maps', False):
-                    from simcode.v1net import patch_int as _PI
-                    out, _head, _feat = _PI.a_maps(getattr(self, 'A', self.net), x)
-                    ctx['_a_maps'] = (out, _head, _feat)
-                else:
-                    out = self.net(x)
+                out = self.net(x)
             d = self.infer.window_rows(out, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d
             if self.sscale is not None: d = self.SS.apply(self.sscale, d)
-            ctx['wstart'] = torch.tensor(st, device=dev) + l0      # absolute first frame of every window (pass-2 read-outs)
             if len(d['b']): d = self.intensities(x, d, d_raw, ctx)
             sync(); timing['net'] = timing.get('net', 0) + time.time() - t_
             b = d['b']
@@ -129,8 +104,6 @@ class V1Front:
             r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=(d['z'] - zfocus) * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
                      phot=I.sum(1), phot_t=I, I=I, sI=L.square().sum(-1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
                      out=out, tc=tc, frame=fabs, x_det=d.get('x_det', d['x']) + X0, y_det=d.get('y_det', d['y']) + Y0, N_net=d['N'], sN_net=d['sN'])
-            if 'p2_only' in d:      # pass 2 with a pattern-aware detection network: no partner among A's detections (v1net_alt_front)
-                r['p2_only'] = d['p2_only']
             if 'C' in d:
                 r['C'] = d['C']
                 r['sI'] = (L.square().sum(-1) + d['C'].square().sum(-1)).sqrt()
@@ -154,20 +127,5 @@ class V1Front:
                 R[key] = np.empty((0, *shape), np.float32)
             if getattr(self.net, 'cov', None):
                 R['cov_xyz'] = np.empty((0, 3, 3), np.float32)
-            if getattr(self, 'det_prior', None):
-                R['p2_only'] = np.empty(0, np.float32)
             R.update(wstart=np.empty(0, np.int64), out=np.empty(0, bool))
         return R, dict(X0=X0, Y0=Y0, S=S, own=(own0, own1), loaded=(l0, l1))
-
-
-def relmap_illum(il, pw, relmap, X0, Y0):
-    """illumination maps il [B, 2 T, S, S] (illum_maps of the per-frame pattern pw [B, T, 5], loaded-region pixels) with the relative
-    intensity of every frame multiplied by the per-orientation intensity map g_a(x, y) of its angle at each pixel (movie coordinates
-    X0 + column, Y0 + row; simcode.solve.pattern.relmap_factors): cos part g (c + 1) - 1, sin part g s."""
-    from simcode.solve.pattern import relmap_factors, angle_index
-    B, T2, S, _ = il.shape; Tn = T2 // 2
-    yy, xx = torch.meshgrid(torch.arange(S, device=il.device, dtype=torch.float64) + Y0,
-                            torch.arange(S, device=il.device, dtype=torch.float64) + X0, indexing='ij')
-    g = relmap_factors(relmap, xx.reshape(-1), yy.reshape(-1)).to(il.dtype).T.reshape(2, S, S)      # [2 (angle), S, S]
-    ga = g[angle_index(pw)]                                                                            # [B, T, S, S]
-    return torch.cat([ga * (il[:, :Tn] + 1) - 1, ga * il[:, Tn:]], 1)

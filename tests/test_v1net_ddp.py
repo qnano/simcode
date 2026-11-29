@@ -97,7 +97,7 @@ def test_detection_gradient_equals_full_batch():
     sc, = S.scenes(1)
     D = []
     for case in DET_CASES:
-        f, t = S.make(sc, False, case.get('bg_frames', 1))
+        f, t = S.make(sc, case.get('bg_frames', 1))
         torch.manual_seed(1)
         net = V1Net(**SMALL_A, **case).cuda()
         _perturb(net)

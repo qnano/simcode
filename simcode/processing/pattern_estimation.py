@@ -608,7 +608,7 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     emitter-windows with clean_rows).
     phot_scale (2026-11-25): photon convention of R['phot'] relative to the model photons (PSF-model total) of the detector / emitter
     models, for which the photon constants here were set (row weight cap 4000 of fit_steps, depth bins of fit_depth, RELMAP_PHB): they
-    are multiplied by it. 1 = model photons (detector / emitter models); a V1NetI model gives detected photons (photoelectrons in the
+    are multiplied by it. 1 = model photons; a read-out with detected photon labels gives detected photons (photoelectrons in the
     image), ~0.7 x the model photons at the paper heights (processing/v1net_front.V1_PHOT_RATIO). min_phot is applied as given (the
     caller scales it)."""
     pf, aos = parse_pattern_frames(pattern_frames)

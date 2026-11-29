@@ -7,7 +7,7 @@ native 108 nm grid: detection logit, sub-pixel offset (dx, dy) in [-1.5, 1.5] px
 of the offset. Input: a per-frame stem (2 conv layers, weights shared over the frames) -> T x stem_ch channels + the
 normalised window mean, fused by the input conv. Normalisation sign(x) log1p(|x| / 30) on photons (layers.blocks.norm_photons);
 the window mean uses the same scale.
-illum = True (pass 2): the illumination pattern estimated after pass 1 as input (pattern.illumination.illum_maps, [B,2T,H,W]):
+illum = True (pass 2): the illumination pattern estimated after pass 1 as input ([B,2T,H,W], the first design's pass-2 input):
   the stem's first conv gets 2 extra input channels per frame (frame_t, cos_t, sin_t), so it can demodulate frame t with its
   own illumination, and the fusion conv gets the 2T illumination maps (cin_il). Trained from a pass-1 detector with these
   extra weights zero (detector.train), i.e. starting exactly at the pass-1 detector.
@@ -78,7 +78,7 @@ class Detector(nn.Module):
         self.load_state_dict(own)
 
     def forward(self, frames, illum=None, *, return_features=False, origin=(0, 0)):
-        """frames [B,T,H,W] photons, illum [B,2T,H,W] (pass 2 only; pattern.illumination.illum_maps) -> dict logit [B,H,W],
+        """frames [B,T,H,W] photons, illum [B,2T,H,W] (pass 2 only) -> dict logit [B,H,W],
         dxy [B,2,H,W] (px, rel. to pixel centre), log_sig [B,H,W]. Optionally expose the native-grid activations used by the final
         classifier (2026-11-21)."""
         if self.illum and illum is None: raise ValueError('a pass-2 detector needs the illumination maps')

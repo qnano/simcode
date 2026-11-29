@@ -1,6 +1,6 @@
-"""Regression tests of the v1net pass-1 front (processing/v1net_front.py), CPU only (a stand-in network, a tiny in-memory movie):
+"""Regression tests of the v1net pass-1 front (processing/v1net_front.py), CPU only (a stand-in network and read-out, a tiny in-memory movie):
   z      the exported z is relative to the calibration's focal plane (px of the lateral pixel), as the other models' rows (review 2026-11-26 #1)
-  sI     sI has the shape [n, 6] (per-frame marginal sds = the row norms of L), as processing/pass1_inference (review #12)
+  sI     sI has the shape [n, 6] (per-frame marginal sds = the row norms of L) (review #12)
 Run: python -m pytest tests/test_v1fix_front.py"""
 import numpy as np
 import pytest
@@ -10,8 +10,8 @@ T = 6
 
 
 class OneEmitter(torch.nn.Module):
-    """V1NetI output layout [B, 1, 23, H, W] with ONE detection at pixel (iy, ix) of every window: z = z_um, N_i = 100 + 10 i,
-    sigma N_i = 5 + i."""
+    """detection-network output layout [B, 1, 11, H, W] with ONE detection at pixel (iy, ix) of every window: z = z_um, N = 1050 (the
+    read-out of front(): N_i = 100 + 10 i, sigma N_i = 5 + i)."""
     window = T
 
     def __init__(self, ix=6, iy=5, z_um=0.30):
@@ -20,17 +20,14 @@ class OneEmitter(torch.nn.Module):
 
     def forward(self, x, illum=None):
         B, _, h, w = x.shape
-        out = torch.zeros(B, 1, 23, h, w)
+        out = torch.zeros(B, 1, 11, h, w)
         out[:, 0, 1] = torch.arange(w).float()[None, None]
         out[:, 0, 2] = torch.arange(h).float()[None, :, None]
         out[:, 0, 0, self.iy, self.ix] = 0.99
         out[:, 0, 3] = self.z
         out[:, 0, 4] = 6.
-        for i in range(T):
-            out[:, 0, 6 + i] = 100. + 10*i
-            out[:, 0, 17 + i] = 5. + i
-        out[:, 0, 5] = out[:, 0, 6:12].sum(1)
-        out[:, 0, 12:15] = 0.1; out[:, 0, 15] = 0.; out[:, 0, 16] = 20.
+        out[:, 0, 5] = sum(100. + 10*i for i in range(T))
+        out[:, 0, 6:9] = 0.1; out[:, 0, 9] = 0.; out[:, 0, 10] = 20.
         return out
 
 
@@ -46,8 +43,13 @@ class Movie:
 def front(monkeypatch, net):
     from simcode.v1net import infer
     from simcode.processing.v1net_front import V1Front
-    monkeypatch.setattr(infer, 'load_model', lambda w, m=None, dev='cuda', allow_base=False: (net, dict(stage='int')))
-    return V1Front('stand-in.pt', dev='cpu')
+    monkeypatch.setattr(infer, 'load_model', lambda w, m=None, dev='cuda': (net, dict(stage='base')))
+
+    class Front(V1Front):
+        def intensities(self, frames, d, d_raw, ctx):            # the read-out: N_i = 100 + 10 i, sd 5 + i
+            n, i = len(d['b']), torch.arange(T).float()
+            return dict(d, Ni=(100. + 10*i).expand(n, T).clone(), sNi=(5. + i).expand(n, T).clone())
+    return Front('stand-in.pt', dev='cpu')
 
 
 def cal(focus=0.20, px_nm=100.):

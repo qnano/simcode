@@ -1,4 +1,4 @@
-"""Per-photon-bin rescale of the sigmas of a V1NetI model (2026-11-25), fitted on held-out simulated scenes.
+"""Per-photon-bin rescale of the sigmas of a detection network (2026-11-25), fitted on held-out simulated scenes.
 
 The base network's z uncertainty is too small (rms z-score ~2.3 on the m1809 SIM scenes). A model folder can carry a rescale json
 (model.json key "v1net_sigma_scale"), applied to the network outputs of every detection before the pass-1 rows are formed
@@ -75,9 +75,7 @@ def calibration_batches(source, nb, seed, dev, net, plain, label_min):
         from .sim4pi import Sim4Pi6
         for sc in source.scenes(nb, seed=seed):
             fr = sc['frames'] if isinstance(source, Sim4Pi6) else sc['frames'][:, source.mid*6:(source.mid+1)*6]
-            f = fr.float().to(dev)
-            # illumination scenes (a pattern-aware detection network, stage p2det): (frames, illumination input)
-            yield ((f, source.illumination(sc).to(dev)) if getattr(source, 'illum', False) else f), source.labels(sc)
+            yield fr.float().to(dev), source.labels(sc)
 
 
 def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=108.33):
@@ -90,9 +88,7 @@ def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=1
     for f6, labels in calibration_batches(S6, nb, seed, dev, net, plain, label_min):
         lab = {k: v.cpu().numpy() for k, v in labels.items()}
         with torch.no_grad():
-            d = infer.window_rows(net(*f6) if isinstance(f6, tuple) else net(f6), p_min=p_min, model=net)
-        if isinstance(f6, tuple):
-            f6 = f6[0]
+            d = infer.window_rows(net(f6), p_min=p_min, model=net)
         d = {k: v.float().cpu().numpy() if hasattr(v, 'cpu') else v for k, v in d.items()}
         B = f6.shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
         for w in range(B):
@@ -110,11 +106,8 @@ def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=1
             for k in ('sx', 'sy', 'sz'): E[k].append(d[k][r])
             if 'cov_xyz' in d:
                 E.setdefault('cov_xyz', []).append(d['cov_xyz'][r])
-            if d.get('Ni') is not None:
-                E['eI'].append(d['Ni'][r] - lab['Ni'][g]); E['sI'].append(d['sNi'][r])
-            else:          # a base V1Net (no per-frame intensities): position sigmas only
-                shape = (len(g), net.window)
-                E['eI'].append(np.full(shape, np.nan)); E['sI'].append(np.ones(shape))
+            shape = (len(g), net.window)          # no per-frame intensities: position sigmas only
+            E['eI'].append(np.full(shape, np.nan)); E['sI'].append(np.ones(shape))
     E = {k: np.concatenate(v) for k, v in E.items()}
     E['_counts'] = dict(windows=nwin, gt=ngt, det=ndet, matched=int(len(E['N'])))
     return E
@@ -202,7 +195,7 @@ def matrix_calibration(fit, check, edges, zr, method='rms'):
 
 def main(argv=None):
     import argparse, torch
-    ap = argparse.ArgumentParser(description='fit the per-photon-bin sigma rescale of a V1NetI model on held-out simulated scenes')
+    ap = argparse.ArgumentParser(description='fit the per-photon-bin sigma rescale of a detection network on held-out simulated scenes')
     ap.add_argument('--model', required=True, help='v1net.pt (v1net.json next to it)')
     ap.add_argument('--live', required=True, help='args.json of the training scenes (the run config "live")')
     ap.add_argument('--out', required=True)
@@ -220,7 +213,7 @@ def main(argv=None):
     from simcode.v1net import infer
     from simcode.v1net.sim6 import Sim6
     dev = 'cuda'
-    net, meta = infer.load_model(a.model, None, dev, allow_base=True)      # a base V1Net: x / y / z factors only (no sNi)
+    net, meta = infer.load_model(a.model, None, dev)      # x / y / z factors (no per-frame intensities)
     plain = meta.get('scene') == 'plain'
     from .sim4pi import is_fourpi, Sim4Pi6
     fourpi = is_fourpi(a.live)
@@ -230,9 +223,7 @@ def main(argv=None):
         from simcode.simulate.live import Live
         S6 = Live(a.live, a.seed, 16, size=40, halo=0)
     else:
-        IL = meta.get('illumination') if meta.get('stage') == 'p2det' else None     # pattern-aware detection network: its illumination scenes
-        S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'),
-                  **(dict(illum=True, pert_model=IL['pert_model'], illum_mix=IL['illum_mix']) if IL else {}))
+        S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
     zr = tuple(float(v) for v in (a.zr or ('-0.45,0.45' if fourpi else '0,0.45')).split(','))
     edges = [float(v) for v in a.edges.split(',')] if a.edges else list(FOURPI_EDGES if fourpi else DEFAULT_EDGES)
     pxn = 128.0 if fourpi else 108.33
@@ -270,7 +261,7 @@ def main(argv=None):
                     z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'), counts_fit=Ef['_counts'], counts_check=Ec['_counts'],
                     rule='factor = 68.27 % quantile of |error / sigma| per bin of the network window photons N (fit set); check set = independent scenes',
                     check_before=before, check_after=after, check_total_before=tot_b, check_total_after=tot_a)
-    S['note'] = ('per-photon-bin factors of the V1NetI sigmas (simcode/v1net/sigma_scale.py), applied at inference; bin variable N = the network\'s '
+    S['note'] = ('per-photon-bin factors of the detection network\'s sigmas (simcode/v1net/sigma_scale.py), applied at inference; bin variable N = the network\'s '
                  'window photons (detected photons); keys applied: ' + ', '.join(keys))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(S, open(a.out, 'w'), indent=1)

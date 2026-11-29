@@ -13,16 +13,6 @@ Config (run_uncalibrated --v1net_int <json>, model.json key v1net_int): {"mode":
 model's network), "jsolve", "solve", "p_joint" (optional; default the model's), "allow_neg_trough" (the pattern stage)}. The read-outs
 'pint' (patch intensity network), 'jfit' and 'jfit_pint' (fixed joint fit) were removed (docs/DESIGN_HISTORY.md).
 
-Pass 2 with a pattern-aware detection network (2026-11-28; run_uncalibrated --v1net_det_pass2, model.json key v1net_det_pass2; default
-off): V1AltFront(<the p2det network's weights>, <the model's v1net_int>, pass2=True, det_prior=..., base_sigma_scale=...). The pattern-
-aware network (stage p2det, simcode.v1net.model_d2) fed the estimated pattern gives the detections (positions, z, sigmas, p); the
-intensity read-out (mode 'jsolve' only) runs on A's maps of the same window (A = the model's base, unchanged) at the pass-2 positions.
-The position prior of the rows (the solve's prior) is det_prior:
-  'net'   the pass-2 network's own x, y, z and sigmas (its sigma_scale): the prior already uses the pattern, the solve uses it again;
-  'base'  pattern-free: A's own detection of the same emitter (A's rows of the window, the pass-1 rule, linked one-to-one within 1 px,
-          solve.z_conditioning.link_pass1) with A's sigmas x base_sigma_scale (the model's v1net_sigma_scale); a pass-2 detection
-          without an A partner ('pass-2-only') takes A's head at its own pixel (same sigma rescale).
-The rows carry p2_only (1 = no A partner in the window) in both modes.
 """
 import json, os
 import numpy as np, torch
@@ -47,19 +37,8 @@ def alt_config(filename):
 
 
 class V1AltFront(V1Front):
-    ALLOW_BASE = True       # the model folder's v1net may be A itself (stage 'base'): the read-out gives the per-frame intensities
-
-    def __init__(self, weights, int_cfg, meta=None, dev='cuda', det_prior=None, base_sigma_scale=None, **kw):
+    def __init__(self, weights, int_cfg, meta=None, dev='cuda', **kw):
         super().__init__(weights, meta, dev=dev, **kw)
-        if self.pass2:
-            if self.meta.get('stage') != 'p2det':
-                raise ValueError(f'{weights}: pass 2 of V1AltFront needs a pattern-aware detection network (stage p2det)')
-            if det_prior not in ('net', 'base'):
-                raise ValueError(f"det_prior {det_prior!r}: 'net' or 'base'")
-        elif det_prior is not None or base_sigma_scale is not None:
-            raise ValueError('det_prior / base_sigma_scale: pass 2 only')
-        self.det_prior = det_prior
-        self.sscaleA = self.SS.load(base_sigma_scale) if base_sigma_scale else None
         from simcode.v1net import patch_int as PI
         from simcode.v1net.infer import load_base
         C = alt_config(int_cfg) if isinstance(int_cfg, (str, os.PathLike)) else dict(int_cfg)
@@ -67,12 +46,12 @@ class V1AltFront(V1Front):
         if self.mode != 'jsolve':
             raise ValueError(f"v1net_int mode {self.mode!r}: 'jsolve' (the read-outs 'pint', 'jfit', 'jfit_pint' were removed, docs/DESIGN_HISTORY.md)")
         self.A, _ = load_base(C['base'], dev)
-        # the V1NetI's base must be A (frozen base: same detections, positions, bg map); pass 2: the pattern-aware network differs
+        # the model's detection network must be A (the joint solve's frozen base: same detections, positions, bg map)
         sa, sn = self.A.state_dict(), self.net.state_dict()
-        for k in (() if self.pass2 else sa):
+        for k in sa:
             if k.split('.')[0] in self.A.present_base_modules():
                 if not torch.equal(sa[k].float(), sn[k].float()):
-                    raise ValueError(f'v1net_int: base {C["base"]} differs from the V1NetI base at {k}')
+                    raise ValueError(f'v1net_int: base {C["base"]} differs from the model\'s detection network at {k}')
         if self.mode == 'jsolve':
             from simcode.v1net import joint_learned as JL
             M = read_paths(os.path.join(os.path.dirname(C['jsolve']), 'jsolve.json'), ('base', 'calib'))
@@ -88,9 +67,7 @@ class V1AltFront(V1Front):
             self.p_joint = float(C.get('p_joint', M['p_joint'])); self.jsolve_mode = C.get('solve', 'soft')
             self.JL = JL
         self.stats = dict(n_unconverged=0, n=0, n_lowp=0, n_fallback=0, kappa_sum=0.0, kappa_n=0, n_checked=0)
-        # Avoid running the identical base detection network twice per batch when pass2 is off.
-        if not self.pass2:
-            self._cache_a_maps = True
+        self._cache_a_maps = True        # one forward of the detection network per batch (its maps feed the rows and the read-out)
 
     # ------------------------------------------------------------------------------------------------ read-out
     def _jsolve(self, frames, head, feat, bgA, d, d_raw, rn2):
@@ -131,10 +108,10 @@ class V1AltFront(V1Front):
         PI = self.PI
         cached = ctx.pop('_a_maps', None) if isinstance(ctx, dict) else None
         out, head, feat = cached if cached is not None else PI.a_maps(self.A, frames)
-        if not self.pass2 and self.stats['n_checked'] < 4:          # A's detections = the V1NetI's rows (same rule, p_min)
+        if self.stats['n_checked'] < 4:          # A's detections = the rows (same rule, p_min)
             rA = self.infer.window_rows(out, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
             if len(rA['b']) != len(d['b']) or float((rA['x'] - d['x']).abs().max()) > 1e-3:
-                raise RuntimeError('v1net_int: A\'s detections differ from the V1NetI rows')
+                raise RuntimeError('v1net_int: A\'s detections differ from the rows')
             self.stats['n_checked'] += 1
         bgA = out[:, 0, 4]                       # A's window-sum background map
         self._bg_t0 = self.JL.a_bg_frames(self.A, out)     # A's per-frame bg maps (bg_frames 6 base) or None: the jsolve start
@@ -144,32 +121,4 @@ class V1AltFront(V1Front):
         d['Ni'] = I; d['L'] = L
         d['sNi'] = (L*L).sum(-1).sqrt()
         d['bg_t'] = bg_t
-        if self.pass2:
-            d = self._pass2_prior(out, d)
-        return d
-
-    def _pass2_prior(self, outA, d):
-        """pass 2 (module doc): p2_only flag and, with det_prior 'base', A's pattern-free prior (x, y, z, sx, sy, sz) of every row"""
-        from simcode.solve.z_conditioning import link_pass1
-        from simcode.v1net import decode_rules as DR
-        rA = self.infer.window_rows(outA, V1_CAND_PMIN, self.rule, self.rule_kw, model=self.A)
-        if self.sscaleA is not None and len(rA['b']):
-            rA = self.SS.apply(self.sscaleA, rA)
-        j = link_pass1(rA['b'], rA['x'], rA['y'], d['b'], d['x'], d['y'], r=1.0)
-        j = torch.as_tensor(j, device=d['x'].device)
-        hit = j >= 0
-        d['p2_only'] = (~hit).float()
-        self.stats['n_p2_only'] = self.stats.get('n_p2_only', 0) + int((~hit).sum())
-        if self.det_prior == 'net':
-            return d
-        if 'cov_xyz' in d or 'C' in d:
-            raise NotImplementedError("det_prior 'base' with a full-covariance network / a coupling block")
-        d['x_det'], d['y_det'] = d['x'], d['y']        # the pass-2 detection itself (the rows' x_det, y_det)
-        G = DR.grid_from_v1net(outA, model=self.A)
-        own = {k: G[k][d['b'], d['iy'], d['ix']] for k in ('x', 'y', 'z', 'sx', 'sy', 'sz', 'N')}
-        if self.sscaleA is not None:      # the rescale's bins are A's own window photons
-            own = self.SS.apply(self.sscaleA, dict(own, b=d['b']))
-        jj = j.clamp(min=0)
-        for k in ('x', 'y', 'z', 'sx', 'sy', 'sz'):
-            d[k] = torch.where(hit, rA[k][jj].to(d[k].dtype) if len(rA['b']) else d[k], own[k].to(d[k].dtype))
         return d

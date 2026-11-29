@@ -156,9 +156,7 @@ class Sim4Pi6:
             a = a.repeat_interleave(4)
         return a[None].expand(B, -1).long()
 
-    def make(self, scene, intensities=False, bg_frames=1):
-        if intensities:
-            raise ValueError('Sim4Pi6: the detection network only (stage base)')
+    def make(self, scene, bg_frames=1):
         lab = self.labels(scene)
         frames = scene['frames'].float()
         act, p = self.pad(lab, len(frames))

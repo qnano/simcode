@@ -9,22 +9,9 @@ Training batches from the acquisition simulator (simcode/simulate/acquisition.py
     close pairs: pair_frac of the events get a partner at 0.5-3 px
     bg level log-uniform 1-30 ph/px/frame; mode per FOV group: flat / struct (sd up to 40 %) / fluct (scale 0-1.5)
     depth randomised in [0.5, 1.0]
-  illumination_batch  batches of the pass-2 networks (needs p_std, the pass-2 setup below): the realistic settings and a
-                      pattern-estimate input
-    photons  mix 'paper' (default for the emitter network): per-emitter log-normal of the fully-on window photons in LABEL
-             units, median 1260 (0.5 nM) / 1890 (2.5 nM) x per-window jitter 0.7-1.4, log-sd 0.45, + 10 % bright tail
-             log-uniform 2k-20k; mix 'det' (half of the detector batches): the detector_batch photon mix (per-emitter
-             log-uniform per-frame 40-2500 / per-window median) so the detector keeps its dim-emitter sensitivity
-    intensity noise  frame_sd 0.09, step_sd U(0.07, 0.25) per batch (measured c_total ~ 0.22 = frame 0.09 + static 0.20,
-             realism/c_calib.txt; the lower end = the old preset 0.07), angle factor sd preset
-    kinetics on-time log-uniform 15-80 frames; density log-uniform 0.0005-0.04 /px; pair_frac 0.25, pair separation
-             uniform pair_sep (detector 0.3-3.0 px) or the pair curriculum (emitter network: pair_curr)
-    pattern  generic draw (simulate/acquisition.AcquisitionSim._generic: pitch 1.8-4 px, orientations, independent per-frame
-             phases, frame order, per-angle depth, power) in a share 1 - p_std of the FOVs, the SIMCODE (DMD) pattern in the
-             others; o['patt_input'] = illumination.perturb(true pattern) (realistic estimation errors), o['illum_input'] =
-             illum_maps of it
 TrainingBatches(..., p_std=None) = the pass-1 setup (the presets' intensity noise, the SIMCODE pattern only); p_std = a share
-in [0, 1] = the pass-2 setup (frame_sd 0.09 and the generic pattern draw in a share 1 - p_std of the FOVs; P_STD = 0.5).
+in [0, 1] = the pass-2 setup of the removed pass-2 networks (frame_sd 0.09 and the generic pattern draw of acquisition.AcquisitionSim
+in a share 1 - p_std of the FOVs; no caller now).
 Emitter height z (3D emitter network, 2026-11-14): Z_UNIF of the emitters uniform over Z_RANGE_UM, the rest the presets'
 lognormal (median 50-55 nm), both with the TIRF brightness factor; z of the GT in px relative to the calibration's focal
 plane: z_target_px. A calibration with fitted spot heights (emitter_z_quantiles_um, 2026-11-15) replaces this draw by its own
@@ -39,14 +26,13 @@ AcquisitionSim.scene an emitter's frame photons carry mult = ea[angle] x (1 + st
 exp(ang_sd n_a) / mean_a: within a 6-frame window every step occurs once, so step and frame factors are both independent per
 frame (relative sd sqrt(step_sd^2 + frame_sd^2) = c), and the per-angle factor's contrast ea_0 - ea_1 ~ ang_sd (n_0 - n_1) has the
 variance 2 ang_sd^2 of the solve's angle contrast 2 c_a^2 (the common part is the brightness). So frame_sd = c, step_sd = 0,
-ang_sd = c_a in every preset, and no per-batch step_sd draw in illumination_batch.
+ang_sd = c_a in every preset.
 c may be a range (c_lo, c_hi) (flag 'c_lo:c_hi,c_a', 2026-11-19): c is then drawn uniformly in it once per batch (pick), so a
 network is trained over the brightness-noise range measured on the data (the pass-1 networks; pass 2 at the dataset's own c).
 """
 import math
 import torch
 from simcode.simulate.acquisition import AcquisitionSim, lu, WIDE
-from simcode.pattern import illumination as IL
 
 dev = 'cuda'
 # emitter heights of the training data (um above the coverslip). From the calibrations of the paper data (TIRF depth 82 nm,
@@ -57,9 +43,6 @@ Z_RANGE_UM = (0.0, 0.3)
 Z_UNIF = 0.5
 
 
-QMED = {'0.5nM': 1260.0, '2.5nM': 1890.0}     # illumination_batch 'paper' mix: median window photons in label units
-# share of FOVs with the SIMCODE pattern (the rest: the generic draw) in the illumination scenes (the 50 / 50 mix)
-P_STD = 0.5
 BGR = (1.0, 30.0)                            # default scene background range, photoelectrons / px / frame (log-uniform)
 BRIGHT_TAIL = (0.1, 2000.0, 20000.0)         # (frac, lo, hi) window photons of the bright-tail draw (emitter_batch bright_tail)
 
@@ -240,52 +223,6 @@ class TrainingBatches:
         o['preset'] = 'wide'; o['bgmode'] = 'per-FOV'; o['bgmode_fov'] = mode
         o['wide'] = {k: v for k, v in over.items() if torch.is_tensor(v)}
         if self.calibs: o['calib_i'] = self.ci
-        return o
-
-    def illumination_batch(self, nb, mix='paper', dens=(0.0005, 0.04), pair_frac=0.25, pair_sep=(0.5, 3.0), pair_curr=False,
-                           tau_r=(15.0, 80.0), bright_tail=(0.1, 2000.0, 20000.0), pert_scale=1.0, bgr=None,
-                           photons=(40.0, 6000.0), det_em=(40.0, 2500.0), step_sd=(0.07, 0.25), pert_model='v1'):
-        """batches of the pass-2 networks with the pattern estimate (module doc); needs the pass-2 setup (p_std)"""
-        if self.p_std is None: raise ValueError('illumination_batch needs TrainingBatches(..., p_std=<share>) (the pass-2 setup)')
-        if self.preset == 'wide': raise ValueError("preset 'wide': emitter_batch only")
-        if self.bnoise is not None: step_sd = (0.0, 0.0)      # the measured brightness noise (module doc): no step_sd draw
-        pre = '0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM'
-        rs = self.pick(pre)
-        g = lambda *s: torch.rand(*s, device=dev)
-        d = lu(*dens, nb); tau = lu(*tau_r, nb)
-        med = lu(*det_em, nb)
-        em = rs.emitters(nb, dens=d, tau=tau, bright=med, pair_frac=pair_frac, pair_sep=pair_sep, pair_curr=pair_curr)
-        N = len(em['fov'])
-        if mix in ('paper', 'emitter'):
-            # 'emitter' (2026-11-28): emitter_batch's paper draw (PAPER_MED x the per-window jitter, sd PAPER_SD), the photon
-            # distribution of the pass-1 V1Net scenes (simcode.v1net.sim6); 'paper': the brighter pass-2 mix (QMED, sd 0.45)
-            em['bright'] = (paper_bright(pre, nb, em['fov'], em['z'], rs) if mix == 'emitter' else
-                            paper_bright(pre, nb, em['fov'], em['z'], rs, med0=QMED[pre], sd=0.45))
-            if self.bright_tail and bright_tail is not None and bright_tail[0] > 0:
-                sel = torch.rand(N, device=dev) < bright_tail[0]
-                bt = lu(bright_tail[1], bright_tail[2], N) / 6.0 * rs.tirf_factor(em['z'])
-                em['bright'] = torch.where(sel, bt, em['bright'])
-        else:      # the detector_batch photon mix
-            per_em = (g(nb) < 0.5)[em['fov']]
-            b_em = lu(*det_em, N) * rs.tirf_factor(em['z'])
-            em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
-        u = torch.rand(1).item()
-        mode = 'flat' if u < 0.2 else ('struct' if u < 0.5 else 'fluct')
-        b0 = lu(*(bgr or self.bgr or BGR), nb)
-        sdf = 0.4 * g(nb)
-        dep = 0.5 + 0.5 * torch.rand(1).item()
-        save = dict(rs.p)
-        rs.p['depth'] = (dep, min(1.0, dep + 0.03))
-        rs.p['step_sd'] = step_sd[0] + (step_sd[1] - step_sd[0]) * torch.rand(1).item()
-        try:
-            o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
-                         fluct=1.5 * torch.rand(1).item() * (b0 / 11.7).sqrt())
-        finally:
-            rs.p.clear(); rs.p.update(save)
-        o['preset'] = pre; o['bgmode'] = mode
-        if self.calibs: o['calib_i'] = self.ci
-        o['patt_input'] = IL.perturb(o['patt'], self.H, self.W, pert_scale, pert_model)
-        o['illum_input'] = IL.illum_maps(o['patt_input'], self.H, self.W)
         return o
 
 

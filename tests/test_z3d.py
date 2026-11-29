@@ -3,7 +3,6 @@
 no model files needed. Run: python tests/test_z3d.py (or pytest tests)
   - z_given_xy = generic Gaussian conditioning of the joint (x, y, z) prior on a measurement of x, y
   - z_target_px: (z_um - focus_um) / pixelsize_um
-  - link_pass1: one-to-one pass-2 row <-> pass-1 candidate (same window, detector points within 1 px, iterated mutual NN)
   - build_table (est2) -> Dataset: NaN z rows load, select and render; earlier pass-2 files (no p1_row)
     give no z columns
 """
@@ -50,27 +49,6 @@ def test_z_target():
     from simcode.simulate.batches import z_target_px
     class S: focus = 0.15; c = {'pixelsize_um': 0.1}
     assert abs(float(z_target_px(torch.tensor(0.05), S)) + 1.0) < 1e-6
-
-
-def test_link_pass1():
-    import numpy as np
-    from simcode.solve.z_conditioning import link_pass1
-    rng = np.random.default_rng(5); n = 500
-    k1 = rng.integers(0, 20, n) * 3; x1 = rng.uniform(0, 100, n); y1 = rng.uniform(0, 100, n)
-    take = rng.permutation(n)[:400]                                     # pass 2 = 400 of them, jittered, shuffled + 30 extra
-    k2 = np.r_[k1[take], rng.integers(0, 20, 30) * 3]
-    x2 = np.r_[x1[take] + rng.normal(0, 0.05, 400), rng.uniform(200, 300, 30)]; y2 = np.r_[y1[take] + rng.normal(0, 0.05, 400), rng.uniform(0, 100, 30)]
-    j = link_pass1(k1, x1, y1, k2, x2, y2)
-    assert (j[400:] == -1).all()
-    # every jittered row finds its own candidate unless another candidate of the window is nearer (dense random points)
-    own = j[:400] == take
-    assert own.mean() > 0.97, own.mean()
-    assert len(np.unique(j[j >= 0])) == (j >= 0).sum(), 'not one-to-one'
-    # chain: pass-2 A (0.0), B (0.6); pass-1 a (0.35), b (-0.5): round 1 links B-a (mutual), round 2 A-b
-    j = link_pass1([0, 0], [0.35, -0.5], [0, 0], [0, 0], [0.0, 0.6], [0, 0])
-    assert list(j) == [1, 0], j
-    # other window / beyond 1 px: no partner
-    assert list(link_pass1([0], [0.0], [0.0], [3, 0], [0.0, 1.0], [0.0, 0.0])) == [-1, -1]
 
 
 def _pass2_files(d, n, rng, p1_row=True):

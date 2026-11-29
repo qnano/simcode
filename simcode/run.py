@@ -108,15 +108,16 @@ def resolve(ap, argv):
     except (KeyError, ValueError, OSError) as e:
         ap.error(str(e))
     a.v1net = N.get('v1net', ''); a.v1net_meta = N.get('v1net_json', '')
-    a.v1net_pass2 = N.get('v1net_pass2', ''); a.v1net_pass2_meta = N.get('v1net_pass2_json', '')
     a.v1net_rule = json.dumps(N['v1net_rule']) if isinstance(N.get('v1net_rule'), dict) else N.get('v1net_rule', '')
     a.v1net_sigma_scale = N.get('v1net_sigma_scale', '')
     a.v1net_int = N.get('v1net_int', '')
-    a.v1net_det_pass2 = N.get('v1net_det_pass2', '')      # pass 2 with a pattern-aware detection network (2026-11-28; default off)
     a.cov_scale_fit = int(bool(N.get('pattern_cov_scale', False))) if a.cov_scale_fit == 'model' else int(a.cov_scale_fit)
-    if not a.v1net:
-        ap.error(f'model {N["name"]!r} has no detection network (model.json key "v1net"); the first design\'s detector / emitter models '
-                 '(keys detector, emitter, ...) were removed (docs/DESIGN_HISTORY.md)')
+    if not a.v1net or not a.v1net_int:
+        ap.error(f'model {N["name"]!r} has no detection network and read-out (model.json keys "v1net", "v1net_int"); the first design\'s '
+                 'detector / emitter models (keys detector, emitter, ...) and the earlier V1Net models were removed (docs/DESIGN_HISTORY.md)')
+    gone = [k for k in ('v1net_pass2', 'v1net_pass2_json', 'v1net_det_pass2') if N.get(k)]
+    if gone:
+        ap.error(f'model {N["name"]!r} names {gone}: the pass-2 networks were removed (docs/DESIGN_HISTORY.md); delete these keys')
     a.cal_pass2 = N.get('cal_sim_pass2', '')
     return a, N, N.get('cal_sim') or ''
 
@@ -125,9 +126,8 @@ def settings_of(a, cal):
     """the fully resolved settings of a run (run_config.json 'settings'): every argument after the defaults, files as absolute paths"""
     r = config.resolve
     return dict(dataset=a.dataset, movie=os.path.abspath(os.path.expanduser(a.movie)), calib=r(a.calib), out=os.path.abspath(a.out), model=getattr(a, 'model_name', a.model),
-                cal=r(cal), cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta), v1net_pass2=r(getattr(a, 'v1net_pass2', '')), v1net_pass2_meta=r(getattr(a, 'v1net_pass2_meta', '')),
+                cal=r(cal), cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta),
                 v1net_sigma_scale=r(getattr(a, 'v1net_sigma_scale', '')), v1net_int=r(getattr(a, 'v1net_int', '')),
-                **({'v1net_det_pass2': r(a.v1net_det_pass2)} if getattr(a, 'v1net_det_pass2', '') else {}),
                 cov_scale_fit=a.cov_scale_fit, crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
 
@@ -180,9 +180,8 @@ def v1_files(settings):
     from simcode.v1net.infer import metadata_path
     from simcode.processing.v1net_alt_front import alt_config, read_paths
     files = {}
-    for key in ('v1net', 'v1net_pass2'):
-        if settings.get(key):
-            files[key + '_meta'] = metadata_path(settings[key], settings.get(key + '_meta'))
+    if settings.get('v1net'):
+        files['v1net_meta'] = metadata_path(settings['v1net'], settings.get('v1net_meta'))
     if settings.get('v1net_int'):
         alt = alt_config(settings['v1net_int'])
         files.update(base=alt['base'], base_meta=str(Path(alt['base']).with_name('v1net.json')))
@@ -212,17 +211,12 @@ def main(argv=None):
     os.makedirs(a.out, exist_ok=True)
     # ---- the run record (run_config.json): written now with status 'running', completed at the end
     os.makedirs(a.out, exist_ok=True)
-    if a.v1net and not cal:      # the default solve calibration of a V1NetI model, written to the run directory (recorded with the run)
+    if a.v1net and not cal:      # the default solve calibration of a detection-network model, written to the run directory (recorded with the run)
         from simcode.v1net.infer import DEFAULT_CAL
         cal = os.path.abspath(os.path.join(a.out, 'cal_v1net.json')); atomic_json(cal, DEFAULT_CAL, indent=1)
     S = settings_of(a, cal); FX = fixed_values()
-    files = dict(cal=S['cal'], cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_pass2=S['v1net_pass2'], v1net_sigma_scale=S['v1net_sigma_scale'],
+    files = dict(cal=S['cal'], cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_sigma_scale=S['v1net_sigma_scale'],
                  v1net_int=S['v1net_int'])
-    if S.get('v1net_det_pass2'):
-        from simcode.processing.run_uncalibrated import det_pass2_config
-        D2 = det_pass2_config(S['v1net_det_pass2'])
-        files.update(v1net_det_pass2=S['v1net_det_pass2'], det_pass2_v1net=D2['v1net'],
-                     **({'det_pass2_sigma_scale': D2['sigma_scale']} if D2.get('sigma_scale') else {}))
     files.update(v1_files(S))
     rerun_of = None
     if REC is not None:
@@ -249,10 +243,8 @@ def _stages(a, N, cal, Units, atomic_json):
               '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--cal', cal]
     if a.v1net:
         common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else []) + (['--v1net_rule', a.v1net_rule] if getattr(a, 'v1net_rule', '') else [])
-        common += (['--v1net_pass2', a.v1net_pass2] if a.v1net_pass2 else []) + (['--v1net_pass2_meta', a.v1net_pass2_meta] if a.v1net_pass2_meta else []) \
-            + ['--cal_pass2', a.cal_pass2 or cal] + (['--v1net_sigma_scale', a.v1net_sigma_scale] if getattr(a, 'v1net_sigma_scale', '') else []) \
-            + (['--v1net_int', a.v1net_int] if getattr(a, 'v1net_int', '') else []) \
-            + (['--v1net_det_pass2', a.v1net_det_pass2] if getattr(a, 'v1net_det_pass2', '') else [])
+        common += ['--cal_pass2', a.cal_pass2 or cal] + (['--v1net_sigma_scale', a.v1net_sigma_scale] if getattr(a, 'v1net_sigma_scale', '') else []) \
+            + (['--v1net_int', a.v1net_int] if getattr(a, 'v1net_int', '') else [])
     if a.crop: common += ['--crop', a.crop]
     if a.phot_scale: common += ['--phot_scale', repr(float(a.phot_scale))]
     if a.cov_scale_fit: common += ['--cov_scale_fit', '1']

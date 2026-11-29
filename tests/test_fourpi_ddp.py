@@ -70,7 +70,7 @@ def test_ddp_train6_fourpi(tmp_path):
     log = _train(out, 4, True, live)                     # resume under torchrun
     assert [d['step'] for d in log] == [0, 2, 2, 4]
     from simcode.v1net.infer import load_model
-    net, M = load_model(str(out/'v1net.pt'), dev='cuda', allow_base=True)
+    net, M = load_model(str(out/'v1net.pt'), dev='cuda')
     saved = torch.load(out/'v1net.pt', map_location='cuda')
     sd = net.state_dict()
     assert set(sd) == set(saved) and all(torch.equal(sd[k], saved[k]) for k in sd)

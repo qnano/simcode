@@ -152,9 +152,8 @@ def _compare(source, local, start, stop, n=2, sequential=False):
             same(pf.get(s), b, f'step {s}')
 
 
-STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2), 'p2': dict(stage='p2'),
-            'base_rank1': dict(stage='base', seed=20261128 + 1000003), 'bg6': dict(stage='base', model=dict(T.SMALL_A, bg_frames=6)),
-            'p2det': dict(stage='p2det'), 'p2det_emitter': dict(stage='p2det', illum_mix='emitter')}
+STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2),
+            'base_rank1': dict(stage='base', seed=20261128 + 1000003), 'bg6': dict(stage='base', model=dict(T.SMALL_A, bg_frames=6))}
 
 
 @cuda
@@ -162,10 +161,10 @@ STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2
 def test_stream_train6(case):
     from simcode.v1net import train6 as M
     cfg = dict(_cfg('train6'), **STREAMS6[case])
-    inten, bgT = cfg['stage'] in ('int', 'p2'), int(cfg['model'].get('bg_frames', 1))
+    bgT = int(cfg['model'].get('bg_frames', 1))
     S = M.make_sim(cfg, cfg['seed'], cfg['batch'])
     start, stop = 3, 8
-    local = ((step, S.make(sc, inten, bgT)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=cfg['mix_presets']), start))
+    local = ((step, S.make(sc, bgT)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=cfg['mix_presets']), start))
     _compare(functools.partial(M.prefetch_source, cfg, cfg['seed'], cfg['batch']), local, start, stop)
 
 

@@ -10,11 +10,8 @@ is `python -m simcode.run`, which calls this module's stages with the production
            (simcode/processing/pattern_estimation.py; stored in pattern_est.pt, used by every solve of the run)
   pass1_solve  the explicit intensity-domain pattern solve of the pass-1 rows (pass2_est_<f0>.npz, table tag est;
            simcode/processing/pattern_solve.py)
-  pass2    pass2_est2_<f0>.npz, table tag est2: without a pass-2 model (the final design) a copy of the pass-1 solve with
-           p1_row = the row itself. A V1Net model with --v1net_det_pass2 (2026-11-28, optional, default off): a pass-2 sub-run in <out>/pass2det
-           (pass 1 there = the pattern-aware detection network fed this run's pattern_est.pt + the model's joint intensity solve on
-           the base network's maps at the pass-2 positions, its own pattern re-estimate and pattern solve); pass2_est2_<f0>.npz = its
-           solve, p1_row = the linked pass-1 candidate of the same window (1 px, -1 = a pass-2-only detection)
+  pass2    pass2_est2_<f0>.npz, table tag est2: a copy of the pass-1 solve with p1_row = the row itself (the final design has no
+           second network pass; the pass-2 networks of the earlier designs were removed, docs/DESIGN_HISTORY.md)
 The stages run in this order (--stages, default all); each uses the files of the earlier ones (pattern_est.pt: the pattern of
 pass1_solve and pass2).
 Only the camera maps and the PSF are taken from --calib (in-situ calibration json).
@@ -70,13 +67,10 @@ def build_parser():
     ap.add_argument('--chunk_list', default='')         # explicit chunk starts, e.g. '12000,60000' (default: all)
     ap.add_argument('--solve_batch', type=int, default=16384)
     # the model's networks (simcode/v1net; processing/v1net_front.py, v1net_alt_front.py)
-    ap.add_argument('--v1net', default='', help='weights (v1net.pt, its v1net.json next to it) of a V1NetI model: pass 1 with it; pass 2 = its pass-1 solve')
+    ap.add_argument('--v1net', default='', help='weights of the detection network (v1net.pt, its v1net.json next to it)')
     ap.add_argument('--v1net_rule', default='', help='detection rule of --v1net pass 1 (simcode.v1net.decode_rules): a name (merge, decode) or a json {"rule": name, kwargs}; default merge')
     ap.add_argument('--v1net_meta', default='', help='the v1net.json of --v1net if not next to the weights')
-    ap.add_argument('--v1net_pass2', default='', help='weights of the pass-2 model (stage p2: the intensity net with the illumination input) of a V1NetI model; '
-                    'without it pass 2 = the pass-1 solve')
-    ap.add_argument('--v1net_pass2_meta', default='')
-    ap.add_argument('--v1net_sigma_scale', default='', help='json of the per-photon-bin sigma rescale of a V1NetI model (model.json key '
+    ap.add_argument('--v1net_sigma_scale', default='', help='json of the per-photon-bin sigma rescale of the detection network (model.json key '
                     'v1net_sigma_scale; simcode/v1net/sigma_scale.py), applied to the network sigmas at inference')
     ap.add_argument('--v1net_int', default='', help='json of the per-frame intensity read-out at the detections (model.json key v1net_int; '
                     'processing/v1net_alt_front.py: the joint intensity solve)')
@@ -87,10 +81,6 @@ def build_parser():
     ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment in a 6-frame cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
     ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: estimate per-step piezo phase drift dphi [6,K] with spatial split-half EB shrinkage')
     ap.add_argument('--allow_neg_trough', type=int, default=-1, help='1: allow negative trough frames in pattern estimation (per-angle sum > 0); 0: require all I > 0; -1: auto from v1net_int json')
-    ap.add_argument('--v1net_det_pass2', default='', help='json of the pass 2 with a pattern-aware detection network (model.json key '
-                    'v1net_det_pass2; a V1Net model with v1net_int mode jsolve): {"v1net": weights (stage p2det), "sigma_scale": its '
-                    'sigma rescale (optional), "prior": "base" (default: the base network\'s pattern-free position prior) | "net" '
-                    '(the pass-2 network\'s own), "relmap": false}; default off (pass 2 = the pass-1 solve)')
     return ap
 
 
@@ -149,7 +139,7 @@ def main(argv=None):
         warnings.warn('--intensity_map 0 is deprecated and ignored: the pattern stage always estimates the per-orientation intensity '
                       'map (2026-11-19)', stacklevel=2)
     from simcode.util.proctitle import set_title; set_title('pipeline')     # recognizable name in nvidia-smi / ps
-    for k in ('calib', 'cal', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_pass2', 'v1net_pass2_meta', 'v1net_sigma_scale', 'v1net_int', 'v1net_det_pass2'):
+    for k in ('calib', 'cal', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_sigma_scale', 'v1net_int'):
         setattr(a, k, config.resolve(getattr(a, k)))
     a.phot_scale = photon_scale(a)
     a.movie = os.path.abspath(os.path.expanduser(a.movie))
@@ -196,28 +186,14 @@ def _run_stages(a, movie, log):
 
     if 'pass1' in stages:
         t0 = time.time()
-        if a.v1net:
-            from simcode.processing.v1net_front import V1Front
-            det2 = getattr(a, 'det_pass2_run', None)       # the pass-2 sub-run of --v1net_det_pass2 (pass 1 there = pass 2)
-            if det2:
-                from simcode.processing.v1net_alt_front import V1AltFront
-                p1 = V1AltFront(det2['v1net'], a.v1net_int, None, rule=a.v1net_rule, sigma_scale=det2.get('sigma_scale') or None, pass2=True,
-                                det_prior=det2.get('prior', 'base'), base_sigma_scale=a.v1net_sigma_scale or None,
-                                illum_relmap=bool(det2.get('relmap', False)))
-                p1_pattern = torch.load(det2['pattern'], weights_only=False)
-                say(f'pass1 (pass 2, pattern-aware detection network): {json.dumps(det2)}; intensities {json.dumps(p1.cfg)}')
-            elif a.v1net_int:
-                from simcode.processing.v1net_alt_front import V1AltFront
-                p1 = V1AltFront(a.v1net, a.v1net_int, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
-                say(f'pass1: per-frame intensities from {a.v1net_int}: {json.dumps(p1.cfg)}')
-            else:
-                p1 = V1Front(a.v1net, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
-            RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default', sigma_scale=a.v1net_sigma_scale or None,
-                                        intensities=(p1.cfg if a.v1net_int else 'v1net head'),
-                                        phot_scale=a.phot_scale, **({'det_pass2': det2} if det2 else {}))
-            RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
-        else:
-            raise SystemExit('stage pass1 needs --v1net (the detection network of a model)')
+        if not (a.v1net and a.v1net_int):
+            raise SystemExit('stage pass1 needs --v1net and --v1net_int (the detection network and the read-out of a model)')
+        from simcode.processing.v1net_alt_front import V1AltFront
+        p1 = V1AltFront(a.v1net, a.v1net_int, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
+        say(f'pass1: per-frame intensities from {a.v1net_int}: {json.dumps(p1.cfg)}')
+        RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default', sigma_scale=a.v1net_sigma_scale or None,
+                                    intensities=p1.cfg, phot_scale=a.phot_scale)
+        RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
         torch.cuda.synchronize(); RT['setup_nets_s'] = time.time() - t0
         RT.setdefault('pass1', {})
         U = units('pass1')
@@ -226,8 +202,7 @@ def _run_stages(a, movie, log):
             mv1 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
         for f0 in U.todo(chunks):
             tm = {}; t0 = time.time()
-            R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch,
-                                   **({'pattern': p1_pattern} if det2 else {}))
+            R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch)
             tm['total'] = time.time() - t0
             U.save(f0, **R, X0=info['X0'], Y0=info['Y0'], S=info['S'], own=np.array(info['own']),
                    loaded=np.array(info['loaded']), crop=np.array(crop))
@@ -297,38 +272,9 @@ def _run_stages(a, movie, log):
                 U.save(f0, **O, pattern=pf)
                 U.record(f0, tm); save_rt(f'pass2_{tag}', U)
                 say(f'pass2 [{tag}] f0={f0}: ' + ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
-    if 'pass2' in stages and a.v1net and getattr(a, 'v1net_det_pass2', ''):
-        _det_pass2(a, movie, chunks, crop, units, RT, save_rt, say)
-    elif 'pass2' in stages and a.v1net and a.v1net_pass2:
-        # pass 2 of a V1NetI model: the pass-1 intensity net with the estimated pattern's illumination as input (stage p2, base frozen: the same
-        # detections and positions as pass 1, new per-frame intensities + sigmas), then the same explicit pattern solve
-        from simcode.processing.v1net_front import V1Front
-        from simcode.processing.pattern_solve import run_chunk_pattern_solve
-        from simcode.solve.solve import pattern_cal
-        p2 = V1Front(a.v1net_pass2, a.v1net_pass2_meta or None, pass2=True, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
-        pf = f'{a.out}/pattern_est.pt'; Pt = torch.load(pf)
-        RT['networks_pass2'] = dict(v1net=a.v1net_pass2, cal=a.cal_pass2 or a.cal)
-        scal2 = pattern_cal(a.cal_pass2 or a.cal, Pt)
-        RT.setdefault('pass2_est2', {})
-        U = units('pass2_est2')
-        mv2 = movie
-        if prefetch:
-            mv2 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
-        for f0 in U.todo(chunks):
-            tm = {}; t0 = time.time()
-            R, info = p2.run_chunk(mv2, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch, pattern=Pt)
-            with np.load(f'{a.out}/pass1_{f0}.npz') as P1:      # base frozen: the detections are those of pass 1, row for row
-                if len(P1['x']) != len(R['x']) or not np.allclose(P1['x'], R['x'], atol=1e-2) or not np.array_equal(P1['wstart'], R['wstart']):
-                    raise RuntimeError(f'v1net pass 2, chunk {f0}: the detections differ from pass 1 (the pass-2 model must have the pass-1 base)')
-            O = run_chunk_pattern_solve(R, info, Pt, scal2, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
-            O['p1_row'] = np.flatnonzero(R['out']).astype(np.int64)
-            tm['total'] = time.time() - t0
-            U.save(f0, **O, pattern=pf); U.record(f0, tm); save_rt('pass2_est2', U)
-            say(f'pass2 [est2] f0={f0}: v1net pass 2, {len(O["x_hy0"])} localizations; ' + ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
-        if prefetch: mv2.close()
-    elif 'pass2' in stages and a.v1net:
-        # a V1NetI model without a pass-2 model: the 'pass 2' files (tag est2, the result tables) are the pass-1 solve (tag est) with p1_row = the
-        # row itself (the i-th 'out' row of pass1_<f0>.npz), so that the tables, Dataset.from_run and the selection work as for the other models
+    if 'pass2' in stages and a.v1net:
+        # the 'pass 2' files (tag est2, the result tables) are the pass-1 solve (tag est) with p1_row = the row itself (the i-th 'out' row of
+        # pass1_<f0>.npz), so that the tables, Dataset.from_run and the selection work as before
         Pt = f'{a.out}/pattern_est.pt'
         RT.setdefault('pass2_est2', {})
         U = units('pass2_est2')
@@ -338,53 +284,10 @@ def _run_stages(a, movie, log):
                 O['p1_row'] = np.flatnonzero(P1['out'].astype(bool)).astype(np.int64)
             assert len(O['p1_row']) == len(O['x_hy0'])
             U.save(f0, **O, pattern=Pt); U.record(f0, {}); save_rt('pass2_est2', U)
-            say(f'pass2 [est2] f0={f0}: v1net model, the pass-1 solve ({len(O["x_hy0"])} localizations)')
+            say(f'pass2 [est2] f0={f0}: the pass-1 solve ({len(O["x_hy0"])} localizations)')
     elif 'pass2' in stages:
         raise SystemExit('stage pass2 needs --v1net (the detection network of a model)')
     say('done')
-
-
-DET2_DEFAULT = dict(prior='base', relmap=False)
-
-
-def det_pass2_config(filename):
-    """the --v1net_det_pass2 json (paths beside it resolved) with the defaults"""
-    from simcode.processing.v1net_alt_front import read_paths
-    C = {**DET2_DEFAULT, **read_paths(filename, ('v1net', 'sigma_scale'))}
-    if C['prior'] not in ('base', 'net'): raise ValueError(f"v1net_det_pass2 prior {C['prior']!r}: 'base' or 'net'")
-    return C
-
-
-def _det_pass2(a, movie, chunks, crop, units, RT, save_rt, say):
-    """stage pass2 with a pattern-aware detection network (module doc): the sub-run <out>/pass2det (pass1 = pass 2 with the pattern of
-    this run, pattern, pass1_solve), then pass2_est2_<f0>.npz = its solve with p1_row linked to this run's pass-1 candidates"""
-    import argparse
-    from simcode.solve.z_conditioning import link_pass1
-    if not a.v1net_int: raise ValueError('--v1net_det_pass2 needs a V1Net model with v1net_int (mode jsolve)')
-    C = det_pass2_config(a.v1net_det_pass2)
-    sub = os.path.join(a.out, 'pass2det'); os.makedirs(sub, exist_ok=True)
-    pf = f'{a.out}/pattern_est.pt'
-    a2 = argparse.Namespace(**vars(a))
-    a2.out, a2.stages, a2.v1net_det_pass2 = sub, 'pass1,pattern,pass1_solve', ''
-    a2.crop = ','.join(str(int(v)) for v in crop)
-    a2.det_pass2_run = dict(C, pattern=os.path.abspath(pf))
-    RT['pass2_det'] = dict(C, sub=sub, pattern_pass1=os.path.abspath(pf))
-    say(f'pass2: pattern-aware detection network, sub-run {sub}: {json.dumps(C)}')
-    with open(f'{sub}/log.txt', 'a') as log2:
-        _run_stages(a2, movie, log2)
-    RT.setdefault('pass2_est2', {})
-    U = units('pass2_est2')
-    pf2 = f'{sub}/pattern_est.pt'
-    for f0 in U.todo(chunks):
-        with np.load(f'{sub}/pass2_est_{f0}.npz') as E, np.load(f'{sub}/pass1_{f0}.npz') as P2, np.load(f'{a.out}/pass1_{f0}.npz') as P1:
-            O = {k: E[k] for k in E.files if k != 'pattern'}
-            o2 = np.flatnonzero(P2['out'].astype(bool))
-            assert len(o2) == len(O['x_hy0'])
-            O['p1_row'] = link_pass1(P1['wstart'], P1['x_det'], P1['y_det'], P2['wstart'][o2], P2['x_det'][o2], P2['y_det'][o2], r=1.0)
-            if 'p2_only' in P2.files: O['p2_only'] = P2['p2_only'][o2]
-        U.save(f0, **O, pattern=pf2); U.record(f0, {}); save_rt('pass2_est2', U)
-        say(f'pass2 [est2] f0={f0}: pattern-aware detection network, {len(O["x_hy0"])} localizations '
-            f'({int((O["p1_row"] < 0).sum())} without a pass-1 candidate)')
 
 
 if __name__ == '__main__':

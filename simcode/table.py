@@ -206,7 +206,7 @@ def build_table(out, tag, px_nm=PX_NM_DEFAULT, drift=None, *, kind='net', crop=N
     T['sel'] = phase_thr(T['p'], T['x'], T['y'], T['photons'])
     T['disjoint'] = T['frame'] % 6 == 0
     if p2: T['p1_index'] = pass1_index(out, R)
-    if p2 and 'p2_only' in R:      # pass 2 with a pattern-aware detection network (--v1net_det_pass2): no pass-1 detection of the window
+    if p2 and 'p2_only' in R:      # pass-2 files of a run with a pattern-aware detection network (removed; earlier runs): no pass-1 detection
         T['p2_only'] = R['p2_only'].astype(bool)
     xc, yc = T['x'], T['y']
     if drift is not None:

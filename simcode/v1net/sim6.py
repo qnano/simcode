@@ -1,4 +1,4 @@
-"""Live SIM scenes (the m1809 SIMCODE recipe) as 6-frame-window batches for V1Net / V1NetI.
+"""Live SIM scenes (the m1809 SIMCODE recipe) as 6-frame-window batches for the detection network (V1Net) and the joint intensity solve.
 
 The scene is exactly simcode.simulate.live.SimLive's (simcode.simulate.batches.TrainingBatches + simulate.scenes.sim_scene_source,
 the stage's stored args.json: v4 per-axis PSF with heights 0..0.7 um, photon_scale 0.8, bgr 0.5-4 / frame, dens 0.0025-0.2, 6 pattern frames
@@ -18,62 +18,25 @@ The FOV crop is not counted (a label next to the FOV edge keeps its full on-supp
 import torch
 
 from .model import build_targets
-from .model_i import build_targets_i
 
 W = 6
 
 
 class Sim6:
-    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', illum=False, pert_model='real', label_min=None,
-                 photon_label='model', illum_mix=None):
-        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected' (module doc);
-        illum_mix (illumination scenes only): None = the pass-2 photon mix 'paper' (unchanged) | 'emitter' = the pass-1 scenes' photon
-        draw (simcode.simulate.batches.TrainingBatches.illumination_batch mix)"""
-        if illum_mix not in (None, 'paper', 'emitter'):
-            raise ValueError(f"illum_mix {illum_mix!r}: None, 'paper' or 'emitter'")
-        if illum_mix and not illum:
-            raise ValueError('illum_mix needs illum=True')
-        self.illum_mix = illum_mix
+    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', label_min=None, photon_label='model'):
+        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected' (module doc)"""
         if photon_label not in ('model', 'detected'):
             raise ValueError(f"photon_label {photon_label!r}: 'model' or 'detected'")
         self.photon_label = photon_label
         from simcode.simulate.live import SimLive
         self.live = SimLive(args_json, seed, batch, size=size, halo=halo)
-        self.illum, self.pert_model = illum, pert_model
-        self.mid = 0 if illum else 1          # index of the input window in the scene (illumination scenes: one 6-frame window, see _illum_source)
-        if illum:
-            self._illum_source(args_json)
+        self.mid = 1          # index of the input window in the scene (3 windows: blinking context)
         self.halo, self.size, self.batch, self.seed, self.device = self.live.halo, self.live.size, self.live.batch, seed, device
         self.min_on, self.min_phot = self.live.min_on, self.live.label_min if label_min is None else float(label_min)
         self.label_min = self.min_phot
         if photon_label == 'detected':
             for rs in self.live.gen.all_rs():
                 rs.record_psf_sum = True
-
-    def _illum_source(self, args_json):
-        """Stage 3 (pass 2): the scenes of the pass-2 training of the SIMCODE emitter networks (TrainingBatches.illumination_batch: a generic
-        illumination pattern in a share 1 - P_STD of the fields of view, the acquisition's own pattern in the rest, pair_curr, 'paper'
-        photon mix; ONE 6-frame window: the generic-pattern draw of the simulator is for 6 frames, so no neighbouring windows as blinking context)
-        with the same PSF / camera / photon scale / background range / density as the stage-1/2 scenes (the stored args.json)."""
-        import json
-        from pathlib import Path
-        from types import SimpleNamespace
-        from simcode import config
-        from simcode.simulate.scenes import sim_scene_source
-        from simcode.simulate.batches import TrainingBatches, parse_bnoise, P_STD
-        a = json.loads(Path(args_json).read_text()); L = self.live
-        if a.get('preset'): raise ValueError(f"live args preset {a['preset']!r}: not supported by the illumination (pass-2) scenes")
-        side = L.size + 2*L.halo
-        bgr = tuple(map(float, a['bgr'].split(','))) if a.get('bgr') else None
-        gen = TrainingBatches(side, side, L.WINDOW, seed=int(a.get('seed', 0)), bgr=bgr, p_std=P_STD,
-                              calib=[config.resolve(c) for c in str(a['calib']).split(',')], bnoise=parse_bnoise(a.get('bnoise', '')),
-                              photon_scale=float(a.get('photon_scale', 1.)), bright_tail=not a.get('no_bright_tail', False))
-        e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80', illum=1, no_illum=0,
-                            med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)),
-                            pert_model=self.pert_model, bnoise=a.get('bnoise', ''), illum_mix=self.illum_mix)
-        L.gen = gen; L.source = sim_scene_source(e, gen)
-        import torch
-        torch.manual_seed(L.generator_seed)
 
     def scenes(self, n, seed=None):
         with torch.random.fork_rng():
@@ -170,14 +133,6 @@ class Sim6:
         act[fov, pos] = 1.
         return act, out
 
-    def illumination(self, scene):
-        """[B, 12, H, W] illumination input of the centre window: the TRUE pattern of its 6 frames perturbed with the pattern-estimation
-        error model (self.pert_model, simcode.pattern.illumination.MODELS) as in the pass-2 training of the SIMCODE emitter networks."""
-        from simcode.pattern import illumination as IL
-        patt = scene['patt'][:, self.mid*W:(self.mid + 1)*W]
-        h, w = scene['frames'].shape[-2:]
-        return IL.illum_maps(IL.perturb(patt, h, w, 1.0, self.pert_model), h, w)
-
     def bg_frames(self, scene):
         """[B, 6, H, W] true per-frame background map of the input window (photoelectrons / px / frame): the simulator's expected
         background of every frame (AcquisitionSim.background: per-FOV level x per-angle factor x per-frame jitter, + the temporal
@@ -193,19 +148,14 @@ class Sim6:
         h = self.halo
         return tensor[..., h:-h, h:-h] if h else tensor
 
-    def make(self, scene, intensities=False, bg_frames=1):
-        """-> (frames [B, 6, H, W], targets). targets: base (x, y, z, bg, N) or, with intensities, + N_0..N_5 (build_targets_i);
-        bg_frames > 1 (V1Net(bg_frames=6)): targets = (those GMM targets, the per-frame bg maps [B, 6, H, W], self.bg_frames)."""
+    def make(self, scene, bg_frames=1):
+        """-> (frames [B, 6, H, W], targets (x, y, z, bg, N)); bg_frames > 1 (V1Net(bg_frames=6)): targets = (those GMM targets, the
+        per-frame bg maps [B, 6, H, W], self.bg_frames)."""
         lab = self.labels(scene)
         frames = scene['frames'][:, self.mid*W:(self.mid + 1)*W].float()
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
-        if intensities:
-            t = build_targets_i(act, xyz, p['bg'], p['N'], p['Ni'])
-            f = (frames, self.illumination(scene)) if self.illum else frames
-        else:      # base targets; illumination scenes: + the illumination input (the pattern-aware detection network, V1NetD2)
-            t = build_targets(act, xyz, p['bg'], p['N'])
-            f = (frames, self.illumination(scene)) if self.illum else frames
+        t = build_targets(act, xyz, p['bg'], p['N'])
         if bg_frames > 1:
             t = (t, self.supervised_grid(self.bg_frames(scene)))
-        return f, t
+        return frames, t

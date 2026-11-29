@@ -41,7 +41,7 @@ def test_stream_train6_fourpi(tmp_path, bgT):
     S = M.make_sim(cfg, 20261128, cfg['batch'])
     assert type(S).__name__ == 'Sim4Pi6'
     start, stop = 3, 7
-    local = ((step, S.make(sc, False, bgT)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=1), start))
+    local = ((step, S.make(sc, bgT)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=1), start))
     _compare(functools.partial(M.prefetch_source, cfg, 20261128, cfg['batch']), local, start, stop)
 
 

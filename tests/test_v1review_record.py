@@ -15,7 +15,7 @@ def test_record_detects_replaced_readout(tmp_path):
     cfg = tmp_path/'alt.json'
     cfg.write_text(json.dumps(dict(mode='jsolve', base=str(base), jsolve=str(c))))
     def record():
-        files = run.v1_files(dict(v1net=str(base), v1net_meta='', v1net_pass2='', v1net_int=str(cfg)))
+        files = run.v1_files(dict(v1net=str(base), v1net_meta='', v1net_int=str(cfg)))
         return model_record('test', {}, files)['files']
     first = record()
     assert first['jsolve']['sha256'] == hashlib.sha256(c.read_bytes()).hexdigest()
