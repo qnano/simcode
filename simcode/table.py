@@ -78,13 +78,16 @@ def chunk_files(out, tag):
 
 
 def load_rows(out, tag):
-    """the rows of the chunk files of a tag, concatenated in chunk order; 'chunk' = the chunk start f0 of each row"""
+    """the rows of the chunk files of a tag, concatenated in chunk order; 'chunk' = the chunk start f0 of each row (each column is read
+    once, 2026-11-29)"""
     Q = {}
     for f0, f in chunk_files(out, tag):
-        d = np.load(f); n = None
-        for k in d.files:
-            if d[k].ndim:
-                Q.setdefault(k, []).append(d[k]); n = len(d[k]) if n is None else n
+        n = None
+        with np.load(f) as d:
+            for k in d.files:
+                v = d[k]
+                if v.ndim:
+                    Q.setdefault(k, []).append(v); n = len(v) if n is None else n
         Q.setdefault('chunk', []).append(np.full(n or 0, f0, np.int64))
     return {k: np.concatenate(v) for k, v in Q.items()}
 
@@ -164,13 +167,14 @@ def select(T, max_precision_nm=SIGMA_MAX_NM, min_score=P_GOOD, in_region=True, c
     return m
 
 
-def build_table(out, tag, px_nm=PX_NM_DEFAULT, drift=None, *, kind='net', crop=None):
+def build_table(out, tag, px_nm=PX_NM_DEFAULT, drift=None, *, kind='net', crop=None, rows=None):
     """pipeline output dir -> (table dict of numpy columns, info dict) of one table: tag 'est' (pass 1) | 'est2' (pass 2), kind
     'net' (the emitter network's own output) | 'solve' (the pattern solve). crop = (x0, y0, size) of the output region (None:
-    the run's own, run_crop(out)). info['n_main'] = the row count of the paper's selection (select at SIGMA_MAX_NM)."""
+    the run's own, run_crop(out)). info['n_main'] = the row count of the paper's selection (select at SIGMA_MAX_NM). rows: the
+    load_rows(out, tag) of the run when already loaded."""
     if kind not in ('net', 'solve'): raise ValueError(f'kind {kind!r}: net or solve')
     crop = run_crop(out) if crop is None else tuple(float(v) for v in crop)
-    R = load_rows(out, tag)
+    R = load_rows(out, tag) if rows is None else rows
     n = len(R['x_hy0'])
     p2 = tag.endswith('2')
     if 'x_net' not in R:
@@ -230,13 +234,79 @@ def build_table(out, tag, px_nm=PX_NM_DEFAULT, drift=None, *, kind='net', crop=N
     return T, info
 
 
+COPY_KEYS = ('wstart', 'frame', 'p', 'x_hy0', 'y_hy0', 'sx_cal', 'sy_cal', 'x_net', 'y_net', 'z_net', 'I_net')
+
+
+def est2_is_copy(out, R1):
+    """True when the pass-2 chunk files (tag est2) of the run are the copy of the pass-1 solve (tag est, rows R1 = load_rows(out, 'est'))
+    that run_uncalibrated writes in the final design: the same chunks and columns + p1_row, the same values of the COPY_KEYS columns,
+    p1_row = the row itself (the i-th 'out' row of pass1_<f0>.npz). Reads only these columns of the copies."""
+    try:
+        e1, e2 = dict(chunk_files(out, 'est')), chunk_files(out, 'est2')
+    except FileNotFoundError:
+        return False
+    if sorted(e1) != [f0 for f0, _ in e2]:
+        return False
+    for f0, f in e2:
+        with np.load(f) as B, np.load(e1[f0]) as A, np.load(f'{out}/pass1_{f0}.npz') as P1:
+            if set(B.files) != set(A.files) | {'p1_row'}:
+                return False
+            m = R1['chunk'] == f0
+            if not all(k in R1 and np.array_equal(R1[k][m], B[k], equal_nan=B[k].dtype.kind == 'f') for k in COPY_KEYS):
+                return False
+            if not np.array_equal(B['p1_row'], np.flatnonzero(P1['out'].astype(bool))):
+                return False
+    return True
+
+
+def derived_p2_table(out, T1, info1, R1):
+    """the table of tag est2 of a run whose pass-2 files are copies of the pass-1 solve (est2_is_copy), from the same kind's pass-1
+    table T1 / info1 (build_table(out, 'est', ...)) and rows R1: the same rows and columns + p1_index (pass1_index: the row's own
+    index), info with tag est2 -> the result of build_table(out, 'est2', ...), without building it from the copies again"""
+    p1 = []
+    for f0, _ in chunk_files(out, 'est2'):
+        with np.load(f'{out}/pass1_{f0}.npz') as P1:
+            p1.append(np.flatnonzero(P1['out'].astype(bool)))
+    R2 = dict(chunk=R1['chunk'], p1_row=np.concatenate(p1))
+    T = {}
+    for k, v in T1.items():                 # the column order of build_table: p1_index after 'disjoint'
+        T[k] = v
+        if k == 'disjoint':
+            T['p1_index'] = pass1_index(out, R2)
+    info = {}
+    for k, v in info1.items():
+        if k == 'tag':
+            break
+        info[k] = ('the linked pass-1 network z' + v[len('pass 1: the pass-1 network z'):]) if k == 'z' else v
+    k_main = select(T, SIGMA_MAX_NM, crop=tuple(info1['crop']), px_nm=info1['px_nm'])
+    info.update(n_no_p1=int((R2['p1_row'] < 0).sum()), n_main_no_p1=int((R2['p1_row'][k_main] < 0).sum()))
+    info.update(tag='est2', kind=info1['kind'], n_rows=info1['n_rows'], n_good=info1['n_good'], n_sel=info1['n_sel'], drift=info1['drift'],
+                columns={c: str(v.dtype) + ('' if v.ndim == 1 else f'[{v.shape[1]}]') for c, v in T.items()})
+    return T, info
+
+
 def write_tables(out, px_nm=PX_NM_DEFAULT, drift=None, crop=None, dest=None, names=None):
-    """the four tables of a run (or `names`) -> {name: (info, files)}; files in dest (default: the run directory)"""
+    """the four tables of a run (or `names`) -> {name: (info, files)}; files in dest (default: the run directory). The rows of a tag are
+    read once; a run whose pass-2 files are copies of the pass-1 solve (est2_is_copy: the final design) gets its pass-2 tables derived
+    from the pass-1 tables (derived_p2_table: the same tables; 2026-11-29)."""
     from simcode.io.work import atomic_json
     res = {}
+    rows, built, copy = {}, {}, None
     for name in (names or TABLES):
         tag, kind = TABLES[name]
-        T, info = build_table(out, tag, px_nm, drift, kind=kind, crop=crop)
+        if tag == 'est2' and copy is None:
+            if 'est' not in rows:
+                rows['est'] = load_rows(out, 'est')
+            copy = est2_is_copy(out, rows['est'])
+        if tag == 'est2' and copy:
+            if ('est', kind) not in built:
+                built[('est', kind)] = build_table(out, 'est', px_nm, drift, kind=kind, crop=crop, rows=rows['est'])
+            T, info = derived_p2_table(out, *built[('est', kind)], rows['est'])
+        else:
+            if tag not in rows:
+                rows[tag] = load_rows(out, tag)
+            T, info = build_table(out, tag, px_nm, drift, kind=kind, crop=crop, rows=rows[tag])
+            built[(tag, kind)] = (T, dict(info))
         info['table'] = name; info['table_doc'] = TABLE_DOC[name]; info['default'] = name == DEFAULT_TABLE
         base = os.path.join(dest or out, name)
         files = [write_table(T, info, base)]
