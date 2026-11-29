@@ -77,6 +77,17 @@ def prefetch_source(cfg, seed, batch, steps):
         yield prepare(S, A, sc, cfg['p_joint'], calibration)
 
 
+def compute_train_loss(o, v, cfg, C, red=None):
+    """Assemble matched-emitter + per-pixel outputs for JL.jsolve_loss, forwarding ve_ratio and w_ve."""
+    ie = v['ie']
+    oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'], I_solve=o['I_solve'][ie], var_solve=o['var_solve'][ie])
+    if 've_ratio' in o:
+        oo['ve_ratio'] = o['ve_ratio']
+    return JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'] if C.learn_bg else 0., cfg['w_frac'], cfg['w_slope'],
+                          cfg['slope_bins'], w_solve=cfg['w_solve'], w_ve=cfg.get('w_ve', 0.),
+                          **({'red': red} if red else {}))
+
+
 def est_binned(d, e, cr):
     """bias / CRLB and RMSE / CRLB per bin of the ESTIMATED N_i (EST_BINS)."""
     res = {}
@@ -149,7 +160,7 @@ def main(argv=None):
 
     def validate(step):
         C.eval()
-        D, Z, Tt, E, CR, NL, SCL, D0, RSOL = [], [], [], [], [], [], [], [], []
+        D, Z, Tt, E, CR, NL, SCL, D0, RSOL, VE = [], [], [], [], [], [], [], [], [], []
         mahalanobis = []
         nm = ng = 0
         with torch.no_grad():
@@ -163,6 +174,8 @@ def main(argv=None):
                 D.append(e - t); Z.append((e - t)/o['sig'][ie].cpu().numpy()); Tt.append(t); E.append(e); NL.append(nll.cpu().numpy())
                 D0.append(o['I0'][ie].cpu().numpy() - t); SCL.append(o['scale'][ie].cpu().numpy())
                 RSOL.append(o['I_solve'][ie].sum(1).cpu().numpy()/np.maximum(t.sum(1), 1e-9))
+                if 've_ratio' in o:
+                    VE.append(o['ve_ratio'].detach().float().cpu().numpy().ravel())
                 CR.append(tb.cr_ni[bi][v['ig']])
                 nm += len(t); ng += v['n_gt']
         C.train()
@@ -191,10 +204,14 @@ def main(argv=None):
                        ('neg_frac', float((e < 0).mean()))):
             tb.w.add_scalar('validation/' + k_, v_, step)
         tb.w.flush()
+        ve_info = {}
+        if VE:
+            ve_ = c(VE)
+            ve_info = dict(ve_mean=float(ve_.mean()), ve_p95=float(np.quantile(ve_, 0.95)), ve_at_bound=float((ve_ > 19.0).mean()))
         return dict(val_nll=float(np.mean(c(NL))), fraction_slope=fs, fraction_slope_N1000=fs1k, matched=nm, recall=nm/max(ng, 1),
                     zstd=float(np.std(z)), scale_mean=float(sc_.mean()), scale_q=np.quantile(sc_, [.05, .5, .95]).tolist(),
                     neg_frac=float((e < 0).mean()), low_scale_share=float((sc_ < 0.6).mean()),
-                    solve_collapse_share=float((c(RSOL) < 0.3).mean()), int_crlb=res)
+                    solve_collapse_share=float((c(RSOL) < 0.3).mean()), **ve_info, int_crlb=res)
 
     C.train()
     nparam = sum(p.numel() for p in C.parameters())
@@ -204,18 +221,15 @@ def main(argv=None):
                               enumerate(S.training_scenes(cfg['steps'] - start, start), start)))
     if ctx.main:
         emit(dict(step=start, params=nparam, config=cfg, **validate(start)))
-    t0, runl, nem, nall = time.time(), [], [], []
+    t0, runl, run_ve, nem, nall = time.time(), [], [], [], []
     for step, v in stream:
         for gr in opt.param_groups: gr['lr'] = lr_at(step, cfg)
         n_em, n_min = ctx.counts(len(v['ie']))          # DDP: the global matched count (and the smallest rank's)
         if n_em < 2 or n_min < 1:
             continue
         o = run(v)
-        ie = v['ie']
-        oo = dict(I=o['I'][ie], L=o['L'][ie], bgmap=o['bgmap'], I_solve=o['I_solve'][ie], var_solve=o['var_solve'][ie])
         # no background loss without a learned background (model.learn_bg false): the map has no free parameters
-        loss, parts = JL.jsolve_loss(oo, v['Ni'], v['bg_true'], cfg['w_bg'] if C.learn_bg else 0., cfg['w_frac'], cfg['w_slope'], cfg['slope_bins'],
-                                     w_solve=cfg['w_solve'], **({'red': red} if red else {}))
+        loss, parts = compute_train_loss(o, v, cfg, C, red=red)
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
@@ -225,15 +239,18 @@ def main(argv=None):
         gn = torch.nn.utils.clip_grad_norm_(C.parameters(), cfg['grad_clip'])
         opt.step()
         runl.append(float(loss.detach())); nem.append(n_em); nall.append(ctx.counts(v['n_det'])[0] if ctx.on else v['n_det'])
+        if 've' in parts:
+            run_ve.append(parts['ve'])
         if not ctx.main:
             continue
         if (step + 1) % 100 == 0:
             tb.train(step + 1, float(np.mean(runl[-100:])), opt.param_groups[0]['lr'])
         if (step + 1) % cfg['log_every'] == 0:
-            emit(dict(step=step + 1, train_loss=float(np.mean(runl)), lr=opt.param_groups[0]['lr'], matched_per_step=float(np.mean(nem)),
+            ve_tr = dict(ve=float(np.mean(run_ve))) if run_ve else {}
+            emit(dict(step=step + 1, train_loss=float(np.mean(runl)), **ve_tr, lr=opt.param_groups[0]['lr'], matched_per_step=float(np.mean(nem)),
                       det_per_step=float(np.mean(nall)), grad_norm=float(gn), s_per_step=(time.time() - t0)/len(runl),
                       mem_gb=torch.cuda.max_memory_allocated()/1e9, **stream.log(len(runl)), **validate(step + 1)))
-            runl, nem, nall, t0 = [], [], [], time.time()
+            runl, run_ve, nem, nall, t0 = [], [], [], [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=C.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)

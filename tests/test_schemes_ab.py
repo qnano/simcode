@@ -225,3 +225,26 @@ def test_slim_p_head_and_custom_n_feat():
     loss = (o1['I']**2).mean() + o1['ve_ratio'].mean()
     loss.backward()
     assert J.head.cin.weight.grad is not None and torch.isfinite(J.head.cin.weight.grad).all()
+
+
+def test_train_jlearn_forwards_w_ve():
+    """Regression test for docs/notes/BUG_w_ve_train_jlearn.md: widefield trainer must forward ve_ratio and w_ve."""
+    from types import SimpleNamespace
+    from simcode.v1net import train_jlearn as TJ
+    torch.manual_seed(0)
+    N_all, N_m, T = 5, 3, 6
+    I = torch.randn(N_all, T, requires_grad=True)
+    L = torch.eye(T).unsqueeze(0).expand(N_all, -1, -1).clone()
+    ve_ratio = torch.full((2, 1, 8, 8), 2.0, requires_grad=True)
+    o = dict(I=I, L=L, bgmap=torch.zeros(2, T, 8, 8), I_solve=I.detach(), var_solve=torch.ones(N_all, T), ve_ratio=ve_ratio)
+    v = dict(ie=torch.tensor([0, 2, 4]), Ni=torch.zeros(N_m, T), bg_true=torch.zeros(2, T, 8, 8))
+    cfg = dict(w_bg=0.0, w_frac=0.0, w_slope=0.0, slope_bins=None, w_solve=0.0, w_ve=0.02)
+    C = SimpleNamespace(learn_bg=False)
+    loss_on, parts_on = TJ.compute_train_loss(o, v, cfg, C)
+    loss_off, parts_off = TJ.compute_train_loss(o, v, dict(cfg, w_ve=0.0), C)
+    assert 've' in parts_on and 've' not in parts_off
+    expected_ve = float(torch.log1p(torch.tensor(2.0)))
+    assert abs(parts_on['ve'] - expected_ve) < 1e-5
+    assert abs(float(loss_on - loss_off) - 0.02 * expected_ve) < 1e-5
+    loss_on.backward()
+    assert ve_ratio.grad is not None and float(ve_ratio.grad.abs().mean()) > 0
