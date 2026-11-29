@@ -77,6 +77,7 @@ def pattern_frames(P, frames_abs, X0, Y0, dev='cuda'):
     f = torch.as_tensor(frames_abs, device=dev).long(); s = f % 6
     ang = torch.as_tensor(P.get('angle_of_step', [0, 0, 0, 1, 1, 1]), device=dev).long()[s]
     tt = f.float() / kf; i0 = tt.floor().long().clamp(0, dphi.shape[1] - 2); w = (tt - i0).clamp(0, 1)
-    drift = dphi[ang, i0] * (1 - w) + dphi[ang, i0 + 1] * w
+    didx = s if dphi.shape[0] == 6 else ang
+    drift = dphi[didx, i0] * (1 - w) + dphi[didx, i0 + 1] * w
     kk = kvec[ang]
     return torch.stack([kk[:, 0], kk[:, 1], phi[s] + drift - (kk[:, 0] * X0 + kk[:, 1] * Y0), m[s], rel[s]], -1)
