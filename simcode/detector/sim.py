@@ -21,7 +21,7 @@ from .model import build_targets
 
 
 class SimWindow:
-    """Live SIM scenes as T-frame-window batches for DetectorNet and JointLearnedNet (supports any number of pattern frames T)."""
+    """Live SIM scenes as T-frame-window batches for DetectorNet and JointIntensitySolve (supports any number of pattern frames T)."""
     def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', label_min=None, photon_label='model'):
         """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected'"""
         if photon_label not in ('model', 'detected'):

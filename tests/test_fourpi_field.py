@@ -1,4 +1,4 @@
-"""Tests of the FIELD-WIDE 4Pi joint intensity solve (JointFourPi(solve='field'), simcode/v1net/joint_fourpi.py).
+"""Tests of the FIELD-WIDE 4Pi joint intensity solve (FourPiJointIntensitySolve(solve='field'), simcode/v1net/joint_fourpi.py).
 GPU; needs the 4Pi PSF <4Pi work folder>/psf4pi/NPC_pol.json (skipped without it). Scenes from tests/test_fourpi_joint.py.
 Run: CUDA_VISIBLE_DEVICES=<gpu> python tests/test_fourpi_field.py <4Pi work folder>  (or pytest tests/test_fourpi_field.py --work4pi <dir>)
 
@@ -22,8 +22,8 @@ from test_fourpi_joint import _lut, _scene, DELTA
 
 
 def _field(lut, **kw):
-    from simcode.intensity_solve.fourpi import JointFourPi
-    J = JointFourPi(solve='field', **kw).cuda(); J.lut = lut
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
+    J = FourPiJointIntensitySolve(solve='field', **kw).cuda(); J.lut = lut
     return J
 
 
@@ -142,18 +142,18 @@ def test_solve_truth(work4pi):
 def test_gradients(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.intensity_solve.fourpi import fourpi_jsolve_loss
+    from simcode.intensity_solve.fourpi import fourpi_intensity_solve_loss
     frames, mu, b0, det, own, gt = _scene(lut, nw=30, sep=2.0, noise=True, seed=7)
     J = _field(lut)
     o = J(frames, b0, det)
     ie = torch.arange(len(det['z']), device='cuda')
-    loss, parts = fourpi_jsolve_loss(o, ie, own, bg_true=b0, slope_bins=(0, 2000, 4000), slope_chan='linear')
+    loss, parts = fourpi_intensity_solve_loss(o, ie, own, bg_true=b0, slope_bins=(0, 2000, 4000), slope_chan='linear')
     loss.backward()
     gw, gh = J.wout.weight.grad, J.head.out.weight.grad
     print(f'  field-wide loss {float(loss.detach()):.3f} parts {parts}; |grad| wout {float(gw.abs().sum()):.3e}, head {float(gh.abs().sum()):.3e}')
     assert torch.isfinite(loss) and float(loss.detach()) < 50 and float(gw.abs().sum()) > 0 and float(gh.abs().sum()) > 0
     # the 'fraction' channel slope is unstable here (noisy per-frame channel sums of close pairs): 'linear' is the robust form
-    _, pf = fourpi_jsolve_loss({k: (v.detach() if torch.is_tensor(v) else v) for k, v in o.items()}, ie, own, bg_true=b0,
+    _, pf = fourpi_intensity_solve_loss({k: (v.detach() if torch.is_tensor(v) else v) for k, v in o.items()}, ie, own, bg_true=b0,
                                slope_bins=(0, 2000, 4000), slope_chan='fraction')
     print(f'  (channel slope, fraction form: {pf.get("slope_chan_2000", float("nan")):.3g}; linear form: {parts.get("slope_chan_2000", float("nan")):.3g})')
     assert all(bool(torch.isfinite(p.grad).all()) for p in J.parameters() if p.grad is not None)
@@ -182,13 +182,13 @@ def test_shared_and_angle(work4pi):
 def test_local_equivalence(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.intensity_solve.fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
     frames, mu, b0, det, own, gt = _scene(lut, nw=40, sep=30.0, seed=13, H=64)        # second emitter 30 px away: no overlaps
     k = (det['ctr'] >= 8).all(-1).all(-1) & (det['ctr'] < 56).all(-1).all(-1)
     det = {kk: v[k] for kk, v in det.items()}; own = own[k]
     from simcode.intensity_solve.fourpi import paint
     frames = torch.full_like(frames, 2.0) + paint(frames.shape, det['b'], det['ctr'], own, 'cuda')
-    Jl = JointFourPi(solve='local', n_irls0=3).cuda(); Jl.lut = lut
+    Jl = FourPiJointIntensitySolve(solve='local', n_irls0=3).cuda(); Jl.lut = lut
     Jf = _field(lut)
     with torch.no_grad():
         ol = Jl(frames, b0, det); of = Jf(frames, b0, det)

@@ -1,5 +1,5 @@
 """Tests of unified Scheme A v4 (weight_mode='var_extra', w_frames='shared', learn_bg=False, huber_tau, w_ve)
-in JointFourPi (simcode/v1net/joint_fourpi.py)."""
+in FourPiJointIntensitySolve (simcode/v1net/joint_fourpi.py)."""
 import os
 import sys
 import pytest
@@ -39,9 +39,9 @@ def test_fourpi_var_extra_frame_symmetry(solve_mode):
     and permute Y identically (up to float32 machine precision)."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
     frames, _, b0, det, _, _ = _scene(lut, nw=2, sep=1.8, noise=True, seed=31, H=40)
-    J = JointFourPi(solve=solve_mode, weight_mode='var_extra', w_frames='shared',
+    J = FourPiJointIntensitySolve(solve=solve_mode, weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
     J.lut = lut
     _rand_init_wout(J, scale=0.8, seed=11)
@@ -66,15 +66,15 @@ def test_fourpi_var_extra_init_and_roundtrip():
     """At init, ve_ratio ~= softplus(-3)^2 ~= 0.0024 (starts near plain Poisson WLS); kwargs round-trips cleanly."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
     frames, _, b0, det, _, _ = _scene(lut, nw=1, sep=2.5, noise=True, seed=19, H=40)
-    J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
+    J = FourPiJointIntensitySolve(solve='field', weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
     J.lut = lut
     with torch.no_grad():
         o = J(frames, b0, det)
     assert float(o['ve_ratio'].max()) < 0.01
-    J2 = JointFourPi(**J.kwargs()).cuda().eval()
+    J2 = FourPiJointIntensitySolve(**J.kwargs()).cuda().eval()
     J2.load_state_dict(J.state_dict())
     J2.lut = lut
     with torch.no_grad():
@@ -87,10 +87,10 @@ def test_fourpi_var_extra_exact_windows_wsum_and_dense_ref():
     lut = _get_lut()
     from test_fourpi_joint import _scene
     from test_fourpi_field import _dense_reference
-    from simcode.intensity_solve.fourpi import JointFourPi, project
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve, project
     frames, _, b0, det, own, _ = _scene(lut, nw=2, sep=1.6, noise=False, seed=23, H=40)
     torch.manual_seed(17)
-    J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
+    J = FourPiJointIntensitySolve(solve='field', weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
     J.lut = lut
     _rand_init_wout(J, scale=0.6, seed=17)
@@ -121,12 +121,12 @@ def test_fourpi_var_extra_exact_windows_wsum_and_dense_ref():
 
 
 def test_fourpi_var_extra_chunks_and_gradients():
-    """Chunked forward_field matches single-batch; fourpi_jsolve_loss with w_ve has finite non-zero gradients."""
+    """Chunked forward_field matches single-batch; fourpi_intensity_solve_loss with w_ve has finite non-zero gradients."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import JointFourPi, fourpi_jsolve_loss, collapse_monitors
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve, fourpi_intensity_solve_loss, collapse_monitors
     frames, _, b0, det, own, _ = _scene(lut, nw=3, sep=1.8, noise=True, seed=29, H=40)
-    J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
+    J = FourPiJointIntensitySolve(solve='field', weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda()
     J.lut = lut
     _rand_init_wout(J, scale=0.4, seed=5)
@@ -144,7 +144,7 @@ def test_fourpi_var_extra_chunks_and_gradients():
     J.field_mem_gb = 4.0
     o = J(frames, b0, det)
     ie = torch.arange(len(det['z']), device='cuda')
-    loss, parts = fourpi_jsolve_loss(o, ie, own, bg_true=b0, w_bg=0.0, w_solve=0.0,
+    loss, parts = fourpi_intensity_solve_loss(o, ie, own, bg_true=b0, w_bg=0.0, w_solve=0.0,
                                      w_slope=10.0, slope_bins=(0, 2000, 4000),
                                      learn_bg=False, slope_chan='linear', w_ve=0.02)
     assert 've' in parts and parts['ve'] >= 0.0
@@ -159,14 +159,14 @@ def test_fourpi_var_extra_border_detection():
     """Detections near the crop border (where valid==0 pixels exist in the patch) must keep V > 0 and finite a_head/Lb."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
     frames, _, b0, det, _, _ = _scene(lut, nw=1, sep=2.0, noise=True, seed=41, H=40)
     # Move first detection right onto the border (ctr = 1 -> patch extends outside [0, H))
     det = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in det.items()}
     det['ctr'][0] = 1
     det['x'][0] = 1.0
     det['y'][0] = 1.0
-    J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
+    J = FourPiJointIntensitySolve(solve='field', weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
     J.lut = lut
     with torch.no_grad():

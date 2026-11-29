@@ -172,7 +172,7 @@ def model_files(settings):
     """Metadata, weights and template calibrations opened indirectly by WidefieldFront."""
     from pathlib import Path
     from simcode.detector.infer import metadata_path
-    from simcode.processing.front import intensity_config, read_paths
+    from simcode.processing.front import intensity_config, intensity_weights_path, intensity_meta_path, read_paths
     files = {}
     det = settings.get('detector') or settings.get('v1net')
     if det:
@@ -181,9 +181,10 @@ def model_files(settings):
     if int_cfg:
         alt = intensity_config(int_cfg)
         files.update(base=alt['base'], base_meta=metadata_path(alt['base']))
-        files['jsolve'] = alt['jsolve']
-        meta = Path(alt['jsolve']).with_name('jsolve.json')
-        files['jsolve_meta'] = str(meta)
+        w_path = intensity_weights_path(alt)
+        files['intensity_solve'] = w_path
+        meta = intensity_meta_path(w_path)
+        files['intensity_solve_meta'] = str(meta)
         files['template_psf'] = read_paths(meta, ('calib',))['calib']
     return files
 

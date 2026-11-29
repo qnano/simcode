@@ -96,5 +96,5 @@ def test_jsolve4pi_prefetch_bit_identical(tmp_path):
             for k in ('train_loss', 'val_nll'):
                 if k in a:
                     assert a[k] == b[k], (name, a['step'], k, a[k], b[k])
-        wa = torch.load(tmp_path/'w0'/'jsolve4pi.pt', map_location='cpu'); wb = torch.load(tmp_path/name/'jsolve4pi.pt', map_location='cpu')
+        wa = torch.load(tmp_path/'w0'/'intensity_solve_4pi.pt', map_location='cpu'); wb = torch.load(tmp_path/name/'intensity_solve_4pi.pt', map_location='cpu')
         assert set(wa) == set(wb) and all(torch.equal(wa[k], wb[k]) for k in wa), name

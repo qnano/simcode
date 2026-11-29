@@ -1,4 +1,4 @@
-"""Joint pure-intensity fit per 6-frame window: pass 0 of the joint intensity solve (joint_learned.JointLearnedNet).
+"""Joint pure-intensity fit per 6-frame window: pass 0 of the joint intensity solve (joint_learned.JointIntensitySolve).
 
 Positions are FIXED at network A's detections (the frozen V1Net base: x, y, z, sx, sy, sz, window N, window bg map; the pipeline's
 detection rule, decode_rules 'merge'); only the per-frame intensities I_{j,t} (>= 0) and a smooth per-frame background correction are
@@ -226,7 +226,7 @@ class JointIntensityFit:
         out = dict(converged=converged.view(B, Tf), n_unconverged=n_unconverged, I=u[b, :, slot], bg_coef=u[..., N:], free=free.reshape(B, Tf, -1)[b, :, slot])
         mu = _eval_mu(u)
         out['mu'] = mu.reshape(B, Tf, H, W)
-        out['stamps'], out['geom'] = (g, cx, cy), geom          # for the solves that follow at the same positions (JointLearnedNet)
+        out['stamps'], out['geom'] = (g, cx, cy), geom          # for the solves that follow at the same positions (JointIntensitySolve)
         if cov:
             w = 1./(mu.clamp(min=self.eps) + rn2m)
             if use_sparse:

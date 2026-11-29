@@ -26,7 +26,7 @@ gives the emitters of a window; this solve estimates their per-frame intensities
     z, offsets) -> I_t = exp(s_j) I_solve,t (one learned per-emitter factor: the per-frame FRACTIONS of the solve are kept exactly) and
     Sigma = diag(var_solve,t exp(2 a_t)) + r_j^2 I I^T + v v^T (I detached in the rank-1 term), L = cholesky(Sigma).
 
-Loss (jsolve_loss): full-covariance Gaussian NLL of the true per-frame detected N_i (patch_int.nll_full) / 6 on the detections matched to
+Loss (intensity_solve_loss): full-covariance Gaussian NLL of the true per-frame detected N_i (patch_int.nll_full) / 6 on the detections matched to
 labels, + w_slope x (OLS slope of the estimated on the true per-frame fractions - 1)^2 (optional; slope_bins: per bin of the true window
 photons), + w_ve x mean log(1 + var_extra / vbar) (the sparsity prior of the excess variance). Unmatched / split detections take part in
 the solve as emitters but have no target.
@@ -117,14 +117,14 @@ def check_retired(stored):
         bad['nn_rho / nn_iter'] = (stored['nn_rho'], stored['nn_iter'])      # the soft non-negativity re-solves
     unknown = sorted(set(stored) - set(RETIRED) - set(INERT) - {'nn_rho', 'nn_iter'})
     if unknown:
-        raise TypeError(f'JointLearnedNet: unknown arguments {unknown}')
+        raise TypeError(f'JointIntensitySolve: unknown arguments {unknown}')
     if bad:
-        raise ValueError(f'JointLearnedNet: {bad}: options of the previous design of the joint intensity solve, removed on 2026-11-29 '
+        raise ValueError(f'JointIntensitySolve: {bad}: options of the previous design of the joint intensity solve, removed on 2026-11-29 '
                          f'(docs/DESIGN_HISTORY.md); only {RETIRED} (nn_rho 0) is accepted')
 
 
-class JointLearnedNet(nn.Module):
-    """The excess-variance joint intensity solve (module doc). forward(frames, head, feat, bgA, det, jf, rn2) with jf = make_fitter(...)."""
+class JointIntensitySolve(nn.Module):
+    """Widefield excess-variance joint intensity solve. forward(frames, head, feat, bgA, det, jf, rn2) with jf = make_fitter(...)."""
     NHEAD = 11
 
     def __init__(self, T=6, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
@@ -395,7 +395,7 @@ def fraction_slope_t(I, Ig, min_frac=0.1, red=None):
     return ((fe - fe.mean())*ftc).sum()/(ftc*ftc).sum().clamp(min=1e-12)
 
 
-def jsolve_loss(o, Ig, w_slope=0., slope_bins=None, slope_min=20, w_ve=0., red=None):
+def intensity_solve_loss(o, Ig, w_slope=0., slope_bins=None, slope_min=20, w_ve=0., red=None):
     """nll_full / T (+ the slope term, + w_ve x mean log(1 + ve_ratio)) -> loss, parts. red (simcode.detector.ddp.Reducer, data-parallel
     training; default None): every mean over the emitters of all ranks."""
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
@@ -414,7 +414,7 @@ def jsolve_loss(o, Ig, w_slope=0., slope_bins=None, slope_min=20, w_ve=0., red=N
 def slope_term(I, Ig, w_slope, slope_bins=None, slope_min=20, red=None):
     """the modulation-slope term (conditional unbiasedness of the fractions: OLS slope est on true = 1) -> (term or None, parts):
     w_slope (slope - 1)^2 over all emitters, or with slope_bins the mean over the bins of the TRUE window photons (edges slope_bins,
-    last bin open; bins with >= slope_min emitters) of (slope - 1)^2, x w_slope. Used by jsolve_loss.
+    last bin open; bins with >= slope_min emitters) of (slope - 1)^2, x w_slope. Used by intensity_solve_loss.
     red (ddp.Reducer): the emitter counts and the slopes over the emitters of all ranks."""
     parts = {}
     cnt = (lambda n: n) if red is None else red.count

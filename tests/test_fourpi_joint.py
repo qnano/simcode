@@ -68,8 +68,8 @@ def _scene(lut, nw=1, sep=1.6, seed=0, bg=2.0, noise=False, P=15, H=48):
 
 def _net(lut, **kw):
     """the LOCAL variant (this file's tests); the field-wide default is tested in tests/test_fourpi_field.py"""
-    from simcode.intensity_solve.fourpi import JointFourPi
-    J = JointFourPi(**dict(dict(solve='local'), **kw)).cuda(); J.lut = lut
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
+    J = FourPiJointIntensitySolve(**dict(dict(solve='local'), **kw)).cuda(); J.lut = lut
     return J
 
 
@@ -169,12 +169,12 @@ def test_solve_truth(work4pi):
 def test_gradients(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.intensity_solve.fourpi import fourpi_jsolve_loss
+    from simcode.intensity_solve.fourpi import fourpi_intensity_solve_loss
     frames, mu, b0, det, own, gt = _scene(lut, nw=40, sep=2.0, noise=True, seed=7)
     J = _net(lut)
     o = J(frames, b0, det)
     ie = torch.arange(len(det['z']), device='cuda')
-    loss, parts = fourpi_jsolve_loss(o, ie, own, bg_true=b0, slope_bins=(0, 2000, 4000))
+    loss, parts = fourpi_intensity_solve_loss(o, ie, own, bg_true=b0, slope_bins=(0, 2000, 4000))
     loss.backward()
     gw, gh = J.wout.weight.grad, J.head.out.weight.grad
     print(f'  loss {float(loss):.3f} parts {parts}; |grad| wout {float(gw.abs().sum()):.3e}, head {float(gh.abs().sum()):.3e}')

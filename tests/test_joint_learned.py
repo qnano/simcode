@@ -16,12 +16,12 @@ BG = torch.tensor([2.0, 1.5, 2.5, 1.0, 3.0, 2.0])
 
 @pytest.fixture(scope='module')
 def jf():
-    return JL.JointLearnedNet.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cpu')
+    return JL.JointIntensitySolve.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cpu')
 
 
 def net(**kw):
     torch.manual_seed(0)
-    C = JL.JointLearnedNet(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False, **kw)
+    C = JL.JointIntensitySolve(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False, **kw)
     return C.eval()
 
 
@@ -71,7 +71,7 @@ def test_gradients_flow(jf):
     with torch.no_grad():
         C.head.out.weight.normal_(0, 0.01)
     o = C(noisy, head, feat, bgA, det, jf, rn2=1.0)
-    loss, parts = JL.jsolve_loss(o, IPAIR, w_ve=0.02)
+    loss, parts = JL.intensity_solve_loss(o, IPAIR, w_ve=0.02)
     loss.backward()
     for name in ('wcin.weight', 'wout.weight', 'head.out.weight', 'head.cin.weight', 'proj.weight'):
         p = dict(C.named_parameters())[name]
@@ -112,7 +112,7 @@ def test_A_frozen_bit_identical(jf):
     for _ in range(2):
         out, head_, feat_ = PI.a_maps(A, noisy)
         o = C(noisy, head_, feat_, out[:, 0, 4], det, jf, rn2=1.0)
-        loss, _ = JL.jsolve_loss(o, IPAIR)
+        loss, _ = JL.intensity_solve_loss(o, IPAIR)
         opt.zero_grad(); loss.backward(); opt.step()
     assert all(not p.requires_grad for p in A.parameters()) and not A.training
     for k, v in A.state_dict().items():
@@ -129,7 +129,7 @@ def test_fraction_slope_penalty():
     shr = 0.7*Ig + 0.3*Ig.mean(1, keepdim=True)
     assert abs(float(JL.fraction_slope_t(shr, Ig)) - 0.7) < 1e-3
     I = shr.clone().requires_grad_(True)
-    loss, parts = JL.jsolve_loss(dict(I=I, L=torch.diag_embed(torch.full((200, 6), 20.))), Ig, w_slope=10.)
+    loss, parts = JL.intensity_solve_loss(dict(I=I, L=torch.diag_embed(torch.full((200, 6), 20.))), Ig, w_slope=10.)
     loss.backward()
     assert I.grad.abs().sum() > 0 and abs(parts['slope'] - 0.7) < 1e-3
 
@@ -142,8 +142,8 @@ def test_fraction_slope_bins():
     I[200:] = 0.8*Ig[200:] + 0.2*Ig[200:].mean(1, keepdim=True)
     I[:200] = Ig[:200].mean(1, keepdim=True) + 1.2*(Ig[:200] - Ig[:200].mean(1, keepdim=True))
     L = torch.diag_embed(torch.full((400, 6), 20.))
-    _, p0 = JL.jsolve_loss(dict(I=I, L=L), Ig, w_slope=10.)
-    _, p1 = JL.jsolve_loss(dict(I=I, L=L), Ig, w_slope=10., slope_bins=[0, 600])
+    _, p0 = JL.intensity_solve_loss(dict(I=I, L=L), Ig, w_slope=10.)
+    _, p1 = JL.intensity_solve_loss(dict(I=I, L=L), Ig, w_slope=10., slope_bins=[0, 600])
     assert abs(p0['slope'] - 1) < 0.1 and abs(p1['slope_600'] - 0.8) < 1e-3 and abs(p1['slope_0'] - 1.2) < 0.02
 
 

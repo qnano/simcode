@@ -1,4 +1,4 @@
-"""Exact sparse-patch normal equations and model scatter for JointIntensityFit & JointLearnedNet.
+"""Exact sparse-patch normal equations and model scatter for JointIntensityFit & JointIntensitySolve.
 
 Avoids allocating dense [B, T, N, H*W] arrays (which are >95% zeros on large FOVs like 120x120)
 and replaces dense O(B*T*N^2*H*W) einsums with exact O(n*T*S^2 + npairs*T*S^2) patch operations,

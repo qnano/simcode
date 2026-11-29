@@ -1,4 +1,4 @@
-"""Trainer of the 4Pi joint intensity solve (JointFourPi, simcode.v1net.joint_fourpi) on the frozen 4Pi detection network, live 4Pi scenes.
+"""Trainer of the 4Pi joint intensity solve (FourPiJointIntensitySolve, simcode.v1net.joint_fourpi) on the frozen 4Pi detection network, live 4Pi scenes.
 
 python -m simcode.v1net.train_jsolve4pi --config RUN/run.json [--steps N --out DIR]
 
@@ -9,7 +9,7 @@ the candidate pixel, as ChannelFront.patches); background start (bg_start, joint
 detection network's window bg map warped into each channel x the (frame, channel) share f_tc of the crop medians
 (native_bg_start_window). ALL detections are targets and neighbours of the local solves; the loss uses the
 detections with p >= p_joint matched to labels (tb.match's Hungarian rule, 1 px / 0.5 um): Y* = W_eff . (the emitter's noiseless own
-image in its patches, Sim4Pi6.own_images). Loss: joint_fourpi.fourpi_jsolve_loss (NLL / (T C K) + w_solve anchor + w_bg background
+image in its patches, Sim4Pi6.own_images). Loss: joint_fourpi.fourpi_intensity_solve_loss (NLL / (T C K) + w_solve anchor + w_bg background
 term over the native pixels + w_slope binned slope terms on the SIM-frame and the interference-channel fractions).
 Validation: val_batches fixed held-out batches (seed + 7): NLL, per-read-out z-score sd under Lb and under the sandwich (L0), relative
 bias of Y[..., 0], slope parts, low-signal share (sum Y0 / sum Y0* < 0.3), the learned log-scales a (median), recall, and the collapse
@@ -17,16 +17,16 @@ monitors (joint_fourpi.collapse_monitors: bg-correction bump core / ring at the 
 bound).
 
 Config keys: live, base (detection network v1net.pt), seed, batch, size, label_min, photon_label, psf (4Pi PSF of the templates;
-default the live args' psf), psf_angle1 (optional per-angle PSF), model {JointFourPi kwargs}, steps, lr, weight_decay, warmup,
+default the live args' psf), psf_angle1 (optional per-angle PSF), model {FourPiJointIntensitySolve kwargs}, steps, lr, weight_decay, warmup,
 decay_every, decay_gamma, grad_clip, w_bg, w_solve (default 0 since 2026-11-28 = jsolve_v4b: no solve anchor; 1.0 before), w_slope, slope_bins, slope_chan ('linear' default | 'fraction' (the form
 before 2026-11-27), see joint_fourpi.slope_terms), p_joint, p_nb, sigma_scale, bg_start ('auto' | 'window'), prefetch_workers (default 2: scene simulation and prepare in that many
 worker processes ahead of the trainer, simcode.v1net.prefetch, the same per-step scene stream; 0 = in process; the older key prefetch is
 accepted), prefetch_threads (per worker, default 2), prefetch_depth (default 2), profile (per-stage timings in the log), val_batches, log_every, save_every, out, resume. model.solve: 'field' (default, user decision
-2026-11-27: one joint system per window, frame and channel, as the widefield joint intensity solve; JointFourPi.forward_field) | 'local'
+2026-11-27: one joint system per window, frame and channel, as the widefield joint intensity solve; FourPiJointIntensitySolve.forward_field) | 'local'
 (per-detection local systems, the comparison variant).
 Data-parallel (2026-11-28, simcode.v1net.ddp, as train_jlearn): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jsolve4pi
 --config run.json: per-rank scenes (seed + rank x RANK_SEED_STRIDE), ddp_batch 'split' (the config batch is global), every
-emitter / pixel mean and the slope terms of the loss from global sums (fourpi_jsolve_loss red), gradients summed over the ranks
+emitter / pixel mean and the slope terms of the loss from global sums (fourpi_intensity_solve_loss red), gradients summed over the ranks
 (allreduce_grads), a step skipped on all ranks when the global matched count < 2 or a rank has none; validation, logs, checkpoints rank 0
 (bare state dict: resumes at any world size).
 Outputs: out/jsolve4pi.pt (state dict), out/jsolve4pi.json (model kwargs, base, live, psf, p_nb, p_joint, sigma_scale), last.ckpt,
@@ -72,7 +72,7 @@ def detections(A, frames, p_nb, calibration):
 
 
 def det_native(S, sc, r):
-    """rows -> the det dict of JointFourPi (ch0 anchors, offsets, native centres / rests)"""
+    """rows -> the det dict of FourPiJointIntensitySolve (ch0 anchors, offsets, native centres / rests)"""
     b = r['b'].long(); x, y = r['x'].float(), r['y'].float()
     cx, cy = torch.round(x).long(), torch.round(y).long()
     _, ctr, doff = S.native_centres(sc, b, cx, cy)
@@ -124,7 +124,7 @@ def main(argv=None):
     ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
     if ctx.main:
-        set_title('v1-jsolve4pi', run_tag(cfg['out']))
+        set_title('intensity-solve-4pi', run_tag(cfg['out']))
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
@@ -134,7 +134,7 @@ def main(argv=None):
     psf = cfg['psf'] or live['psf']
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
-        J = J4.JointFourPi(**cfg['model']).to(dev)
+        J = J4.FourPiJointIntensitySolve(**cfg['model']).to(dev)
     J.lut = lut_of(psf, live.get('work'), dev)
     pa1 = cfg['psf_angle1'] or live.get('psf_angle1')
     if pa1:
@@ -183,8 +183,8 @@ def main(argv=None):
             for v in V:
                 if len(v['ie']) < 2: continue
                 o = run(v)
-                loss, parts = J4.fourpi_jsolve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
-                                                    cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], w_ve=cfg['w_ve'])
+                loss, parts = J4.fourpi_intensity_solve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
+                                                             cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], w_ve=cfg['w_ve'])
                 ie = v['ie']
                 Ys = J4.project(o['W'][ie], v['mu_star']); r = o['Y'][ie] - Ys
                 _, zl = J4.block_nll(r, o['Lb'][ie]); _, z0 = J4.block_nll(r, o['L0'][ie])
@@ -229,8 +229,8 @@ def main(argv=None):
         if n_em < 2 or n_min < 1:
             continue
         o = run(v); prof.lap('forward')
-        loss, parts = J4.fourpi_jsolve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
-                                            cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], w_ve=cfg['w_ve'], **({'red': red} if red else {}))
+        loss, parts = J4.fourpi_intensity_solve_loss(o, v['ie'], v['mu_star'], v['bg_true'], cfg['w_bg'], cfg['w_solve'], cfg['w_slope'],
+                                                     cfg['slope_bins'], J.learn_bg, cfg['slope_chan'], w_ve=cfg['w_ve'], **({'red': red} if red else {}))
         prof.lap('loss')
         if not torch.isfinite(loss):
             raise ValueError(f'non-finite loss at step {step}')
@@ -256,8 +256,8 @@ def main(argv=None):
     if npf > 0:
         stream.close()
     if ctx.main:
-        torch.save(J.state_dict(), out/'jsolve4pi.pt')
-        (out/'jsolve4pi.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+        torch.save(J.state_dict(), out/'intensity_solve_4pi.pt')
+        (out/'intensity_solve_4pi.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
     ctx.close()
 
 
@@ -283,12 +283,21 @@ class Profile:
         return r
 
 
-def load_jsolve4pi(weights, dev='cuda'):
-    """jsolve4pi.pt (+ jsolve4pi.json next to it) -> (detection network A in eval mode, JointFourPi in eval mode with its LUT(s), meta)"""
+def metadata_path(weights):
+    """Locate metadata JSON beside 4Pi intensity-solve weights (<stem>.json, intensity_solve_4pi.json, or legacy jsolve4pi.json)."""
+    p = Path(weights)
+    for cand in (p.with_suffix('.json'), p.parent / 'intensity_solve_4pi.json', p.parent / 'jsolve4pi.json'):
+        if cand.exists():
+            return cand
+    return p.parent / 'intensity_solve_4pi.json'
+
+
+def load_fourpi_intensity_solve(weights, dev='cuda'):
+    """intensity_solve_4pi.pt (+ metadata json next to it) -> (detection network A in eval mode, FourPiJointIntensitySolve in eval mode with its LUT(s), meta)"""
     from simcode.detector.infer import load_base
-    M = json.loads((Path(weights).parent/'jsolve4pi.json').read_text())
+    M = json.loads(metadata_path(weights).read_text())
     A, _ = load_base(M['base'], dev)
-    J = J4.JointFourPi(**dict(dict(solve='local'), **M['model'])).to(dev)     # files written before the 'solve' key: the local solve
+    J = J4.FourPiJointIntensitySolve(**dict(dict(solve='local'), **M['model'])).to(dev)     # files written before the 'solve' key: the local solve
     J.load_state_dict(torch.load(weights, map_location=dev)); J.eval()
     live = json.loads(Path(M['live']).read_text()) if M.get('live') and Path(M['live']).exists() else {}
     J.lut = lut_of(M['psf'], live.get('work'), dev)

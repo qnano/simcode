@@ -32,7 +32,7 @@ CFG = {
     'train': dict(COMMON, scene='plain', live=LIVE_PLAIN, label_min=100, model=dict(SMALL_A, window=3, max_bg=200)),
 }
 MODULES = {'train6': 'simcode.detector.train', 'train_jlearn': 'simcode.intensity_solve.train', 'train': 'simcode.detector.train'}
-WEIGHTS = {'train6': 'detector.pt', 'train_jlearn': 'jsolve.pt', 'train': 'detector.pt'}
+WEIGHTS = {'train6': 'detector.pt', 'train_jlearn': 'intensity_solve.pt', 'train': 'detector.pt'}
 TRAINERS = ['train6', 'train_jlearn', 'train']
 
 
@@ -74,9 +74,9 @@ def _load_pipeline(trainer, out):
         net, M = load_model(w, dev='cuda')
         return net.state_dict()
     from simcode.intensity_solve import widefield as JL
-    from simcode.intensity_solve.train import load_jsolve
-    _, C, _, M = load_jsolve(w)
-    C2 = JL.JointLearnedNet(**M['model']).cuda(); C2.load_state_dict(torch.load(w, map_location='cuda'))
+    from simcode.intensity_solve.train import load_intensity_solve
+    _, C, _, M = load_intensity_solve(w)
+    C2 = JL.JointIntensitySolve(**M['model']).cuda(); C2.load_state_dict(torch.load(w, map_location='cuda'))
     return C2.state_dict()
 
 

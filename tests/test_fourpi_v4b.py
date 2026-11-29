@@ -1,6 +1,6 @@
 """Tests of the jsolve_v4b-style 4Pi joint front (2026-11-28): window-background start x per-(frame, channel) fraction, log-weight /
 background-correction bound options, collapse monitors, and the two-window cross-cycle pattern depth.
-CPU tests run anywhere; the JointFourPi tests need a GPU and the 4Pi PSF <4Pi work folder>/psf4pi/NPC_pol.json (skipped without it).
+CPU tests run anywhere; the FourPiJointIntensitySolve tests need a GPU and the 4Pi PSF <4Pi work folder>/psf4pi/NPC_pol.json (skipped without it).
 Run: CUDA_VISIBLE_DEVICES=<gpu> python tests/test_fourpi_v4b.py <4Pi work folder>  (or pytest tests/test_fourpi_v4b.py --work4pi <dir>)
 
   test_frame_channel_fractions  f_tc follows the true per-(frame, channel) share of the background (Poisson + read noise), sums to 1
@@ -80,11 +80,11 @@ def test_logw_options(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
     from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
     frames, mu, b0, det, own, gt = _scene(lut, nw=4, sep=2.0, noise=True, seed=5)
 
     def mk(**kw):
-        J = JointFourPi(solve='field', **kw).cuda(); J.lut = lut; return J
+        J = FourPiJointIntensitySolve(solve='field', **kw).cuda(); J.lut = lut; return J
     J0 = mk(); assert J0.logw_clamp == 4.0 and not J0.logw_soft and not J0.logw_center and J0.bg_qmax == 0
     J1 = mk(logw_soft=False, logw_center=False, bg_qmax=0.0)
     J1.load_state_dict(J0.state_dict())
@@ -124,9 +124,9 @@ def test_collapse_monitors(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
     from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import JointFourPi, collapse_monitors
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve, collapse_monitors
     frames, mu, b0, det, own, gt = _scene(lut, nw=6, sep=3.0, noise=True, seed=9)
-    J = JointFourPi(solve='field').cuda(); J.lut = lut
+    J = FourPiJointIntensitySolve(solve='field').cuda(); J.lut = lut
     with torch.no_grad():
         o = J(frames, b0, det)
     ie = torch.arange(len(det['z']), device='cuda')

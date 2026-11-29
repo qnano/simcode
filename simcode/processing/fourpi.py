@@ -2,7 +2,7 @@
 
 Single unified front-end matching widefield SIMCODE v2:
   1. Detection (simcode.detector.DetectorNet) on registered 4-channel sum or stacked channels -> offset-aware merge + sigma_scale.
-  2. Joint intensity solve (simcode.intensity_solve.fourpi.JointFourPi) -> K read-outs per frame & channel with per-frame effective windows.
+  2. Joint intensity solve (simcode.intensity_solve.fourpi.FourPiJointIntensitySolve) -> K read-outs per frame & channel with per-frame effective windows.
   3. SIM pattern estimation (4Pi-SIMFLUX; skipped for plain 4Pi) + spatiotemporal 4Pi phase field Phi_0(x, y, t).
   4. Explicit 4Pi 3D position solve (simcode.position_solve.fourpi.FourPiSolve) + optional structural period unwrapping.
 
@@ -35,15 +35,15 @@ def setup_of(c):
 
 
 def context(c):
-    """Load DetectorNet + JointFourPi + z-only sigma_scale + FourPiSolve for a 4Pi acquisition."""
-    from simcode.intensity_solve.train_fourpi import load_jsolve4pi
+    """Load DetectorNet + FourPiJointIntensitySolve + z-only sigma_scale + FourPiSolve for a 4Pi acquisition."""
+    from simcode.intensity_solve.train_fourpi import load_fourpi_intensity_solve
     from simcode.detector.infer import load_base
     from simcode.detector.sigma_scale import load as load_scale
     f = c['fourpi']
-    jsolve_path = f.get('intensity_solve') or f.get('joint_solve')
-    if not jsolve_path:
+    int_path = f.get('intensity_solve') or f.get('joint_solve')
+    if not int_path:
         raise ValueError(f"{c['name']}: fourpi.intensity_solve (or fourpi.joint_solve) is required")
-    A, J, M = load_jsolve4pi(jsolve_path, dev)
+    A, J, M = load_fourpi_intensity_solve(int_path, dev)
     det_path = f.get('detector') or f.get('detection_network')
     if det_path:
         A, _ = load_base(det_path, dev)
@@ -52,7 +52,7 @@ def context(c):
     if A.window not in (T, 4 * T):
         raise ValueError(f"{c['name']}: DetectorNet window {A.window} incompatible with fourpi.window={T}")
     if J.T != T:
-        raise ValueError(f"{c['name']}: JointFourPi T={J.T} != fourpi.window={T}")
+        raise ValueError(f"{c['name']}: FourPiJointIntensitySolve T={J.T} != fourpi.window={T}")
     pat0 = json.load(open(f['pattern_ref'])) if f.get('pattern') and f.get('pattern_ref') else None
     sv = FourPiSolve(J.lut, (('inc', 0.0),) * J.K, **setup_of(c).solve_kw(c, None))
     sv.tab_lim = None
@@ -67,12 +67,12 @@ def context(c):
 
 
 def process_file(rd, fr, ctx, a, fi, nfr):
-    """Run unified DetectorNet + JointFourPi + pattern/phase + FourPiSolve on one 4Pi file."""
+    """Run unified DetectorNet + FourPiJointIntensitySolve + pattern/phase + FourPiSolve on one 4Pi file."""
     from simcode.intensity_solve import templates as PI, fourpi as J4
     A, J, calib, stacked = ctx['A'], ctx['J'], ctx['calib'], ctx['stacked']
     P, XLIM, H, W, C = fr.P, fr.xlim, fr.H, fr.W, fr.C
     if P != J.P:
-        raise ValueError(f'fourpi.patch {P} != JointFourPi patch {J.P}')
+        raise ValueError(f'fourpi.patch {P} != FourPiJointIntensitySolve patch {J.P}')
     T = int(a.window); h = P // 2; Q = P * P
     p_nb = getattr(a, 'p_nb', 0.3); jb = int(getattr(a, 'joint_batch', 4))
     plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]

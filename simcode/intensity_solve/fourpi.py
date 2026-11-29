@@ -36,7 +36,7 @@ Learned parts (zero-initialised: step 0 = the Poisson-weighted solve):
   * per-detection covariance head (patch trunk on the target's 24 patches: frames, weighted residual, model of the others; own
     template; scalars) -> Lb_tc = chol(D S_tc D + 1e-3 diag(S_tc)), D = diag(exp(a_t + a_ck)), a in [-1, 3]. The coefficients are NOT
     rescaled (their windows are what FourPiSolve models).
-Loss (fourpi_jsolve_loss): r = Y - Y*, Y* = W_eff . mu* (the matched emitter's noiseless own image in its patches); NLL(r; Lb) / (T C K)
+Loss (fourpi_intensity_solve_loss): r = Y - Y*, Y* = W_eff . mu* (the matched emitter's noiseless own image in its patches); NLL(r; Lb) / (T C K)
 + w_solve NLL(r; chol(S) detached) / (T C K) (the solve anchor) + w_bg mean (b~ - b_true)^2 / (b_true + 1) + w_slope x binned
 (slope - 1)^2 of the SIM-frame fractions and of the interference-channel fractions of n_tc = sum_q (target-basis model).
 """
@@ -245,7 +245,7 @@ def model_image(a, G):
 
 
 # ------------------------------------------------------------------------------------------------ module
-class JointFourPi(nn.Module):
+class FourPiJointIntensitySolve(nn.Module):
     def __init__(self, T=6, C=4, P=15, basis=BASIS, export_flat=True, nb_basis=('inc', 'cr', 'ci'), M=6, nb_r=11.5, n_irls0=3,
                  wch=48, wblk=4, ch=64, nblk=4, hidden=192, logw_clamp=4.0, learn_bg=True, ridge=1e-6, eps=1e-3, vread=VREAD,
                  bf16=True, a_range=(-1.0, 3.0), w_frames='per_frame', solve='field', logw_soft=False, logw_center=False, bg_qmax=0.0,
@@ -917,9 +917,9 @@ def target_photons(Yc, Bt):
     return (Yc[..., :Bt.shape[3]]*s).sum(-1)
 
 
-def fourpi_jsolve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_slope=10.0, slope_bins=(150, 400, 700, 1000, 1500, 2500, 4000),
-                       learn_bg=True, slope_chan='fraction', w_ve=0.0, red=None):
-    """o = JointFourPi.forward output, ie [m] matched target indices, mu_star [m, T, C, P, P] their true own images -> loss, parts.
+def fourpi_intensity_solve_loss(o, ie, mu_star, bg_true=None, w_bg=0.1, w_solve=1.0, w_slope=10.0, slope_bins=(150, 400, 700, 1000, 1500, 2500, 4000),
+                                learn_bg=True, slope_chan='fraction', w_ve=0.0, red=None):
+    """o = FourPiJointIntensitySolve.forward output, ie [m] matched target indices, mu_star [m, T, C, P, P] their true own images -> loss, parts.
     red (simcode.v1net.ddp.Reducer, data-parallel training; default None = unchanged): every mean over emitters / background pixels and
     the slope terms from global sums over the ranks (loss value = the single-process loss of the global batch; the local gradients sum
     to its gradient)."""
@@ -991,7 +991,7 @@ def neighbour_record(det, nbr):
 
 
 def stored_det(J, dxy, z, doff, rec):
-    """the det dict / nbr of JointFourPi.solve_core for a subset of stored detections: centres relative (ctr 0, nb_ctr = shift), the
+    """the det dict / nbr of FourPiJointIntensitySolve.solve_core for a subset of stored detections: centres relative (ctr 0, nb_ctr = shift), the
     neighbours' templates evaluated from their stored geometry"""
     n, M = rec['nb_have'].shape
     C = doff.shape[1]

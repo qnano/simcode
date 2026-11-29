@@ -102,7 +102,7 @@ def test_resume_single_to_ddp_bg1(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ 4Pi joint intensity solve (train_jsolve4pi)
 def _js_case():
-    """a fixed batch of 12 windows with close pairs (tests/test_fourpi_joint._scene) and a JointFourPi with random (non-zero) learned maps"""
+    """a fixed batch of 12 windows with close pairs (tests/test_fourpi_joint._scene) and a FourPiJointIntensitySolve with random (non-zero) learned maps"""
     sys.path.insert(0, str(ROOT/'tests'))
     from test_fourpi_joint import _lut, _scene
     lut = _lut(WORK4PI)
@@ -111,9 +111,9 @@ def _js_case():
 
 
 def _js_net(lut, sd=None):
-    from simcode.intensity_solve.fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
     torch.manual_seed(3)
-    J = JointFourPi(solve='field', bf16=False).cuda(); J.lut = lut      # fp32 maps: the bf16 kernels round batch-size dependently
+    J = FourPiJointIntensitySolve(solve='field', bf16=False).cuda(); J.lut = lut      # fp32 maps: the bf16 kernels round batch-size dependently
     if sd is None:
         with torch.no_grad():
             J.wout.weight.normal_(0, 0.05); J.wout.bias.normal_(0, 0.05)
@@ -124,7 +124,7 @@ def _js_net(lut, sd=None):
 
 
 def _js_loss(J, frames, b0, det, own, sel_w, red=None):
-    from simcode.intensity_solve.fourpi import fourpi_jsolve_loss
+    from simcode.intensity_solve.fourpi import fourpi_intensity_solve_loss
     keep = torch.isin(det['b'], sel_w)
     remap = torch.full((int(det['b'].max()) + 1,), -1, dtype=torch.long, device='cuda'); remap[sel_w] = torch.arange(len(sel_w), device='cuda')
     d = {k: (v[keep] if torch.is_tensor(v) and v.dim() and len(v) == len(det['b']) else v) for k, v in det.items()}
@@ -132,7 +132,7 @@ def _js_loss(J, frames, b0, det, own, sel_w, red=None):
     o = J(frames[sel_w], b0[sel_w], d)
     ie = torch.arange(len(d['z']), device='cuda')
     bg_true = b0[sel_w] + 0.3
-    return fourpi_jsolve_loss(o, ie, own[keep], bg_true=bg_true, w_bg=0.1, w_solve=1.0, w_slope=10.0, slope_bins=(0,),
+    return fourpi_intensity_solve_loss(o, ie, own[keep], bg_true=bg_true, w_bg=0.1, w_solve=1.0, w_slope=10.0, slope_bins=(0,),
                               slope_chan='linear', red=red)
 
 

@@ -12,7 +12,7 @@ CALIB = '/mnt/data/dmdsf/simcode2_out/m1809_retrain_0fea4ac_joint/calib_z0700.ps
 
 def test_excess_variance_symmetry_unconstrained_and_grad():
     torch.manual_seed(0)
-    C = JL.JointLearnedNet(S=21, wch=16, wblk=2, ch=16, nblk=2, hidden=32, huber_tau=3.5, bf16=False)
+    C = JL.JointIntensitySolve(S=21, wch=16, wblk=2, ch=16, nblk=2, hidden=32, huber_tau=3.5, bf16=False)
 
     jf = C.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=2, device='cpu')
     B, T, H, W = 2, 6, 32, 32
@@ -54,7 +54,7 @@ def test_excess_variance_symmetry_unconstrained_and_grad():
     o_perm = C(frames[:, perm], head, feat, bgA, det, jf, rn2=0.81, extra=True)
     assert torch.allclose(o['var_extra'], o_perm['var_extra'], atol=1e-4, rtol=1e-4)
     # 4. Backward gradient flow into the var_extra CNN and the patch head
-    loss, _ = JL.jsolve_loss(o, true_I, w_slope=0.0)
+    loss, _ = JL.intensity_solve_loss(o, true_I, w_slope=0.0)
     loss.backward()
     assert C.wout.weight.grad is not None and C.wout.weight.grad.abs().sum() > 0
     assert C.head.out.weight.grad is not None and C.head.out.weight.grad.abs().sum() > 0
@@ -123,13 +123,13 @@ def test_sparse_gram_exact_equivalence():
 
 def test_slim_p_head_and_custom_n_feat():
     """Decoupled P_head < S and custom n_feat (e.g. slimmed DetectorNet with 48-ch combiner output) work with exact frame symmetry."""
-    from simcode.intensity_solve.widefield import JointLearnedNet
+    from simcode.intensity_solve.widefield import JointIntensitySolve
     from simcode.intensity_solve import irls as JI
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     B, T, H, W = 1, 6, 32, 32
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(13)
-    J = JointLearnedNet(
+    J = JointIntensitySolve(
         T=T, S=21, P_head=13, wch=32, wblk=3, ch=32, nblk=2, hidden=128, n_feat=48,
         nn_rho=0.0, nn_iter=0, w_frames='shared', bg_frames='shared', learn_bg=False,
         weight_mode='var_extra', head_mode='patch', huber_tau=3.5, bf16=False,

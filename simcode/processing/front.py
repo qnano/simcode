@@ -1,9 +1,10 @@
 """Unified widefield pass-1 front-end: DetectorNet (offset-aware candidate merging + optional per-photon-bin sigma_scale)
-+ JointLearnedNet (per-frame intensities I_t, full T x T covariance L, per-frame background bg_t).
++ JointIntensitySolve (per-frame intensities I_t, full T x T covariance L, per-frame background bg_t).
 
 Supports any window length T = net.window (any number of excitation pattern frames per cycle).
 Config JSON (model.json key 'intensity' or legacy 'v1net_int'):
-  {"mode": "jsolve", "base": <detector weights>, "jsolve": <jsolve.pt>, "p_joint": ..., "allow_neg_trough": ...}
+  {"mode": "intensity_solve", "base": <detector weights>, "intensity_solve": <intensity_solve.pt>, "p_joint": ..., "allow_neg_trough": ...}
+  (legacy keys mode="jsolve" and "jsolve": <jsolve.pt> are also accepted)
 """
 import json
 import os
@@ -30,12 +31,26 @@ def read_paths(filename, keys):
 
 
 def intensity_config(filename):
-    """Read an intensity-solve config JSON, resolving 'base' and 'jsolve' paths."""
-    return read_paths(filename, ('base', 'jsolve'))
+    """Read an intensity-solve config JSON, resolving 'base' and 'intensity_solve' (or legacy 'jsolve') paths."""
+    return read_paths(filename, ('base', 'intensity_solve', 'jsolve'))
+
+
+def intensity_weights_path(cfg):
+    """Return the JointIntensitySolve weights path from an intensity config dict (accepts 'intensity_solve' or legacy 'jsolve')."""
+    return cfg.get('intensity_solve') or cfg.get('jsolve')
+
+
+def intensity_meta_path(weights):
+    """Locate metadata JSON beside intensity-solve weights (<stem>.json, intensity_solve.json, or legacy jsolve.json)."""
+    p = Path(weights)
+    for cand in (p.with_suffix('.json'), p.parent / 'intensity_solve.json', p.parent / 'jsolve.json'):
+        if cand.exists():
+            return cand
+    return p.parent / 'intensity_solve.json'
 
 
 class WidefieldFront:
-    """Single widefield pass-1 front-end combining DetectorNet and JointLearnedNet for any window length T."""
+    """Single widefield pass-1 front-end combining DetectorNet and JointIntensitySolve for any window length T."""
 
     def __init__(self, weights, int_cfg=None, meta=None, dev='cuda', px_nm=108.33, rule=None, sigma_scale=None,
                  window_step=None):
@@ -62,36 +77,37 @@ class WidefieldFront:
             from simcode.detector.infer import load_base
             C = intensity_config(int_cfg) if isinstance(int_cfg, (str, os.PathLike)) else dict(int_cfg)
             self.cfg = C
-            self.mode = C.get('mode', 'jsolve')
+            self.mode = C.get('mode', 'intensity_solve')
             self.PI = PI
-            if self.mode != 'jsolve':
-                raise ValueError(f"intensity config mode {self.mode!r}: only 'jsolve' is supported")
+            if self.mode not in ('intensity_solve', 'jsolve'):
+                raise ValueError(f"intensity config mode {self.mode!r}: only 'intensity_solve' (or legacy 'jsolve') is supported")
             self.A, _ = load_base(C['base'], dev)
             sa, sn = self.A.state_dict(), self.net.state_dict()
             for k in sa:
                 if k.split('.')[0] in self.A.present_base_modules():
                     if not torch.equal(sa[k].float(), sn[k].float()):
                         raise ValueError(f'intensity config base {C["base"]} differs from detection network at {k}')
-            M = read_paths(os.path.join(os.path.dirname(C['jsolve']), 'jsolve.json'), ('base', 'calib'))
+            w_path = intensity_weights_path(C)
+            M = read_paths(intensity_meta_path(w_path), ('base', 'calib'))
             if M.get('psf_template', 'mean') != 'mean':
-                raise ValueError("intensity config 'jsolve': only 'mean' PSF templates are supported")
+                raise ValueError("intensity config: only 'mean' PSF templates are supported")
             if os.path.abspath(M['base']) != os.path.abspath(C['base']):
-                raise ValueError(f"intensity config 'jsolve': model base {M['base']} != {C['base']}")
-            self.C = JL.JointLearnedNet(**M['model']).to(dev)
+                raise ValueError(f"intensity config: model base {M['base']} != {C['base']}")
+            self.C = JL.JointIntensitySolve(**M['model']).to(dev)
             if self.C.T != self.T:
-                raise ValueError(f'JointLearnedNet T={self.C.T} != DetectorNet window={self.T}')
-            self.C.load_state_dict(torch.load(C['jsolve'], map_location=dev))
+                raise ValueError(f'JointIntensitySolve T={self.C.T} != DetectorNet window={self.T}')
+            self.C.load_state_dict(torch.load(w_path, map_location=dev))
             self.C.eval()
             self.JFc = self.C.make_fitter(M['calib'], S=self.C.S, bg_poly=self.C.K, n_irls0=self.C.n_irls0, device=dev)
             self.p_joint = float(C.get('p_joint', M['p_joint']))
-            self.jsolve_mode = C.get('solve', 'soft')
-            if self.jsolve_mode != 'soft':
-                raise ValueError(f"intensity config solve {self.jsolve_mode!r}: only 'soft' is supported")
+            self.solve_mode = C.get('solve', 'soft')
+            if self.solve_mode != 'soft':
+                raise ValueError(f"intensity config solve {self.solve_mode!r}: only 'soft' is supported")
             self.JL = JL
             self._cache_a_maps = True
 
-    def _jsolve(self, frames, head, feat, bgA, d, d_raw, rn2):
-        n = len(d['b']); dev = frames.device; T = self.T
+    def _solve_intensities(self, frames, head, feat, bgA, d, d_raw, rn2):
+        n = len(d['b']); dev = frames.device; T = frames.shape[1]
         hi = d['p'] >= self.p_joint
         ih = torch.nonzero(hi)[:, 0]; il = torch.nonzero(~hi)[:, 0]
         I = torch.zeros(n, T, device=dev); L = torch.zeros(n, T, T, device=dev); bg_t = torch.zeros(n, T, device=dev)
@@ -115,9 +131,9 @@ class WidefieldFront:
 
     @torch.no_grad()
     def intensities(self, frames, d, d_raw, ctx):
-        """Per-frame intensity read-out from JointLearnedNet (can be overridden in tests)."""
+        """Per-frame intensity read-out from JointIntensitySolve (can be overridden in tests)."""
         if self.C is None:
-            raise NotImplementedError('WidefieldFront requires int_cfg (JointLearnedNet) unless intensities() is overridden')
+            raise NotImplementedError('WidefieldFront requires int_cfg (JointIntensitySolve) unless intensities() is overridden')
         PI = self.PI
         cached = ctx.pop('_a_maps', None) if isinstance(ctx, dict) else None
         out, head, feat = cached if cached is not None else PI.a_maps(self.A, frames)
@@ -129,7 +145,7 @@ class WidefieldFront:
         bgA = out[:, 0, 4]
         self.stats['n'] += len(d['b'])
         d = dict(d)
-        I, L, bg_t = self._jsolve(frames, head, feat, bgA, d, d_raw, ctx['rn2'])
+        I, L, bg_t = self._solve_intensities(frames, head, feat, bgA, d, d_raw, ctx['rn2'])
         d['Ni'] = I; d['L'] = L
         d['sNi'] = (L * L).sum(-1).sqrt()
         d['bg_t'] = bg_t

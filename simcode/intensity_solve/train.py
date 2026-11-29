@@ -1,4 +1,4 @@
-"""Trainer of JointLearnedNet ('jsolve', model C, simcode.v1net.joint_learned) on the frozen V1Net base A, live 6-frame SIM scenes.
+"""Trainer of JointIntensitySolve ('jsolve', model C, simcode.v1net.joint_learned) on the frozen V1Net base A, live 6-frame SIM scenes.
 
 python -m simcode.v1net.train_jlearn --config RUN/run.json [--steps N --out DIR]
 
@@ -11,13 +11,13 @@ Validation: val_batches fixed held-out batches (seed + 7), joint set and matched
 N_i (tb.int_crlb), bias / RMSE vs CRLB by ESTIMATED N_i (jsolve/), z-scores, fraction slope, NLL; the step-0 validation is the
 zero-initialised model = the Poisson-weighted joint solve with the Fisher covariance (+ 3 % common-mode term).
 
-Config keys: live, seed, batch, size, halo, label_min, photon_label, calib, base, model {JointLearnedNet kwargs}, steps, lr, weight_decay,
+Config keys: live, seed, batch, size, halo, label_min, photon_label, calib, base, model {JointIntensitySolve kwargs}, steps, lr, weight_decay,
 warmup, decay_every, decay_gamma, grad_clip, w_slope, slope_bins, w_ve (default 0.02: the sparsity prior of the excess variance), p_joint,
 val_batches, log_every, save_every, out, resume, sigma_scale. Keys of the previous design (w_bg, w_frac, w_solve, psf_template) are
 accepted only with the final value (0, 0, 0, 'mean': RETIRED_CFG).
 Outputs: out/jsolve.pt (state dict), out/jsolve.json (model kwargs, base, calib, psf_template, p_joint), last.ckpt, train.log, tb/.
 Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train_jlearn --config RUN/run.json
-(simcode.v1net.ddp: per-rank scenes, ddp_batch, the jsolve_loss of the global batch (means over the matched emitters
+(simcode.v1net.ddp: per-rank scenes, ddp_batch, the intensity_solve_loss of the global batch (means over the matched emitters
 and the bg pixels of all ranks), gradients summed over the ranks, rank 0 calibration (broadcast) / validation / I/O).
 Scene prefetch (optional, off by default): prefetch_workers N (simcode.v1net.prefetch: scene simulation + prepare, i.e. labels, the
 frozen A's maps / detections / background start, matching, in N worker processes ahead of the trainer, each with its own copy of A;
@@ -91,10 +91,10 @@ def prefetch_source(cfg, seed, batch, steps):
 
 
 def compute_train_loss(o, v, cfg, C, red=None):
-    """matched-emitter outputs + ve_ratio for JL.jsolve_loss"""
+    """matched-emitter outputs + ve_ratio for JL.intensity_solve_loss"""
     ie = v['ie']
     oo = dict(I=o['I'][ie], L=o['L'][ie], ve_ratio=o['ve_ratio'])
-    return JL.jsolve_loss(oo, v['Ni'], cfg['w_slope'], cfg['slope_bins'], w_ve=cfg['w_ve'], **({'red': red} if red else {}))
+    return JL.intensity_solve_loss(oo, v['Ni'], cfg['w_slope'], cfg['slope_bins'], w_ve=cfg['w_ve'], **({'red': red} if red else {}))
 
 
 # config keys of the previous design: accepted only with the final value (docs/DESIGN_HISTORY.md)
@@ -131,7 +131,7 @@ def main(argv=None):
     ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
     if ctx.main:
-        set_title('v1-jsolve', run_tag(cfg['out']))
+        set_title('intensity-solve', run_tag(cfg['out']))
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
@@ -141,7 +141,7 @@ def main(argv=None):
               n_feat=A.unet_combiner.outc.out_channels, **cfg['model'])
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
-        C = JL.JointLearnedNet(**mk).to(dev)
+        C = JL.JointIntensitySolve(**mk).to(dev)
     jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, device=dev)
     from simcode.detector.sigma_scale import load as load_scale
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
@@ -200,7 +200,7 @@ def main(argv=None):
                 crm = np.sqrt(np.mean(cr[k]**2))
                 res[f'pass0_true{lo}-{hi}_bias_over_crlb'] = float(np.mean(d0[k])/crm); res[f'pass0_true{lo}-{hi}_ratio'] = float(np.sqrt(np.mean(d0[k]**2))/crm)
         for k_, v_ in res.items():
-            if k_.startswith(('est', 'pass0')): tb.w.add_scalar('jsolve/' + k_, v_, step)
+            if k_.startswith(('est', 'pass0')): tb.w.add_scalar('intensity_solve/' + k_, v_, step)
         fs = fraction_slope(e, t)
         big = t.sum(1) >= 1000
         fs1k = fraction_slope(e[big], t[big]) if big.sum() > 20 else float('nan')
@@ -262,18 +262,27 @@ def main(argv=None):
             ck.with_suffix('.tmp').replace(ck)
     stream.close()
     if ctx.main:
-        torch.save(C.state_dict(), out/'jsolve.pt')
-        (out/'jsolve.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
+        torch.save(C.state_dict(), out/'intensity_solve.pt')
+        (out/'intensity_solve.json').write_text(json.dumps(dict(meta, steps=cfg['steps']), indent=1))
     ctx.close()
 
 
-def load_jsolve(weights, dev='cuda', bf16=None):
-    """jsolve.pt (+ jsolve.json next to it) -> (A in eval mode, C in eval mode, pass-0 fitter jf, meta)."""
-    M = json.loads((Path(weights).parent/'jsolve.json').read_text())
+def metadata_path(weights):
+    """Locate metadata JSON beside intensity-solve weights (<stem>.json, intensity_solve.json, or legacy jsolve.json)."""
+    p = Path(weights)
+    for cand in (p.with_suffix('.json'), p.parent / 'intensity_solve.json', p.parent / 'jsolve.json'):
+        if cand.exists():
+            return cand
+    return p.parent / 'intensity_solve.json'
+
+
+def load_intensity_solve(weights, dev='cuda', bf16=None):
+    """intensity_solve.pt (+ metadata json next to it) -> (A in eval mode, C in eval mode, pass-0 fitter jf, meta)."""
+    M = json.loads(metadata_path(weights).read_text())
     A, _ = load_base(M['base'], dev)
     mk = dict(M['model'])
     if bf16 is not None: mk['bf16'] = bf16
-    C = JL.JointLearnedNet(**mk).to(dev)
+    C = JL.JointIntensitySolve(**mk).to(dev)
     C.load_state_dict(torch.load(weights, map_location=dev)); C.eval()
     jf = C.make_fitter(M['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, psf_template=M.get('psf_template', 'mean'), device=dev)
     return A, C, jf, M

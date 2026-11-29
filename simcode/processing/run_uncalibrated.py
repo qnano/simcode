@@ -115,11 +115,11 @@ def photon_scale(a):
         return 1.
     from pathlib import Path
     from simcode.detector.infer import metadata_path
-    from simcode.processing.front import PHOT_RATIO, intensity_config
+    from simcode.processing.front import PHOT_RATIO, intensity_config, intensity_weights_path, intensity_meta_path
     int_cfg = getattr(a, 'intensity', '') or getattr(a, 'v1net_int', '')
     if int_cfg:
         alt = intensity_config(config.resolve(int_cfg))
-        meta = Path(alt['jsolve']).with_name('jsolve.json')
+        meta = intensity_meta_path(intensity_weights_path(alt))
         default = 'detected'
     else:
         meta = Path(metadata_path(config.resolve(det), config.resolve(getattr(a, 'detector_meta', '') or getattr(a, 'v1net_meta', ''))))
@@ -182,7 +182,7 @@ def _run_stages(a, movie, log):
     if 'pass1' in stages:
         t0 = time.time()
         if not (a.detector and a.intensity):
-            raise SystemExit('stage pass1 needs --detector and --intensity (DetectorNet weights and JointLearnedNet config)')
+            raise SystemExit('stage pass1 needs --detector and --intensity (DetectorNet weights and JointIntensitySolve config)')
         from simcode.processing.front import WidefieldFront
         p1 = WidefieldFront(a.detector, a.intensity, a.detector_meta or None, rule=a.rule, sigma_scale=a.sigma_scale or None)
         say(f'pass1: per-frame intensities from {a.intensity}: {json.dumps(p1.cfg)}')

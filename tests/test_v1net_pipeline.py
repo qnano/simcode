@@ -77,15 +77,15 @@ def stand_in_maps(A, x):
 def model_folder(d, stage='base'):
     """a detection-network model folder (module doc); stage: the v1net.json stage (anything but 'base' is refused)"""
     from simcode.detector.model import DetectorNet
-    from simcode.intensity_solve.widefield import JointLearnedNet
+    from simcode.intensity_solve.widefield import JointIntensitySolve
     os.makedirs(d, exist_ok=True)
     torch.manual_seed(0)
     torch.save(DetectorNet(**SMALL).state_dict(), f'{d}/v1net.pt')
     json.dump(dict(model=SMALL, stage=stage), open(f'{d}/v1net.json', 'w'))
-    torch.save(JointLearnedNet(**JS).state_dict(), f'{d}/jsolve.pt')
+    torch.save(JointIntensitySolve(**JS).state_dict(), f'{d}/intensity_solve.pt')
     json.dump(dict(model=JS, base=f'{d}/v1net.pt', calib=CALIB, psf_template='mean', p_joint=0.5, photon_label='detected'),
-              open(f'{d}/jsolve.json', 'w'))
-    json.dump(dict(mode='jsolve', base='v1net.pt', jsolve='jsolve.pt', solve='soft', allow_neg_trough=True), open(f'{d}/int.json', 'w'))
+              open(f'{d}/intensity_solve.json', 'w'))
+    json.dump(dict(mode='intensity_solve', base='v1net.pt', intensity_solve='intensity_solve.pt', solve='soft', allow_neg_trough=True), open(f'{d}/int.json', 'w'))
     json.dump(dict(bin='N', edges=[0, 1000, 1e9], sz=[1.0, 1.0]), open(f'{d}/sigma_scale.json', 'w'))
     json.dump(dict(tiny=dict(v1net='v1net.pt', v1net_json='v1net.json', v1net_int='int.json', v1net_sigma_scale='sigma_scale.json', psf=CALIB)),
               open(f'{d}/model.json', 'w'))
@@ -146,7 +146,7 @@ def test_run_end_to_end(monkeypatch):
         T2 = SP.build_table(f'{d}/out', 'est2', kind='solve')[0]; T1 = SP.build_table(f'{d}/out', 'est', kind='solve')[0]
         assert np.allclose(T2['x'], T1['x']) and (T2['p1_index'] == np.arange(len(T2['x']))).all()          # 'pass 2' = the pass-1 solve
         rec = json.load(open(f'{d}/out/run_config.json'))
-        assert rec['status'] == 'done' and rec['settings']['detector'].endswith('v1net.pt') and 'jsolve' in rec['model']['files']
+        assert rec['status'] == 'done' and rec['settings']['detector'].endswith('v1net.pt') and 'intensity_solve' in rec['model']['files']
         tx = np.array([t[:2] for t in truth])
         def err(T):
             m = T['p'] > 0.9; xy = np.stack([T['x'][m], T['y'][m]], 1)

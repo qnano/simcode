@@ -2,7 +2,7 @@
 gradient on the full batch, for the losses of the two trainers:
   * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, DetectorLoss;
     also the BatchNorm running statistics after the step = those of the full batch;
-  * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, slope terms; with and without the excess-variance prior w_ve).
+  * joint intensity solve (train_jlearn): intensity_solve_loss with the Reducer (nll, slope terms; with and without the excess-variance prior w_ve).
 The 2 ranks run on ONE GPU (gloo backend with CUDA tensors; NCCL refuses two ranks on one device), small models / batches: real live
 scenes of the m1809 recipe (live_v3.args.json) and the frozen base_v4 detection network for the intensity trainers.
 Run with CUDA_VISIBLE_DEVICES=<one GPU>; skipped without CUDA or the m1809 files."""
@@ -149,15 +149,15 @@ def _js_worker(rank, tmp):
     from simcode.detector import ddp
     from simcode.intensity_solve import widefield as JL
     ctx, D = _init(rank, tmp)
-    jf = JL.JointLearnedNet.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cuda')
+    jf = JL.JointIntensitySolve.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cuda')
     red = ddp.Reducer()
     res = []
     for lk, ref in zip(JS_CASES, D['cases']):
-        C = JL.JointLearnedNet(input_scale=0.01, input_offset=3., **JS_MODEL).cuda(); C.load_state_dict(ref['sd0']); C.train()
+        C = JL.JointIntensitySolve(input_scale=0.01, input_offset=3., **JS_MODEL).cuda(); C.load_state_dict(ref['sd0']); C.train()
         v = _split_js(D['v'], rank)
         o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'])
         ie = v['ie']
-        loss, _ = JL.jsolve_loss(_js_out(o, ie), v['Ni'], red=red, **lk)
+        loss, _ = JL.intensity_solve_loss(_js_out(o, ie), v['Ni'], red=red, **lk)
         loss.backward()
         ddp.allreduce_grads(C.parameters())
         res.append(dict(loss=float(loss.detach()), n=len(ie), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
@@ -176,16 +176,16 @@ def test_jsolve_gradient_equals_full_batch():
     S = _sim(4, 64)
     sc, = S.scenes(1)
     v = prepare(S, A, sc, 0.5)
-    jf = JL.JointLearnedNet.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cuda')
+    jf = JL.JointIntensitySolve.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cuda')
     cases = []
     for lk in JS_CASES:
         torch.manual_seed(1)
-        C = JL.JointLearnedNet(input_scale=0.01, input_offset=3., **JS_MODEL).cuda()
+        C = JL.JointIntensitySolve(input_scale=0.01, input_offset=3., **JS_MODEL).cuda()
         calibrate_inputs(C, A, S); _perturb(C); C.train()
         sd0 = {k: x.clone() for k, x in C.state_dict().items()}
         o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'])
         ie = v['ie']
-        loss, parts = JL.jsolve_loss(_js_out(o, ie), v['Ni'], **lk)
+        loss, parts = JL.intensity_solve_loss(_js_out(o, ie), v['Ni'], **lk)
         assert 'slope' in parts and (('ve' in parts) == (lk.get('w_ve', 0) > 0)), parts
         loss.backward()
         cases.append(dict(sd0=sd0, loss=float(loss.detach()), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
