@@ -28,11 +28,13 @@ def apply(W):
         SP.CROP = crop
         SP.tile_of.__defaults__ = (crop,) + SP.tile_of.__defaults__[1:]
         SP.in_crop.__defaults__ = SP.in_crop.__defaults__[:-1] + (crop,)
-    if W.get('det_batch'):
+    if W.get('det_batch') or W.get('pattern_frames'):
         import argparse as _ap
         _orig = _ap.ArgumentParser.add_argument
+        _pf_def = json.dumps(W['pattern_frames']) if isinstance(W.get('pattern_frames'), list) else W.get('pattern_frames')
         def _add(self, *a, **k):
-            if a and a[0] == '--det_batch': k['default'] = int(W['det_batch'])
+            if a and a[0] == '--det_batch' and W.get('det_batch'): k['default'] = int(W['det_batch'])
+            if a and a[0] == '--pattern_frames' and _pf_def: k['default'] = str(_pf_def)
             return _orig(self, *a, **k)
         _ap.ArgumentParser.add_argument = _add
     if W.get('model'):

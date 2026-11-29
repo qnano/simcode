@@ -103,6 +103,8 @@ def build_parser():
                     'intensity covariance together with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2); '
                     'solve/brightness_noise_fit.estimate_scale; pattern_est.pt cov_scale, used by every solve); 0 = c only (default)')
     ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
+    ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment in a 6-frame cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
+    ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: estimate per-step piezo phase drift dphi [6,K] with spatial split-half EB shrinkage')
     ap.add_argument('--allow_neg_trough', type=int, default=-1, help='1: allow negative trough frames in pattern estimation (per-angle sum > 0); 0: require all I > 0; -1: auto from v1net_int json')
     ap.add_argument('--v1net_det_pass2', default='', help='json of the pass 2 with a pattern-aware detection network (model.json key '
                     'v1net_det_pass2; a V1Net model with v1net_int mode jsolve): {"v1net": weights (stage p2det), "sigma_scale": its '
@@ -298,7 +300,9 @@ def _run_stages(a, movie, log):
             if allow_neg:
                 say('pattern: allow_neg_trough=True (unbiased per-angle sum > 0 selection)')
             P, info, clean = estimate_pattern(R, movie.shape, nn_min=a.nn_min, min_phot=a.min_phot * a.phot_scale, verbose=say, clean_rows=True,
-                                              phot_scale=a.phot_scale, allow_neg_trough=allow_neg)
+                                              phot_scale=a.phot_scale, allow_neg_trough=allow_neg,
+                                              per_step_drift=bool(a.per_step_drift),
+                                              pattern_frames=(a.pattern_frames or None))
             t_pat = time.time() - t0; t0 = time.time()
             # the dataset's brightness noise c on the same clean emitter-windows (pattern_estimation step 6); every solve of the
             # run (pass 1, pass 2) uses it (solve.pattern_cal)

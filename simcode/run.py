@@ -95,6 +95,8 @@ def build_parser():
     ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to the model photons the '
                     'pattern estimation constants were set in (run_uncalibrated --phot_scale): 0 = auto (1, or '
                     'processing/v1net_front.V1_PHOT_RATIO for detected photon labels); e.g. the measured detected / model photon ratio of a data set')
+    ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment per 6-frame cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
+    ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: enable per-step piezo phase drift dphi [6,K] with spatial EB shrinkage')
     ap.add_argument('--cov_scale_fit', default='model', choices=('model', '0', '1'), help='pattern stage: fit the covariance scale a of the '
                     'network intensity covariance with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2)); model = the model.json '
                     'key pattern_cov_scale (default false: c only, as before)')
@@ -279,6 +281,8 @@ def _stages(a, N, cal, Units, atomic_json):
     if a.crop: common += ['--crop', a.crop]
     if a.phot_scale: common += ['--phot_scale', repr(float(a.phot_scale))]
     if a.cov_scale_fit: common += ['--cov_scale_fit', '1']
+    if getattr(a, 'pattern_frames', ''): common += ['--pattern_frames', str(a.pattern_frames)]
+    if getattr(a, 'per_step_drift', 0): common += ['--per_step_drift', '1']
     if a.chunk_list: common += ['--chunk_list', a.chunk_list]
     if a.nframes: common += ['--nframes', str(a.nframes)]
     # 1-2: pass 1 + pattern (the pattern stage only uses the calibration's prior_off, identical in all pass-1 calibrations)

@@ -486,6 +486,13 @@ class AcquisitionSim:
         rel = rel / rel.mean(1, keepdim=True)
         step0 = torch.randint(0, 2, (nb,), device=dev) * 3       # windows start at a step-0 or step-3 frame
         steps = (step0[:, None] + torch.arange(T, device=dev)[None]) % 6
+        pf_cfg = p.get('pattern_frames')
+        if pf_cfg is not None:
+            slot_of_frame = [0] * 6
+            for a_idx, row in enumerate(pf_cfg):
+                for j_idx, fr_idx in enumerate(row):
+                    slot_of_frame[int(fr_idx)] = 3 * a_idx + j_idx
+            steps = torch.tensor(slot_of_frame, device=dev, dtype=torch.long)[steps]
         gen = self.p_std is not None
         if gen:   # generic pass-2 training draw (_generic), made after all SIMCODE draws (the emitters are the same)
             k, phi, m, rel, steps = self._generic(nb, k, phi, m, rel, steps)

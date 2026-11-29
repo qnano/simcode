@@ -99,3 +99,63 @@ def test_denoise_eps_with_drift():
     out_u, info_u = PE.denoise_eps_with_drift(uncorr, se, drift, kf=kf, smooth=5, verbose=lambda *a: None)
     assert not any(info_u['used'])
     assert np.allclose(out_u, uncorr)
+
+
+def test_interleaved_simflux_pattern_frames():
+    """Verify native SIMFLUX interleaved order pattern_frames=[[0,2,4],[1,3,5]] end-to-end without frame reordering."""
+    pf, aos = PE.parse_pattern_frames('0,2,4;1,3,5')
+    assert pf == [[0, 2, 4], [1, 3, 5]]
+    assert aos.tolist() == [0, 1, 0, 1, 0, 1]
+    pf2, aos2 = PE.parse_pattern_frames([[0, 2, 4], [1, 3, 5]])
+    assert pf2 == pf and aos2.tolist() == aos.tolist()
+
+    # Synthesize interleaved SIMFLUX data (raw frames 0,2,4 = angle 0; 1,3,5 = angle 1) with piezo step drift!
+    rng = np.random.default_rng(7)
+    n = 15000
+    w = rng.integers(0, 12000, size=n)
+    x = rng.uniform(5, 95, size=n); y = rng.uniform(5, 95, size=n)
+    K_true = np.array([[0.0, 1.86], [1.86, 0.0]])  # pitch ~3.38 px
+    psi_true = np.array([0.3, 1.1, 2.4, 3.2, 4.5, 5.3])  # indexed by raw frame % 6!
+    rel_true = np.array([1.05, 0.95, 1.05, 0.95, 1.05, 0.95])
+    rel_true = rel_true / np.exp(np.log(rel_true).mean())
+    m_true = np.array([0.88, 0.92])
+    f = w[:, None] + np.arange(6)[None]; st = f % 6; ang = aos[st]
+    t_norm = (f - 6000.0) / 6000.0
+    cm = np.where(ang == 0, 0.07 * t_norm, -0.05 * np.sin(2 * t_norm))
+    step_slope = np.array([-0.12, 0.10, 0.0, 0.0, 0.12, -0.10])  # [0,2,4] -> [-0.12,0,+0.12]; [1,3,5] -> [+0.10,0,-0.10]
+    dpsi = step_slope[st] * t_norm
+    th = K_true[ang, 0] * x[:, None] + K_true[ang, 1] * y[:, None] - psi_true[st] - cm - dpsi
+    phot = rng.uniform(1200, 3000, size=n)
+    I = (phot[:, None] / 6.0) * rel_true[st] * (1.0 + m_true[ang] * np.cos(th)) + rng.normal(0, 12.0, size=(n, 6))
+    D = dict(w=w, x=x, y=y, x1=x, y1=y, I=I, phot=phot, nn=np.full(n, 10.0), s=np.full(n, 0.05), on=np.ones(n, dtype=bool), clean=np.ones(n, dtype=bool))
+    sel = np.ones(n, dtype=bool)
+    K_est, _ = PE.estimate_k(D, (100, 100), pitch_px=(2.9, 3.9), verbose=lambda *a: None, pattern_frames=pf)
+    assert np.allclose(K_est, K_true, atol=5e-3), f'K mismatch: {K_est} vs {K_true}'
+
+    nk = int((w.max() + 6) // 150) + 2
+    eps = np.zeros((2, nk))
+    for _ in range(2):
+        psi, rel, _ = PE.fit_steps(D, sel, K_est, eps, 150, pattern_frames=pf)
+        eps, _ = PE.fit_eps(D, sel, K_est, psi, rel, m_true, kf=150, n_knots=nk, verbose=lambda *a: None, pattern_frames=pf)
+    psi, rel, _ = PE.fit_steps(D, sel, K_est, eps, 150, pattern_frames=pf)
+    # Check psi recovery modulo 2 pi
+    d_psi = np.angle(np.exp(1j * (psi - psi_true)))
+    assert np.max(np.abs(d_psi)) < 0.03, f'psi err: {d_psi}'
+    assert np.max(np.abs(rel - rel_true)) < 0.03, f'rel err: {rel} vs {rel_true}'
+
+    # Per-step piezo drift with interleaved pattern_frames
+    eps6, sinfo = PE.fit_step_drift(D, sel, K_est, psi, rel, eps, kf=150, blk_frames=2000, shrink=True, verbose=lambda *a: None, pattern_frames=pf)
+    assert eps6.shape == (6, nk)
+    assert sinfo['alpha'][0] > 0.6 and sinfo['alpha'][2] > 0.6  # angle 0 outer steps (0, 4)
+
+    # Downstream common.pattern_frames and solve.pattern.scale_rel must respect angle_of_step
+    P = dict(k=torch.tensor(K_est, dtype=torch.float32), phi=torch.tensor(psi, dtype=torch.float32),
+             m=torch.tensor([m_true[aos[s]] for s in range(6)], dtype=torch.float32),
+             logrel=torch.tensor(np.log(rel), dtype=torch.float32),
+             dphi=torch.tensor(eps6, dtype=torch.float32), knot_frames=150,
+             angle_of_step=aos.tolist(), pattern_frames=pf)
+    pf_out = C.pattern_frames(P, np.arange(6), 0.0, 0.0, dev='cpu')
+    # Frames 0, 2, 4 must carry K_est[0] (~(0, 1.86)); frames 1, 3, 5 must carry K_est[1] (~(1.86, 0))
+    assert float(pf_out[0, 1]) > 1.8 and float(pf_out[2, 1]) > 1.8 and float(pf_out[4, 1]) > 1.8
+    assert float(pf_out[1, 0]) > 1.8 and float(pf_out[3, 0]) > 1.8 and float(pf_out[5, 0]) > 1.8
+    assert abs(float(pf_out[0, 3]) - m_true[0]) < 1e-5 and abs(float(pf_out[1, 3]) - m_true[1]) < 1e-5

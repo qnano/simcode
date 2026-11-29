@@ -66,7 +66,41 @@ def _interp_eps(eps_knots, kf, f):
     return np.stack([eps_knots[c, i0] * (1 - w) + eps_knots[c, i0 + 1] * w for c in range(eps_knots.shape[0])])
 
 
-def select(R, nn_min=3.0, min_phot=300.0, link_r=1.0, allow_neg_trough=False):
+DEFAULT_PATTERN_FRAMES = ((0, 1, 2), (3, 4, 5))
+
+
+def parse_pattern_frames(pf=None):
+    """Parse pattern_frames (e.g. [[0,2,4],[1,3,5]], '0,2,4;1,3,5', JSON string, or None -> default [[0,1,2],[3,4,5]]).
+    Returns (pf_list [[s0,s1,s2],[s3,s4,s5]], angle_of_step np.ndarray[6])."""
+    if pf is None or pf == '':
+        rows = [list(r) for r in DEFAULT_PATTERN_FRAMES]
+    elif isinstance(pf, str):
+        s = pf.strip()
+        if s.startswith('['):
+            import json
+            rows = [[int(v) for v in r] for r in json.loads(s)]
+        else:
+            sep = ';' if ';' in s else '|'
+            rows = [[int(v) for v in part.split(',') if v.strip() != ''] for part in s.split(sep)]
+    else:
+        rows = [[int(v) for v in r] for r in pf]
+    if len(rows) != 2 or any(len(r) != 3 for r in rows) or sorted(v for r in rows for v in r) != [0, 1, 2, 3, 4, 5]:
+        raise ValueError(f'pattern_frames must be 2 orientations x 3 unique frame indices covering 0..5, got {pf!r}')
+    aos = np.zeros(6, dtype=np.int64)
+    for a, r in enumerate(rows):
+        for s in r:
+            aos[s] = a
+    return rows, aos
+
+
+def _eps_common(eps_knots, pf):
+    """Extract [2, nk] per-angle common-mode drift from either [2, nk] or [6, nk] eps_knots using pattern_frames."""
+    if eps_knots.shape[0] == 2:
+        return eps_knots
+    return np.stack([eps_knots[pf[0]].mean(0), eps_knots[pf[1]].mean(0)])
+
+
+def select(R, nn_min=3.0, min_phot=300.0, link_r=1.0, allow_neg_trough=False, pattern_frames=None):
     """clean emitter-windows from pass-1 rows R (all detections, flag out). Returns dict of arrays."""
     ws = R['wstart'].astype(np.int64); x, y = R['x'].astype(np.float64), R['y'].astype(np.float64)
     out = R['out'].astype(bool)
@@ -90,9 +124,10 @@ def select(R, nn_min=3.0, min_phot=300.0, link_r=1.0, allow_neg_trough=False):
     if allow_neg_trough:
         # Unbiased for unconstrained intensities that may fluctuate negative at dark SIM troughs:
         # require each angle's 3-frame sum > 0 instead of truncating individual trough frames > 0.
-        st_ = (ws[io][:, None] + np.arange(T)[None]) % 6
-        a0_pos = np.where(st_ < 3, I, 0.0).sum(1) > 0
-        a1_pos = np.where(st_ >= 3, I, 0.0).sum(1) > 0
+        _, aos = parse_pattern_frames(pattern_frames)
+        ang_ = aos[(ws[io][:, None] + np.arange(T)[None]) % 6]
+        a0_pos = np.where(ang_ == 0, I, 0.0).sum(1) > 0
+        a1_pos = np.where(ang_ == 1, I, 0.0).sum(1) > 0
         pos_ok = a0_pos & a1_pos
     else:
         pos_ok = (I > 0).all(1)
@@ -132,7 +167,8 @@ def _dft_power(q, X, Y, Wt, blk, nblk):
     return (re ** 2 + im ** 2).sum()
 
 
-def estimate_k(D, shape, pitch_px=(1.6, 2.8), block=3000, verbose=print):
+def estimate_k(D, shape, pitch_px=(1.6, 2.8), block=3000, verbose=print, pattern_frames=None):
+    pf, _ = parse_pattern_frames(pattern_frames)
     sel = D['on'] & (D['nn'] >= 2.0)
     x, y, w = D['x'][sel], D['y'][sel], D['w'][sel]
     I = D['I'][sel]; yn = I / I.mean(1, keepdims=True)
@@ -141,7 +177,7 @@ def estimate_k(D, shape, pitch_px=(1.6, 2.8), block=3000, verbose=print):
     qmin, qmax = 2 * math.pi / pitch_px[1], 2 * math.pi / pitch_px[0]
     blk = (w // block).astype(np.int64); nblk = int(blk.max()) + 1
     for a in (0, 1):
-        Wc = np.stack([np.take_along_axis(yn, np.argmax(st == s, 1)[:, None], 1)[:, 0] for s in range(3 * a, 3 * a + 3)], 1)
+        Wc = np.stack([np.take_along_axis(yn, np.argmax(st == s, 1)[:, None], 1)[:, 0] for s in pf[a]], 1)
         Wc = Wc - Wc.mean(0, keepdims=True)
         qx, qy = _render_fft_peak(x, y, Wc, shape[0], shape[1], qmin, qmax)
         dev = 'cuda'
@@ -172,8 +208,9 @@ def estimate_k(D, shape, pitch_px=(1.6, 2.8), block=3000, verbose=print):
 
 
 # ------------------------------------------------------------------------------------ steps 2-4: phases etc.
-def _design(D, sel, K, eps_knots, kf):
-    w = D['w'][sel]; f = w[:, None] + np.arange(T)[None]; st = f % 6; ang = st // 3
+def _design(D, sel, K, eps_knots, kf, pattern_frames=None):
+    _, aos = parse_pattern_frames(pattern_frames)
+    w = D['w'][sel]; f = w[:, None] + np.arange(T)[None]; st = f % 6; ang = aos[st]
     E = _interp_eps(eps_knots, kf, f.astype(np.float64))                  # [2 or 6, n, T]
     if E.shape[0] == 6:
         eps = np.take_along_axis(E, st[None], axis=0)[0]
@@ -183,10 +220,10 @@ def _design(D, sel, K, eps_knots, kf):
     return st, ang, th
 
 
-def fit_steps(D, sel, K, eps_knots, kf, wcap=4000.0):
+def fit_steps(D, sel, K, eps_knots, kf, wcap=4000.0, pattern_frames=None):
     """per-step weighted regression y_s = r_s + U cos th + V sin th -> psi_s, rel_s, amp_s (diluted depth); row weight =
     window photons clipped at wcap."""
-    st, ang, th = _design(D, sel, K, eps_knots, kf)
+    st, ang, th = _design(D, sel, K, eps_knots, kf, pattern_frames=pattern_frames)
     I = D['I'][sel]; yn = I / I.mean(1, keepdims=True)
     wt = np.clip(D['phot'][sel], 0, wcap)[:, None].repeat(T, 1)
     psi = np.zeros(6); rel = np.zeros(6); amp = np.zeros(6)
@@ -205,17 +242,19 @@ def fit_steps(D, sel, K, eps_knots, kf, wcap=4000.0):
     return psi, rel, amp
 
 
-def angle_Z(I, st, psi, rel, a):
+def angle_Z(I, st, psi, rel, a, pattern_frames=None):
     """exact 3-step solve per row for angle a: I_j / rel_j = A + U cos psi_j + V sin psi_j -> A, Z = U + iV."""
-    cols = np.stack([np.argmax(st == s, 1) for s in range(3 * a, 3 * a + 3)], 1)
-    Ic = np.take_along_axis(I, cols, 1) / rel[3 * a:3 * a + 3][None]
-    ps = psi[3 * a:3 * a + 3]
+    pf, _ = parse_pattern_frames(pattern_frames)
+    slots = pf[a]
+    cols = np.stack([np.argmax(st == s, 1) for s in slots], 1)
+    Ic = np.take_along_axis(I, cols, 1) / rel[slots][None]
+    ps = psi[slots]
     M = np.stack([np.ones(3), np.cos(ps), np.sin(ps)], 1)
     coef = np.linalg.solve(M, Ic.T).T
     return coef[:, 0], coef[:, 1] + 1j * coef[:, 2], cols
 
 
-def fit_eps(D, sel, K, psi, rel, m, kf=150, n_knots=None, smooth=3, verbose=print):
+def fit_eps(D, sel, K, psi, rel, m, kf=150, n_knots=None, smooth=3, verbose=print, pattern_frames=None):
     """per-angle eps at 150-frame block centres -> knots (frames j*kf), mean removed. Returns eps_knots [2,K], se."""
     w = D['w'][sel]; f = w[:, None] + np.arange(T)[None]; st = f % 6
     I = D['I'][sel]
@@ -223,7 +262,7 @@ def fit_eps(D, sel, K, psi, rel, m, kf=150, n_knots=None, smooth=3, verbose=prin
     eps_k = np.zeros((2, nk)); se_b = np.zeros((2, nk - 1)); nb_ = np.zeros((2, nk - 1))
     knots = np.arange(nk) * kf; cent = (np.arange(nk - 1) + 0.5) * kf
     for a in (0, 1):
-        A, Z, cols = angle_Z(I, st, psi, rel, a)
+        A, Z, cols = angle_Z(I, st, psi, rel, a, pattern_frames=pattern_frames)
         ft = np.take_along_axis(f, cols, 1).mean(1)
         kn = np.hypot(*K[a])
         u = Z * np.exp(-1j * (K[a, 0] * D['x'][sel] + K[a, 1] * D['y'][sel]))            # ~ A m exp(-i eps)
@@ -261,7 +300,8 @@ def depth_pair_query(D, idx):
     return cKDTree(P).query(np.c_[D['x1'][idx], D['y1'][idx], (D['w'][idx] + 6) * 1e4], distance_upper_bound=1.0, workers=KD_WORKERS)
 
 
-def fit_depth(D, sel, K, psi, rel, eps_knots, kf, verbose=print, pbins=(0, 1000, 2000, 4000, 1e9)):
+def fit_depth(D, sel, K, psi, rel, eps_knots, kf, verbose=print, pbins=(0, 1000, 2000, 4000, 1e9), pattern_frames=None):
+    pf, _ = parse_pattern_frames(pattern_frames)
     """cross-cycle depth per angle on photon-disjoint consecutive windows (w, w + 6) of the same clean emitter."""
     idx = np.nonzero(sel)[0]
     d, j = depth_pair_query(D, idx)
@@ -272,9 +312,9 @@ def fit_depth(D, sel, K, psi, rel, eps_knots, kf, verbose=print, pbins=(0, 1000,
         out = []
         for ii in (i1, i2):
             w = D['w'][ii]; f = w[:, None] + np.arange(T)[None]; st = f % 6
-            A, Z, cols = angle_Z(D['I'][ii], st, psi, rel, a)
+            A, Z, cols = angle_Z(D['I'][ii], st, psi, rel, a, pattern_frames=pf)
             ft = np.take_along_axis(f, cols, 1).mean(1)
-            ek = eps_knots if eps_knots.shape[0] == 2 else np.stack([eps_knots[:3].mean(0), eps_knots[3:].mean(0)])
+            ek = _eps_common(eps_knots, pf)
             e = _interp_eps(ek, kf, ft)[a]
             out.append((A, Z * np.exp(1j * e)))                                      # remove the drift rotation
         (A1, Z1), (A2, Z2) = out
@@ -334,7 +374,7 @@ def _robust_wls(X, y, w, n_irls=4, huber=2.5, pen=None):
     return c
 
 
-def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOOTH, box=None, verbose=print, phot_scale=1.0):
+def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOOTH, box=None, verbose=print, phot_scale=1.0, pattern_frames=None):
     """(2026-11-19) per-orientation intensity map of the pattern: the angle contrast h = (A_0 - A_1) / mean A of the clean
     emitter-windows (A_a = the exact 3-step solve of angle a with the global psi / rel; position-free) as a 2D cubic B-spline
     (simcode/solve/pattern.relmap_design: uniform knots, spacing ~knot_px, relmap_grid) over the box (x0, x1, y0, y1) (movie px;
@@ -360,7 +400,7 @@ def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOO
     Returns (relmap dict for the pattern file, info)."""
     PHB = tuple(b_ * phot_scale for b_ in RELMAP_PHB)
     w0 = D['w'][sel]; f = w0[:, None] + np.arange(T)[None]; st = f % 6
-    A0, _, _ = angle_Z(D['I'][sel], st, psi, rel, 0); A1, _, _ = angle_Z(D['I'][sel], st, psi, rel, 1)
+    A0, _, _ = angle_Z(D['I'][sel], st, psi, rel, 0, pattern_frames=pattern_frames); A1, _, _ = angle_Z(D['I'][sel], st, psi, rel, 1, pattern_frames=pattern_frames)
     Am = 0.5 * (A0 + A1); x, y, ph = D['x'][sel], D['y'][sel], D['phot'][sel]
     ok = (Am > 0) & np.isfinite(A0) & np.isfinite(A1)
     h = np.where(ok, (A0 - A1) / np.where(Am > 0, Am, 1.0), 0.0)
@@ -410,7 +450,7 @@ def estimate_relmap(D, sel, psi, rel, knot_px=RELMAP_KNOT_PX, smooth=RELMAP_SMOO
     return relmap, info
 
 
-def fit_step_drift(D, sel, K, psi, rel, eps_a, kf=150, blk_frames=2000, wcap=4000.0, shrink=True, verbose=print):
+def fit_step_drift(D, sel, K, psi, rel, eps_a, kf=150, blk_frames=2000, wcap=4000.0, shrink=True, verbose=print, pattern_frames=None):
     """Estimate differential per-step phase drift delta_psi_s(t) = psi_s(t) - mean_{s in a} psi_s(t) on coarse blocks,
     orthogonal to common-mode per-angle drift eps_a(t) (for piezo-stage SIMFLUX setups where individual phase steps creep
     or change stroke over time). With shrink=True, uses a spatial Left-vs-Right FOV split-half (independent emitters) to
@@ -420,8 +460,9 @@ def fit_step_drift(D, sel, K, psi, rel, eps_a, kf=150, blk_frames=2000, wcap=400
     w = D['w'][sel]; x = D['x'][sel]; y = D['y'][sel]
     I = D['I'][sel]; yn = I / I.mean(1, keepdims=True)
     wt = np.clip(D['phot'][sel], 0, wcap)
-    f = w[:, None] + np.arange(T)[None]; st = f % 6; ang = st // 3
-    E = _interp_eps(eps_a[:2] if eps_a.shape[0] == 2 else np.stack([eps_a[:3].mean(0), eps_a[3:].mean(0)]), kf, f.astype(np.float64))
+    pf, aos = parse_pattern_frames(pattern_frames)
+    f = w[:, None] + np.arange(T)[None]; st = f % 6; ang = aos[st]
+    E = _interp_eps(_eps_common(eps_a, pf), kf, f.astype(np.float64))
     eps_cm = np.where(ang == 0, E[0], E[1])
     th = K[ang, 0] * x[:, None] + K[ang, 1] * y[:, None] - eps_cm
     fmin, fmax = int(w.min()), int(w.max()) + T
@@ -453,23 +494,23 @@ def fit_step_drift(D, sel, K, psi, rel, eps_a, kf=150, blk_frames=2000, wcap=400
 
     nk = eps_a.shape[1]
     knots = np.arange(nk) * kf
-    base_cm = eps_a[:2] if eps_a.shape[0] == 2 else np.stack([eps_a[:3].mean(0), eps_a[3:].mean(0)])
+    base_cm = _eps_common(eps_a, pf)
     eps6 = np.zeros((6, nk), dtype=np.float64)
     info = dict(blk_frames=int(blk_frames), n_blocks=int(nb), shrink=bool(shrink), alpha=[], sig_rad=[], noise_rad=[], r_lr=[])
     gA = np.isfinite(pa).all(1)
     if gA.sum() < 3:
-        for s in range(6): eps6[s] = base_cm[s // 3]
+        for s in range(6): eps6[s] = base_cm[aos[s]]
         return eps6, info
     gLR = gA & np.isfinite(pL).all(1) & np.isfinite(pR).all(1)
     for a in (0, 1):
-        sl = slice(3 * a, 3 * a + 3)
-        P_ = np.unwrap(pa[gA, sl], axis=0)
+        sl = pf[a]
+        P_ = np.unwrap(pa[gA][:, sl], axis=0)
         P_ = P_ - P_.mean(0, keepdims=True)
         diff = P_ - P_.mean(1, keepdims=True)
         alphas = np.ones(3)
         if shrink and gLR.sum() >= 4:
-            HL = np.unwrap(pL[gLR, sl], axis=0); HL -= HL.mean(0, keepdims=True); dL = HL - HL.mean(1, keepdims=True)
-            HR = np.unwrap(pR[gLR, sl], axis=0); HR -= HR.mean(0, keepdims=True); dR = HR - HR.mean(1, keepdims=True)
+            HL = np.unwrap(pL[gLR][:, sl], axis=0); HL -= HL.mean(0, keepdims=True); dL = HL - HL.mean(1, keepdims=True)
+            HR = np.unwrap(pR[gLR][:, sl], axis=0); HR -= HR.mean(0, keepdims=True); dR = HR - HR.mean(1, keepdims=True)
             for j in range(3):
                 cov_lr = float(np.cov(dL[:, j], dR[:, j])[0, 1])
                 var_sig = max(0.0, cov_lr)
@@ -490,19 +531,20 @@ def fit_step_drift(D, sel, K, psi, rel, eps_a, kf=150, blk_frames=2000, wcap=400
         shrunk = shrunk - shrunk.mean(0, keepdims=True)
         for j in range(3):
             delta_k = np.interp(knots, cent[gA], shrunk[:, j])
-            eps6[3 * a + j] = base_cm[a] + delta_k
+            eps6[sl[j]] = base_cm[a] + delta_k
     verbose(f'  per-step piezo drift ({gA.sum()}/{nb} blks ~{blk_frames}fr): alpha={info["alpha"]} sig_rad={info["sig_rad"]} r_lr={info["r_lr"]}')
     return eps6, info
 
 
-def denoise_eps_with_drift(eps_knots, se_blocks, drift_xy, kf=150, smooth=3, ridge=1e-3, n_folds=5, verbose=print):
+def denoise_eps_with_drift(eps_knots, se_blocks, drift_xy, kf=150, smooth=3, ridge=1e-3, n_folds=5, verbose=print, pattern_frames=None):
     """DME-assisted phase-drift denoiser: decomposes eps_a(t) = f_a(d_x(t), d_y(t)) + r_a(t), where f_a is a ridge-linear
     predictor on sample drift drift_xy [F, 2] (px) validated by contiguous K-fold CV, and smooths only the residual r_a(t)
     with inverse-variance weights. Only activates when out-of-fold CV R^2 > 0.05 (zero risk of hurting uncorrelated movies).
     Returns (eps_out, info dict)."""
     eps_in = np.asarray(eps_knots, dtype=np.float64)
     is6 = eps_in.shape[0] == 6
-    cm = np.stack([eps_in[:3].mean(0), eps_in[3:].mean(0)]) if is6 else eps_in.copy()
+    pf, _ = parse_pattern_frames(pattern_frames)
+    cm = _eps_common(eps_in, pf) if is6 else eps_in.copy()
     nk = cm.shape[1]
     t_fr = np.clip((np.arange(nk) * kf).astype(int), 0, len(drift_xy) - 1)
     d_k = np.asarray(drift_xy, dtype=np.float64)[t_fr]
@@ -555,12 +597,12 @@ def denoise_eps_with_drift(eps_knots, se_blocks, drift_xy, kf=150, smooth=3, rid
     if is6:
         out = eps_in.copy()
         for a in (0, 1):
-            out[3 * a:3 * a + 3] += (cm_out[a] - cm[a])[None, :]
+            out[pf[a]] += (cm_out[a] - cm[a])[None, :]
         return out, info
     return cm_out, info
 
 
-def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0, allow_neg_trough=False, per_step_drift=False, step_blk_frames=2000, drift_xy=None):
+def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0, allow_neg_trough=False, per_step_drift=False, step_blk_frames=2000, drift_xy=None, pattern_frames=None):
     """full estimation from pass-1 rows R (dict of concatenated arrays), steps 1-5 (incl. the per-orientation intensity map
     P['relmap'], estimate_relmap; always on since 2026-11-19). Returns (pattern dict, info) (+ the indices into R of the clean
     emitter-windows with clean_rows).
@@ -569,51 +611,55 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     are multiplied by it. 1 = model photons (detector / emitter models); a V1NetI model gives detected photons (photoelectrons in the
     image), ~0.7 x the model photons at the paper heights (processing/v1net_front.V1_PHOT_RATIO). min_phot is applied as given (the
     caller scales it)."""
-    D = select(R, nn_min=nn_min, min_phot=min_phot, allow_neg_trough=allow_neg_trough)
+    pf, aos = parse_pattern_frames(pattern_frames)
+    D = select(R, nn_min=nn_min, min_phot=min_phot, allow_neg_trough=allow_neg_trough, pattern_frames=pf)
     verbose(f'pattern estimation: {len(D["w"])} localizations, on-through {D["on"].sum()}, clean (nn >= {nn_min}, '
-            f'>= {min_phot:.0f} ph) {D["clean"].sum()}')
-    K, kinfo = estimate_k(D, shape, verbose=verbose)
+            f'>= {min_phot:.0f} ph) {D["clean"].sum()}, pattern_frames={pf}')
+    K, kinfo = estimate_k(D, shape, verbose=verbose, pattern_frames=pf)
     sel = D['clean']
     nk = int((D['w'].max() + T) // kf) + 2
     pb = tuple(b_ * phot_scale for b_ in (0, 1000, 2000, 4000)) + (1e9,)
     eps = np.zeros((2, nk)); m = np.array([0.9, 0.9])
     hist = []
     for it in range(n_iter):
-        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale)
-        eps_new, einfo = fit_eps(D, sel, K, psi, rel, m, kf=kf, n_knots=nk, verbose=verbose)
+        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
+        eps_new, einfo = fit_eps(D, sel, K, psi, rel, m, kf=kf, n_knots=nk, verbose=verbose, pattern_frames=pf)
         eps = eps_new - eps_new.mean(1, keepdims=True)                     # total drift (Z is solved without eps)
-        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale)
-        m, dinfo = fit_depth(D, sel, K, psi, rel, eps, kf, verbose=verbose, pbins=pb)
-        spacing = [float((psi[3 * a + j + 1] - psi[3 * a + j]) % (2 * math.pi)) for a in (0, 1) for j in (0, 1)]
+        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
+        m, dinfo = fit_depth(D, sel, K, psi, rel, eps, kf, verbose=verbose, pbins=pb, pattern_frames=pf)
+        spacing = [float((psi[pf[a][j + 1]] - psi[pf[a][j]]) % (2 * math.pi)) for a in (0, 1) for j in (0, 1)]
         verbose(f' iter {it}: psi {np.round(psi, 3).tolist()} spacing {np.round(spacing, 3).tolist()} rel {np.round(rel, 3).tolist()} '
                 f'amp(diluted) {np.round(amp, 3).tolist()} depth {np.round(m, 3).tolist()}')
         hist.append(dict(psi=psi.tolist(), rel=rel.tolist(), amp=amp.tolist(), m=m.tolist(), spacing=spacing))
     step_drift_info = None
     if per_step_drift:
         eps, step_drift_info = fit_step_drift(D, sel, K, psi, rel, eps, kf=kf, blk_frames=step_blk_frames,
-                                              wcap=4000.0 * phot_scale, shrink=(per_step_drift != 'raw'), verbose=verbose)
-        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale)
-        m, dinfo = fit_depth(D, sel, K, psi, rel, eps[:2] if eps.shape[0] == 2 else np.stack([eps[:3].mean(0), eps[3:].mean(0)]),
-                             kf, verbose=verbose, pbins=pb)
+                                              wcap=4000.0 * phot_scale, shrink=(per_step_drift != 'raw'), verbose=verbose,
+                                              pattern_frames=pf)
+        psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
+        m, dinfo = fit_depth(D, sel, K, psi, rel, _eps_common(eps, pf), kf, verbose=verbose, pbins=pb, pattern_frames=pf)
     dme_drift_info = None
     if drift_xy is not None:
-        eps, dme_drift_info = denoise_eps_with_drift(eps, einfo['se'], drift_xy, kf=kf, verbose=verbose)
+        eps, dme_drift_info = denoise_eps_with_drift(eps, einfo['se'], drift_xy, kf=kf, verbose=verbose, pattern_frames=pf)
     # depth vs isolation (crowding-dilution diagnostic)
     nn_diag = {}
     for nnm in (2.0, 3.0, 4.0, 5.0):
         s_ = D['on'] & (D['nn'] >= nnm) & (D['phot'] >= min_phot)
-        mm, _ = fit_depth(D, s_, K, psi, rel, eps, kf, verbose=lambda *a: None, pbins=pb)
+        mm, _ = fit_depth(D, s_, K, psi, rel, eps, kf, verbose=lambda *a: None, pbins=pb, pattern_frames=pf)
         nn_diag[str(nnm)] = mm.tolist()
     verbose(f'  depth vs nn_min: {nn_diag}')
+    m_step = np.array([m[aos[s]] for s in range(6)], dtype=np.float32)
     P = dict(k=torch.tensor(K, dtype=torch.float32), phi=torch.tensor(psi, dtype=torch.float32),
-             m=torch.tensor(np.repeat(m, 3), dtype=torch.float32), logrel=torch.tensor(np.log(rel), dtype=torch.float32),
+             m=torch.tensor(m_step, dtype=torch.float32), logrel=torch.tensor(np.log(rel), dtype=torch.float32),
              dphi=torch.tensor(eps, dtype=torch.float32), knot_frames=kf,
+             angle_of_step=aos.tolist(), pattern_frames=pf,
              note='estimated from pass-1 pattern-free localizations (simcode/processing/pattern_estimation.py)')
     info = dict(k=kinfo, hist=hist, depth=dinfo, depth_vs_nn=nn_diag, eps_se=einfo['se'].tolist(), eps_n=einfo['n'].tolist(),
                 n_clean=int(sel.sum()), n_on=int(D['on'].sum()), n=int(len(D['w'])), min_phot=float(min_phot), phot_scale=float(phot_scale),
+                pattern_frames=pf,
                 **({'step_drift': step_drift_info} if step_drift_info is not None else {}),
                 **({'dme_drift': dme_drift_info} if dme_drift_info is not None else {}))
-    P['relmap'], info['relmap'] = estimate_relmap(D, sel, psi, rel, verbose=verbose, phot_scale=phot_scale)
+    P['relmap'], info['relmap'] = estimate_relmap(D, sel, psi, rel, verbose=verbose, phot_scale=phot_scale, pattern_frames=pf)
     if clean_rows: return P, info, np.nonzero(R['out'].astype(bool))[0][sel]
     return P, info
 
