@@ -151,10 +151,15 @@ def _read(cfg, params=None):
     return [(u, src)]
 
 
-def load_all(cfg, params=None):
+def load_all(cfg, params=None, overrides=None):
     """every acquisition config of cfg (a Python file with a list `configs`, a list of configs, or any single form),
-    each validated and with the defaults filled in; params: the arguments of a Python file's configs(...) function"""
-    L = [_resolve(u, src) for u, src in _read(cfg, params)]
+    each validated and with the defaults filled in; params: the arguments of a Python file's configs(...) function;
+    overrides: {section: {key: value}} merged into every config before it is resolved and validated (command-line --set)"""
+    raw = _read(cfg, params)
+    for u, _ in raw:
+        for sec, kv in (overrides or {}).items():
+            u.setdefault(sec, {}).update(kv)
+    L = [_resolve(u, src) for u, src in raw]
     names = [c['name'] for c in L]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup: raise ValueError(f'config: acquisition names must be unique, repeated: {dup}')

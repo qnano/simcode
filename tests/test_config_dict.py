@@ -138,6 +138,8 @@ def test_python_loader_and_schema():
         assert AC.load(g)['psf']['iters'] == 5 and ConfigDict.load(g).psf.iters == 5 and AC.load(g)['_file'] == g
         h = os.path.join(d, 'named.py'); open(h, 'w').write("configs = dict(x=dict(movie='m.tif', out='o'), y=dict(movie='n.tif', out='p'))\n")
         assert [c['name'] for c in AC.load_all(h)] == ['x', 'y']
+        R = AC.load_all(h, overrides={'psf': {'iters': 7}})              # --set style overrides, merged before validation
+        assert [c['psf']['iters'] for c in R] == [7, 7] and AC.load_all(h)[0]['psf']['iters'] == AC.DEFAULTS['psf']['iters']
         for bad in ('x = 1\n', 'config = 3\n', 'configs = []\n', 'configs = [1]\n'):
             open(g, 'w').write(bad); raises((ValueError, TypeError), load_python, g)
         open(g, 'w').write("c = dict(name='x', movie='m', out='o')\nconfigs = [c, c]\n"); raises(ValueError, AC.load_all, g)   # same name twice

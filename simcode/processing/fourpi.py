@@ -303,12 +303,12 @@ def main(argv=None):
     a = p.parse_args(argv)
     from simcode.util.proctitle import set_title; set_title('4pi-process')
     from simcode.pipeline import acquisition_config as AC
-    L = AC.load_all(a.config, {k: v for k, v in (('work', a.work), ('data', a.data)) if v is not None})
+    sets = dict((kv.split('=', 1)[0], json.loads(kv.split('=', 1)[1])) for kv in a.set)
+    L = AC.load_all(a.config, {k: v for k, v in (('work', a.work), ('data', a.data)) if v is not None},
+                    overrides={'fourpi': sets} if sets else None)        # --set before validation (required keys can be given)
     if a.only: L = [c for c in L if c['name'] == a.only]
     if len(L) != 1: raise SystemExit(f'{a.config}: {len(L)} acquisitions; give --only <name>')
     c = L[0]
-    for kv in a.set:
-        k, v = kv.split('=', 1); c['fourpi'][k] = json.loads(v)
     if a.nframes is not None: c['fourpi']['nframes'] = a.nframes
     S = setup_of(c)
     files = a.files or S.files(c)
