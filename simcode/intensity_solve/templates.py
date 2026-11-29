@@ -12,15 +12,14 @@ The patch intensity network of this module (PatchIntNet) was removed (docs/DESIG
 import torch
 
 PP = 21          # patch size (px)
-RENDER = 41      # the simulator's PSF render support (sim6 'detected' labels: psf_sum on 41 x 41)
-T = 6
+RENDER = 41      # the simulator's PSF render support ('detected' labels: psf_sum on 41 x 41)
 
 
 # ------------------------------------------------------------------------------------------------ A's maps
 @torch.no_grad()
 def a_maps(A, frames):
-    """frozen V1Net A on frames [B, 6, H, W] -> (out [B, 1, 11, H, W] = A(frames) exactly, head [B, 11, H, W] (activated, unit scale),
-    feat [B, 256, H, W] (combiner output = the input of A's head)). A must be in eval mode."""
+    """frozen DetectorNet A on frames [B, T, H, W] -> (out [B, 1, 11, H, W] = A(frames) exactly, head [B, 11, H, W] (activated, unit scale),
+    feat [B, F, H, W] (combiner output = the input of A's head)). A must be in eval mode."""
     b, f, h, w = frames.shape
     x = A.prepare_input(frames).reshape(b*f, 1, h, w)
     shf = A.unet_shared(x)
@@ -28,31 +27,31 @@ def a_maps(A, frames):
     raw = A.head(feat)
     act = A.apply_output_scaling(raw)                       # activations x output_scale
     out = A.to_global_coords(act)
-    nh = 1 + 2*A.gmm_params                                 # the 11 p / mu / sigma channels (a bg_frames > 1 A: bg mu = window sum, sigma 0)
+    nh = 1 + 2*A.gmm_params
     head = (act[:, :, :nh]/A.output_scale[None, None, :nh, None, None])[:, 0]
     return out, head, feat
 
 
 def a_rows(out, p_min=0.3, rule=None, model=None):
-    """A's detections (simcode.v1net.infer.window_rows: the pipeline's default rule) -> dict b, x, y, z, bg (window sum), N, p, sx, sy, sz."""
-    from .infer import window_rows
+    """A's detections (simcode.detector.infer.window_rows) -> dict b, x, y, z, bg (window sum), N, p, sx, sy, sz."""
+    from simcode.detector.infer import window_rows
     return window_rows(out.detach().float(), p_min=p_min, rule=rule, model=model)
 
 
 def calibrated_rows(out, model, p_min, calibration):
     if calibration is None:
         return a_rows(out, p_min, model=model)
-    from simcode.processing.v1net_front import V1_CAND_PMIN
-    from .sigma_scale import apply
-    rows = apply(calibration, a_rows(out, min(p_min, V1_CAND_PMIN), model=model))
+    from simcode.processing.front import DET_CAND_PMIN
+    from simcode.detector.sigma_scale import apply
+    rows = apply(calibration, a_rows(out, min(p_min, DET_CAND_PMIN), model=model))
     keep = rows['p'] >= p_min
     return {k: v[keep] if v is not None else None for k, v in rows.items()}
 
 
 def match_rows(r, lab, dxy=1., dz=0.5):
-    """Hungarian match of detection rows r (a_rows) to the labels (Sim6.labels) per scene, sqrt((d_xy / 1 px)^2 + (d_z / 0.5 um)^2) <= 1,
-    exactly the rule of tb.match -> (ie, ig) index arrays (numpy) into the rows / labels."""
-    from .tb import match_positions
+    """Hungarian match of detection rows r (a_rows) to labels per scene, sqrt((d_xy / 1 px)^2 + (d_z / 0.5 um)^2) <= 1,
+    -> (ie, ig) index arrays (numpy) into the rows / labels."""
+    from simcode.detector.tb import match_positions
     xyz = torch.stack([r[k] for k in 'xyz'], 1).detach().float().cpu().numpy()
     return match_positions(xyz, r['b'].cpu().numpy(), lab, dxy, dz)
 
@@ -120,8 +119,9 @@ def forward_subst(L, e):
 
 
 def nll_full(Ig, I, L):
-    """full-covariance Gaussian NLL of the per-frame intensities (constant term -6 log sqrt(sum(Ig+) / 6 + 30))."""
+    """full-covariance Gaussian NLL of the per-frame intensities (constant term -T log sqrt(sum(Ig+) / T + 30))."""
+    T = Ig.shape[1]
     z = forward_subst(L, Ig - I)
     nll = (0.5*(z**2).sum(1) + torch.log(L.diagonal(dim1=1, dim2=2).abs().clamp(min=1e-6)).sum(1)
-           - torch.log((Ig.clamp(min=0).sum(1)/6 + 30).sqrt())*6)
+           - torch.log((Ig.clamp(min=0).sum(1)/T + 30).sqrt())*T)
     return nll, z

@@ -26,9 +26,7 @@ import torch
 import torch.nn.functional as F
 
 from .model import build_targets
-from .sim6 import Sim6
-
-W = 6
+from .sim import SimWindow
 
 
 def load_args(args):
@@ -46,9 +44,7 @@ def is_fourpi(args):
         return False
 
 
-class Sim4Pi6:
-    T = W
-
+class Sim4Pi:
     def __init__(self, args_json, seed, batch=16, size=64, halo=0, device='cuda', label_min=150., photon_label='detected', **_):
         from simcode.simulate.multichannel import MultiChannelAcquisitionSim
         from simcode.psf import fourpi_state
@@ -70,8 +66,13 @@ class Sim4Pi6:
         pa1 = fourpi_state(a['psf_angle1'], a.get('work')) if a.get('psf_angle1') else None      # excitation-angle dependent PSF
         self.sim = MultiChannelAcquisitionSim(fourpi_state(a['psf'], a.get('work')), H=side, W=side, seed=self.seed, dev=device,
                                               work=a['work'], psf_state_angle1=pa1, **sim)
+        self.T = int(getattr(self.sim, 'T', 6))
         self.smp = {k: (tuple(v) if isinstance(v, list) else v) for k, v in a.get('sample', {}).items()}
-        self.n_planes = W*(4 if self.input == 'stacked' else 1)
+        self.n_planes = self.T * (4 if self.input == 'stacked' else 1)
+
+    def window_frames(self, scene):
+        """Return the window input planes [B, n_planes, H, W] (float32)."""
+        return scene['frames'].float()
 
     # ------------------------------------------------------------------ scenes
     def _reseed(self, s):
@@ -100,7 +101,7 @@ class Sim4Pi6:
         """each absolute update owns its stream (resumable from a saved step), as Sim6.training_scenes; mix must be 1 (one wide
         preset: every scene draws all variations)"""
         if mix != 1:
-            raise ValueError('Sim4Pi6: mix_presets 1 (the wide preset draws every variation per scene)')
+            raise ValueError('Sim4Pi: mix_presets 1 (the wide preset draws every variation per scene)')
         for step in range(start, start + n):
             self._reseed(self.seed + 0x517cc1b7 + step*0x9e3779b1)
             yield self.batch_scene()
@@ -132,7 +133,7 @@ class Sim4Pi6:
         keep = (xr >= h) & (xr < side - h) & (yr >= h) & (yr < side - h) & (n >= self.min_phot) & (onf >= self.min_on)
         fov = g['b'][keep].long()
         xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
-        bgr = scene['bg'].reshape(scene['bg'].shape[0], W, -1, side, side).sum(2)          # registered sum per frame [B, 6, H, W]
+        bgr = scene['bg'].reshape(scene['bg'].shape[0], self.T, -1, side, side).sum(2)          # registered sum per frame [B, T, H, W]
         out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=Ni[keep], onf=onf[keep],
                    bg=bgr.sum(1)[fov, yi, xi], bgi=bgr[fov, :, yi, xi], gi=torch.nonzero(keep)[:, 0].float())
         out['rn2'] = torch.full_like(out['N'], 4*(self.smp.get('rn', 1.14)**2 + self.smp.get('offerr', 0.2)**2))
@@ -140,7 +141,7 @@ class Sim4Pi6:
             out['N_model'] = g['Nt'][keep].sum(1)
         return out
 
-    pad = staticmethod(Sim6.pad)
+    pad = staticmethod(SimWindow.pad)
 
     def supervised_grid(self, tensor):
         h = self.halo
@@ -223,10 +224,10 @@ class Sim4Pi6:
 
 
 def scene_source(args_json, seed, batch, **kw):
-    """the scene source of a live args json: Sim4Pi6 for a 4Pi json (scene 'fourpi'), else the widefield Sim6"""
+    """the scene source of a live args json: Sim4Pi for a 4Pi json (scene 'fourpi'), else widefield SimWindow"""
     if is_fourpi(args_json):
-        return Sim4Pi6(args_json, seed, batch, **kw)
-    return Sim6(args_json, seed, batch, **kw)
+        return Sim4Pi(args_json, seed, batch, **kw)
+    return SimWindow(args_json, seed, batch, **kw)
 
 
 # per-angle (photoselected) 4Pi PSF of NPC Cell07, model Ct (analysis/fourpi_psf_angle, RESULT 2026-11-27): to be used ONLY with delta 2.85 deg

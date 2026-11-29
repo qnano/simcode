@@ -1,10 +1,10 @@
-"""simcode.v1net.sigma_scale (per-photon-bin sigma factors of a V1NetI model) and the photon scale of the pattern estimation (2026-11-25)."""
+"""simcode.detector.sigma_scale (per-photon-bin sigma factors of a DetectorNetI model) and the photon scale of the pattern estimation (2026-11-25)."""
 import numpy as np
 import torch
 
 
 def test_apply_bins():
-    from simcode.v1net import sigma_scale as SS
+    from simcode.detector import sigma_scale as SS
     S = dict(bin='N', edges=[0, 200, 1000, 1e9], sz=[2.0, 1.5, 1.2])
     d = dict(N=torch.tensor([50., 200., 999., 5000.]), sz=torch.ones(4), sx=torch.ones(4), sNi=torch.ones(4, 6))
     o = SS.apply(S, d)
@@ -16,10 +16,10 @@ def test_apply_bins():
 
 def test_run_uncalibrated_phot_scale_default():
     from simcode.processing import run_uncalibrated as RU
-    from simcode.processing.v1net_front import V1_PHOT_RATIO
+    from simcode.processing.front import PHOT_RATIO
     a = RU.build_parser().parse_args(['--movie', 'x', '--calib', 'x', '--out', 'x'])
-    assert a.min_phot == 300.0 and a.phot_scale == 0.0           # 0 = auto: 1 for the detector / emitter models, V1_PHOT_RATIO for --v1net
-    assert 0.5 < V1_PHOT_RATIO < 1.0
+    assert a.min_phot == 300.0 and a.phot_scale == 0.0           # 0 = auto: 1 for the detector / emitter models, PHOT_RATIO for --v1net
+    assert 0.5 < PHOT_RATIO < 1.0
 
 
 def test_fit_steps_weight_cap():

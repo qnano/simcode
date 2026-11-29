@@ -22,14 +22,14 @@ from test_fourpi_joint import _lut, _scene, DELTA
 
 
 def _field(lut, **kw):
-    from simcode.v1net.joint_fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import JointFourPi
     J = JointFourPi(solve='field', **kw).cuda(); J.lut = lut
     return J
 
 
 def _dense_reference(J, g, Vf, bt, mu1f, frames):
     """explicit dense field-wide weighted LS (float64) with the solve's weights Vf, background bt and model mu1f (sandwich)"""
-    from simcode.v1net.joint_fourpi import paint
+    from simcode.intensity_solve.fourpi import paint
     B, T, C, H, W = frames.shape
     n, kd, U, P = g['n'], g['kd'], g['U'], J.P
     cols = torch.zeros(B, U, T, C, H, W, dtype=torch.float64, device='cuda')
@@ -55,7 +55,7 @@ def _dense_reference(J, g, Vf, bt, mu1f, frames):
 def test_dense_reference(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net.joint_fourpi import gather_patches
+    from simcode.intensity_solve.fourpi import gather_patches
     frames, mu, b0, det, own, gt = _scene(lut, nw=2, sep=1.6, noise=True, seed=21, H=40)
     J = _field(lut)
     with torch.no_grad():
@@ -85,7 +85,7 @@ def test_dense_reference(work4pi):
 def test_exact_pair(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net.joint_fourpi import project
+    from simcode.intensity_solve.fourpi import project
     frames, mu, b0, det, own, gt = _scene(lut, nw=4, sep=1.6)
     J = _field(lut)
     with torch.no_grad():
@@ -120,7 +120,7 @@ def test_noise_zscores(work4pi):
 def test_solve_truth(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.solve.fourpi import FourPiSolve
+    from simcode.position_solve.fourpi import FourPiSolve
     frames, mu, b0, det, own, gt = _scene(lut, nw=20, sep=3.0, seed=5)
     J = _field(lut)
     with torch.no_grad():
@@ -142,7 +142,7 @@ def test_solve_truth(work4pi):
 def test_gradients(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net.joint_fourpi import fourpi_jsolve_loss
+    from simcode.intensity_solve.fourpi import fourpi_jsolve_loss
     frames, mu, b0, det, own, gt = _scene(lut, nw=30, sep=2.0, noise=True, seed=7)
     J = _field(lut)
     o = J(frames, b0, det)
@@ -163,7 +163,7 @@ def test_gradients(work4pi):
 def test_shared_and_angle(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net.joint_fourpi import project
+    from simcode.intensity_solve.fourpi import project
     frames, mu, b0, det, own, gt = _scene(lut, nw=3, sep=2.0)
     J = _field(lut, w_frames='shared')
     with torch.no_grad():
@@ -182,11 +182,11 @@ def test_shared_and_angle(work4pi):
 def test_local_equivalence(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net.joint_fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import JointFourPi
     frames, mu, b0, det, own, gt = _scene(lut, nw=40, sep=30.0, seed=13, H=64)        # second emitter 30 px away: no overlaps
     k = (det['ctr'] >= 8).all(-1).all(-1) & (det['ctr'] < 56).all(-1).all(-1)
     det = {kk: v[k] for kk, v in det.items()}; own = own[k]
-    from simcode.v1net.joint_fourpi import paint
+    from simcode.intensity_solve.fourpi import paint
     frames = torch.full_like(frames, 2.0) + paint(frames.shape, det['b'], det['ctr'], own, 'cuda')
     Jl = JointFourPi(solve='local', n_irls0=3).cuda(); Jl.lut = lut
     Jf = _field(lut)

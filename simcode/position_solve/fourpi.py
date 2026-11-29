@@ -37,15 +37,45 @@ self.luts_angle (optional, per-frame windows only): one LUT per SIM angle (an ex
 import math
 import torch
 from simcode.simulate.fourpi_patches import DELTA_A, K_PAT
-from simcode.emitter.fourpi import window, WINDOWS_TC
 from simcode.psf import fourpi_component
+
+WINDOWS_TC = (('mf', 0.003), ('gauss', 1.0))
+WINDOWS_K = (('mf', 0.003), ('cr', 0.003), ('ci', 0.003), ('flat', 0.0))
+WINDOWS_PLAIN = WINDOWS_K + (('dx', 0.003), ('dy', 0.003), ('dz', 0.003))
+
+
+def window(kind, par, inc, ex, ey, coh=None, grad=None):
+    """Canonical read-out window ('mf', 'inc', 'gauss', 'flat', 'cr', 'ci', 'dx', 'dy', 'dz')."""
+    if kind in ('dx', 'dy', 'dz'):
+        return grad['xyz'.index(kind[1])] / (inc + par)
+    if kind in ('cr', 'ci'):
+        return coh[0 if kind == 'cr' else 1] / (inc + par)
+    if kind == 'mf':
+        u = inc / (inc + par)
+        return u / (u * inc).sum((-1, -2), keepdim=True) * inc.sum((-1, -2), keepdim=True)
+    if kind == 'inc':
+        return inc / (inc * inc).sum((-1, -2), keepdim=True) * inc.sum((-1, -2), keepdim=True)
+    if kind == 'flat':
+        return torch.ones_like(inc)
+    if kind == 'gauss':
+        return torch.exp(-(ex ** 2 + ey ** 2) / (2 * par ** 2))
+    raise ValueError(kind)
+
 
 ANG = (0, 0, 0, 1, 1, 1)
 
 
-def psi_from_eps(eps):
-    """sim convention -> per-frame pattern phases [n,6]: psi_t = 2 pi s / 3 + eps_a"""
-    return torch.stack([2 * math.pi * s / 3 + eps[:, a] for a in range(2) for s in range(3)], 1)
+def psi_from_eps(eps, pattern_frames=None):
+    """Sim convention -> per-frame pattern phases [n, T]: psi_t = 2 pi s / S_a + eps_a."""
+    if pattern_frames is None:
+        return torch.stack([2 * math.pi * s / 3 + eps[:, a] for a in range(2) for s in range(3)], 1)
+    T = sum(len(row) for row in pattern_frames)
+    out = [None] * T
+    for a, row in enumerate(pattern_frames):
+        S_a = len(row)
+        for j, frame_idx in enumerate(row):
+            out[int(frame_idx)] = 2 * math.pi * j / S_a + eps[:, a]
+    return torch.stack(out, 1)
 
 
 class FourPiSolve:

@@ -1,4 +1,4 @@
-"""Scene prefetch of the v1net trainers (simcode.v1net.prefetch, config prefetch_workers):
+"""Scene prefetch of the v1net trainers (simcode.detector.prefetch, config prefetch_workers):
   * the prefetched training stream = the in-process stream, bit for bit: the batches themselves (train6 base, mixed presets, pass-2
     illumination scenes with the random pattern perturbation, the illumination scenes of the pattern-aware detection network (stage
     p2det, illum_mix default / 'emitter'), a rank-1 seed; train_jlearn; the plain trainer's sequential
@@ -24,7 +24,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_v1net_ddp_run as T
 
-from simcode.v1net import prefetch as PF
+from simcode.detector import prefetch as PF
 
 def cuda(f):
     for m in reversed(T.pytestmark):
@@ -86,7 +86,7 @@ def test_prefetch_order_and_error():
 SCRIPT = textwrap.dedent('''
     import os, sys, time, torch
     sys.path.insert(0, {tests!r})
-    from simcode.v1net import prefetch as PF
+    from simcode.detector import prefetch as PF
     import test_v1net_prefetch as M
     def main(mode):
         s = PF.Stream({{'prefetch_workers': 2}}, M._src_count, 0, 1000000, None)
@@ -159,7 +159,7 @@ STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2
 @cuda
 @pytest.mark.parametrize('case', list(STREAMS6))
 def test_stream_train6(case):
-    from simcode.v1net import train6 as M
+    from simcode.detector import train as M
     cfg = dict(_cfg('train6'), **STREAMS6[case])
     S = M.make_sim(cfg, cfg['seed'], cfg['batch'])
     start, stop = 3, 8
@@ -169,8 +169,8 @@ def test_stream_train6(case):
 
 @cuda
 def test_stream_jlearn():
-    from simcode.v1net import train_jlearn as M
-    from simcode.v1net.infer import load_base
+    from simcode.intensity_solve import train as M
+    from simcode.detector.infer import load_base
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True      # the trainer's settings
     cfg = _cfg('train_jlearn')
     A, _ = load_base(cfg['base'], 'cuda')
@@ -183,7 +183,7 @@ def test_stream_jlearn():
 @cuda
 def test_stream_plain():
     from simcode.simulate.live import Live, packet
-    from simcode.v1net import train as M
+    from simcode.detector import train as M
     cfg = _cfg('train')
     seed, start, stop = cfg['seed'], 4, 8
     live = Live(cfg['live'], seed, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
@@ -208,7 +208,7 @@ def _run(trainer, out, steps, workers, ddp):
     shim.write_text(DET_SHIM)
     head = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node', '2'] if ddp else [sys.executable]
     env = dict(T._env(T.ROOT), CUBLAS_WORKSPACE_CONFIG=':4096:8')
-    r = subprocess.run(head + [str(shim), f'simcode.v1net.{trainer}', '--config', str(cj)], cwd=out.parent, env=env,
+    r = subprocess.run(head + [str(shim), f'simcode.detector.{trainer}', '--config', str(cj)], cwd=out.parent, env=env,
                        capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-6000:]
     return [json.loads(l) for l in (out/'train.log').read_text().splitlines()]

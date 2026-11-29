@@ -92,21 +92,16 @@ DEFAULTS = {
                          d_um=0.27, z_range=[-0.6, 0.6], z_range_sym=[0.03, 0.8], k_dev=3.0, max_crlb=0.15, zlim=[-0.5, 0.5],
                          zlim_sym=[0.0, 0.75], flips=['none', 'lr', 'ud', 'both'], r1=2.0, k_sigma=4.0, kfold=5),
     'optics': dict(pixel_um=0.10833, NA=1.49, wavelength_um=0.70, n_imm=1.518, n_med=1.33, tirf_depth_um=0.082),
-    'pattern': dict(pattern_frames=[[0, 1, 2], [3, 4, 5]], cache=None, pitch_px=[1.6, 2.8], intensity_map=1),
+    'pattern': dict(pattern_frames=[[0, 1, 2], [3, 4, 5]], pitch_px=[1.6, 2.8]),
     'hints': dict(photons_window=None, density_per_um2=None, bg_photons_px=None),
     'spots': dict(maxframe=None, sum=6, thr=3.5, roi=11, track_roi=11, isolation_px=7.0, link_px=0.8,
                   chi2_max=3.6, snr_min=8.0, sigma_range=[0.75, 1.35], tracks_from='all'),
-    'psf': dict(file=None, init=['zero', 'f0.1', 'f0.2', 'f0.3', 'a0.1', 'beads'], astig_init_waves=0.05, nsamples=32000, iters=600, zmax_um=0.2, blur='line', photosel=3, lut=False, heldout=True,
-                readnoise_e=1.9, offset_adu=None, camera_maps=None, readnoise_extra_e=0.0, init_blur=True, init_select='refit', init_select_nsamples=8000, lut_sub=4, lut_inner=1, heldout_nsamples=6000, spread_k=3, spread_nsamples=8000, init_nsamples=8000,
+    'psf': dict(file=None, init=['zero', 'f0.1', 'f0.2', 'f0.3', 'a0.1', 'beads'], astig_init_waves=0.05, nsamples=32000, iters=600, zmax_um=0.2, blur='line', photosel=3, heldout=True,
+                readnoise_e=1.9, offset_adu=None, camera_maps=None, readnoise_extra_e=0.0, init_blur=True, init_select='refit', init_select_nsamples=8000, heldout_nsamples=6000, spread_k=3, spread_nsamples=8000, init_nsamples=8000,
                 pixel_integration='exact'),
-    'train': dict(model=None, quick=False, quick_steps=30, heldout=None,
-                  joint_detector=dict(on=False, lr=None, weight=1.),
-                  deterministic=False, all_labels=False, nnw=None, grad_steps=[], export_scenes=None,
-                  photon_scale=1., bright_tail=True, bgr=None, derive_scaling=False, dxy_range=None, readout=None, shared_frame_encoder=False, frame_ch=None, unet_ch=None, frame_unet_ch=None,
-                  continue_stages=False, steps=dict(detector=40000, emitter=18000, detector_pass2=40000, detector_pass2_mix=40000, detector_pass2_cont=40000, emitter_pass2=24000,
-                             emitter_pass2_long=50000, emitter_pass2_final=50000),
-                  init=dict(detector=None, emitter=None), extra=dict(detector='', emitter='', pass2='', detector_pass2='', emitter_pass2=''),
-                  gates=dict(sigma_zcal=[0.9, 1.15], rms_ratio_max=1.05), template_model='m1809'),
+    'train': dict(model=None, quick=False, quick_steps=30, deterministic=False,
+                  photon_scale=1., bright_tail=True, bgr=None,
+                  gates=dict(sigma_zcal=[0.9, 1.15], rms_ratio_max=1.05)),
     'process': dict(model=None, calib=None, crop=None, chunk=6000, nframes=0, chunk_list='', det_batch=64,
                     cycle_aligned_only=False, extra=[]),
     'gpus': [0],
@@ -209,29 +204,14 @@ def slot_of_frame(c):
 
 
 def validate(c):
-    joint = c['train']['joint_detector']
-    if not isinstance(joint, dict) or not isinstance(joint['on'], bool):
-        raise ValueError('train.joint_detector.on must be true or false')
-    for key in ('lr', 'weight'):
-        value = joint[key]
-        if key == 'lr' and value is None: continue
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            raise ValueError(f'train.joint_detector.{key} must be finite and nonnegative')
     P = c['pattern']; PF = P['pattern_frames']
-    if not (isinstance(PF, (list, tuple)) and len(PF) == 2 and all(isinstance(r, (list, tuple)) and len(r) == 3 for r in PF)):
-        raise ValueError(f'pattern.pattern_frames {PF!r}: the networks are trained for 2 orientations x 3 phase steps, '
-                         'so 2 rows of 3 frame indices are needed, e.g. [[0, 1, 2], [3, 4, 5]]')
-    if sorted(int(j) for r in PF for j in r) != list(range(6)):
-        raise ValueError(f'pattern.pattern_frames {PF!r} must use each of the frames 0-5 of a cycle once')
+    if not (isinstance(PF, (list, tuple)) and len(PF) >= 1 and all(isinstance(r, (list, tuple)) and len(r) >= 3 for r in PF)):
+        raise ValueError(f'pattern.pattern_frames {PF!r}: expected >=1 rows of >=3 frame indices, e.g. [[0, 1, 2], [3, 4, 5]]')
+    flat = [int(j) for r in PF for j in r]
+    if sorted(flat) != list(range(len(flat))):
+        raise ValueError(f'pattern.pattern_frames {PF!r} must use each of the frames 0..{len(flat) - 1} of a cycle once')
     if not (0 < P['pitch_px'][0] < P['pitch_px'][1]):
         raise ValueError('pattern.pitch_px must be [lo, hi] with 0 < lo < hi')
-    if not (isinstance(P['intensity_map'], int) and not isinstance(P['intensity_map'], bool) and P['intensity_map'] in (0, 1)):
-        raise ValueError('pattern.intensity_map (deprecated): 1 (the default; the intensity map is always estimated) or 0 (ignored)')
-    if P['intensity_map'] == 0:
-        import warnings
-        warnings.warn('pattern.intensity_map 0 is deprecated and ignored: the pattern stage always estimates the per-orientation '
-                      'intensity map (2026-11-19)', stacklevel=2)
-        P['intensity_map'] = 1
     if c['camera']['type'] not in ('scmos', 'emccd'):
         raise ValueError('camera.type: scmos | emccd')
     if c['psf']['blur'] not in ('none', 'line', 'cov') or c['psf']['photosel'] not in (0, 3):
@@ -243,8 +223,7 @@ def validate(c):
     if c['psf']['pixel_integration'] not in ('box', 'exact'): raise ValueError("psf.pixel_integration: exact (default) | box (deprecated)")
     if c['psf']['pixel_integration'] == 'box':
         import warnings
-        warnings.warn("psf.pixel_integration 'box' is deprecated (2026-11-19; default 'exact'): accepted to reproduce older PSF fits",
-                      stacklevel=2)
+        warnings.warn("psf.pixel_integration 'box' is deprecated (default 'exact')", stacklevel=2)
     for k_ in ('nsamples', 'heldout_nsamples', 'init_nsamples', 'spread_nsamples', 'init_select_nsamples'):
         v = c['psf'][k_]
         if not (v is None and k_ in ('init_nsamples', 'spread_nsamples')) and (not isinstance(v, int) or isinstance(v, bool) or v <= 0):
@@ -252,21 +231,13 @@ def validate(c):
     k = c['psf']['spread_k']
     if not isinstance(k, int) or isinstance(k, bool) or k < 0 or k == 1:
         raise ValueError(f'psf.spread_k: 0 (no sampling-spread diagnostic) or the number of sample draws >= 2, not {k!r}')
-    if c['psf']['lut']:
-        import warnings
-        warnings.warn('psf.lut is deprecated and ignored: the spline-table PSF fit was removed, the psf stage runs the direct '
-                      'vectorial fit (the default, lut: false)', stacklevel=2)
     if c['channels'] is not None:
         from simcode.channels.layout import ChannelLayout
-        ChannelLayout.from_config(c)                     # field checks (crop, mirror, equal crop sizes, names)
+        ChannelLayout.from_config(c)
     r = c['registration']
     if r['mode'] not in ('insitu', 'file', 'none'): raise ValueError('registration.mode: insitu | file | none')
     if r['mode'] == 'file' and not r['map']: raise ValueError('registration.mode file needs registration.map')
     if r['astig'] not in ('auto', 'on', 'off', True, False): raise ValueError('registration.astig: auto | on | off')
-
-
-def needs_reorder(c):
-    return slot_of_frame(c) != list(range(6))
 
 
 def sigma_px(c):

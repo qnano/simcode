@@ -29,9 +29,9 @@ KW = dict(unet_shared_features=[8, 16], unet_combiner_features=[8, 16, 32], unet
 
 def test_forward_matches_original():
     Orig, _ = _orig()
-    from simcode.v1net import V1Net
+    from simcode.detector import DetectorNet
     torch.manual_seed(0)
-    mine = V1Net(window=3, **KW).eval()
+    mine = DetectorNet(window=3, **KW).eval()
     # the original with the intensity branch present but unused: num_intensities = window, 1 combiner window -> one output frame
     orig = Orig(num_intensities=3, enable3D=True, xyz_scale=[1, 1, 1], unet_intensity_features=[8, 16], output_intensity_features=4,
                 ie_input_features=2, unet_batch_norm=True, **{k: v for k, v in KW.items() if k not in ('unet_intensity_features',)}).eval()
@@ -68,7 +68,7 @@ def test_forward_matches_original():
 
 def test_loss_matches_original():
     _, OrigLoss = _orig()
-    from simcode.v1net import V1NetLoss, build_targets
+    from simcode.detector import DetectorLoss, build_targets
     torch.manual_seed(1)
     b, s, h, w = 3, 5, 12, 12
     names = ['x', 'y', 'z', 'bg', 'N']
@@ -77,7 +77,7 @@ def test_loss_matches_original():
     xyz = torch.rand(b, s, 3)*torch.tensor([w, h, 1.])
     bg = torch.rand(b, s)*50
     ph = torch.rand(b, s)*2000 + 100
-    loss_mine = V1NetLoss(names, count_loss_weight=0.01)(feat.clone(), build_targets(active, xyz, bg, ph))
+    loss_mine = DetectorLoss(names, count_loss_weight=0.01)(feat.clone(), build_targets(active, xyz, bg, ph))
     # original: spots [active, intensity, x, y, z, t_start, t_end, bg], intensities [B, F, S, 1]
     spots = torch.zeros(b, 1, s, 8)
     spots[..., 0] = active[:, None]

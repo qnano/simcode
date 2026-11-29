@@ -15,7 +15,7 @@ def test_record_detects_replaced_readout(tmp_path):
     cfg = tmp_path/'alt.json'
     cfg.write_text(json.dumps(dict(mode='jsolve', base=str(base), jsolve=str(c))))
     def record():
-        files = run.v1_files(dict(v1net=str(base), v1net_meta='', v1net_int=str(cfg)))
+        files = run.model_files(dict(detector=str(base), detector_meta='', intensity=str(cfg)))
         return model_record('test', {}, files)['files']
     first = record()
     assert first['jsolve']['sha256'] == hashlib.sha256(c.read_bytes()).hexdigest()
@@ -24,7 +24,7 @@ def test_record_detects_replaced_readout(tmp_path):
 
 
 def test_existing_relative_weight_keeps_its_meaning(tmp_path, monkeypatch):
-    from simcode.processing.v1net_alt_front import alt_config
+    from simcode.processing.front import intensity_config
     bundle = tmp_path / 'bundle'
     bundle.mkdir()
     cfg = bundle / 'alt.json'
@@ -32,6 +32,6 @@ def test_existing_relative_weight_keeps_its_meaning(tmp_path, monkeypatch):
     for parent in (tmp_path, bundle):
         (parent / 'c.pt').write_bytes(parent.name.encode())
     monkeypatch.chdir(tmp_path)
-    assert alt_config(cfg)['jsolve'] == str(tmp_path / 'c.pt')
+    assert intensity_config(cfg)['jsolve'] == str(tmp_path / 'c.pt')
     (tmp_path / 'c.pt').unlink()
-    assert alt_config(cfg)['jsolve'] == str(bundle / 'c.pt')
+    assert intensity_config(cfg)['jsolve'] == str(bundle / 'c.pt')

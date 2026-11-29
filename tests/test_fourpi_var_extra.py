@@ -39,7 +39,7 @@ def test_fourpi_var_extra_frame_symmetry(solve_mode):
     and permute Y identically (up to float32 machine precision)."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.v1net.joint_fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import JointFourPi
     frames, _, b0, det, _, _ = _scene(lut, nw=2, sep=1.8, noise=True, seed=31, H=40)
     J = JointFourPi(solve=solve_mode, weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
@@ -66,7 +66,7 @@ def test_fourpi_var_extra_init_and_roundtrip():
     """At init, ve_ratio ~= softplus(-3)^2 ~= 0.0024 (starts near plain Poisson WLS); kwargs round-trips cleanly."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.v1net.joint_fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import JointFourPi
     frames, _, b0, det, _, _ = _scene(lut, nw=1, sep=2.5, noise=True, seed=19, H=40)
     J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda().eval()
@@ -87,7 +87,7 @@ def test_fourpi_var_extra_exact_windows_wsum_and_dense_ref():
     lut = _get_lut()
     from test_fourpi_joint import _scene
     from test_fourpi_field import _dense_reference
-    from simcode.v1net.joint_fourpi import JointFourPi, project
+    from simcode.intensity_solve.fourpi import JointFourPi, project
     frames, _, b0, det, own, _ = _scene(lut, nw=2, sep=1.6, noise=False, seed=23, H=40)
     torch.manual_seed(17)
     J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
@@ -124,7 +124,7 @@ def test_fourpi_var_extra_chunks_and_gradients():
     """Chunked forward_field matches single-batch; fourpi_jsolve_loss with w_ve has finite non-zero gradients."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.v1net.joint_fourpi import JointFourPi, fourpi_jsolve_loss, collapse_monitors
+    from simcode.intensity_solve.fourpi import JointFourPi, fourpi_jsolve_loss, collapse_monitors
     frames, _, b0, det, own, _ = _scene(lut, nw=3, sep=1.8, noise=True, seed=29, H=40)
     J = JointFourPi(solve='field', weight_mode='var_extra', w_frames='shared',
                     learn_bg=False, huber_tau=3.5, bf16=False).cuda()
@@ -159,7 +159,7 @@ def test_fourpi_var_extra_border_detection():
     """Detections near the crop border (where valid==0 pixels exist in the patch) must keep V > 0 and finite a_head/Lb."""
     lut = _get_lut()
     from test_fourpi_joint import _scene
-    from simcode.v1net.joint_fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import JointFourPi
     frames, _, b0, det, _, _ = _scene(lut, nw=1, sep=2.0, noise=True, seed=41, H=40)
     # Move first detection right onto the border (ctr = 1 -> patch extends outside [0, H))
     det = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in det.items()}

@@ -55,13 +55,14 @@ import numpy as np
 from simcode.setups.base import Setup
 
 DEFAULTS = dict(frame_dt_s=5.575e-3, xlim=[55, 305], patch=15, window=6, pattern=True, delta_deg=None, z_period_um=0.257, sb=0.2,
-                sig_scale=[1.0, 1.0, 1.0], learned=True, refine=0, refine_keep_best=False, zstarts=[-0.5, 0.0, 0.5],
-                unwrap_r_px=0.0, unwrap_tol=0.12, unwrap_kmax=2, learned_cs=True,
-                file_field=-1, det_batch=20, zstack=None, bead_align=None, psf=None, lut_psf='',
-                pattern_ref=None, detector=None, emitter=None, files=None, nframes=0,
+                sig_scale=[1.0, 1.0, 1.0], zstarts=[-0.5, 0.0, 0.5],
+                unwrap_r_px=0.0, unwrap_tol=0.12, unwrap_kmax=2,
+                file_field=-1, det_batch=20, zstack=None, bead_align=None, psf=None,
+                pattern_ref=None, detector=None, intensity_solve=None, joint_solve=None, detection_network=None,
+                sigma_scale=None, p_nb=0.3, joint_batch=4,
+                files=None, nframes=0,
                 chunk=600, p_min=0.5, tile=12.0, tblk=50, dnll=9.21, chi2_max=2.5, coh=1.0, iters=15, batch=1500,
                 min_photons=300.0, regions='', nphi=60000, tag='', claim=0, redo=0, order='fwd', min_free_gb=10.0,
-                front='v10', joint_solve=None, detection_network=None, sigma_scale=None, p_nb=0.3, joint_batch=4,
                 pattern_depth='median')
 
 
@@ -90,12 +91,10 @@ class FourPiSetup(Setup):
         if not c.get('channels') or len(c['channels']) != 4:
             raise ValueError('setup fourpi: four channels (the interference channels) are required in channels')
         if f['delta_deg'] is None: raise ValueError('setup fourpi: fourpi.delta_deg is required')
-        if f.get('front', 'v10') not in ('v10', 'joint'): raise ValueError("setup fourpi: fourpi.front 'v10' or 'joint'")
-        if f.get('front', 'v10') == 'joint':
-            if not f.get('joint_solve'): raise ValueError("setup fourpi: fourpi.front 'joint' needs fourpi.joint_solve (jsolve4pi.pt)")
-        elif not f['emitter']: raise ValueError('setup fourpi: fourpi.emitter (the emitter-network checkpoint) is required')
-        if f['window'] != 6 or not f['pattern']:
-            raise ValueError('setup fourpi: 6-frame windows (2 angles x 3 steps) with the SIM pattern (plain 4Pi: setup fourpi_plain)')
+        if not (f.get('intensity_solve') or f.get('joint_solve')):
+            raise ValueError('setup fourpi: fourpi.intensity_solve (or fourpi.joint_solve) is required')
+        if f['window'] < 1 or not f['pattern']:
+            raise ValueError('setup fourpi: fourpi.window >= 1 with SIM pattern required (plain 4Pi: setup fourpi_plain)')
 
     def stages(self, c):
         return ['registration', 'process', 'report']
@@ -229,7 +228,7 @@ class FourPiPlainSetup(FourPiSetup):
     name = 'fourpi_plain'
 
     def defaults(self):
-        return dict(fourpi=dict(DEFAULTS, window=1, pattern=False, delta_deg=0.0, emitter=None, det_batch=120, tblk=200),
+        return dict(fourpi=dict(DEFAULTS, window=1, pattern=False, delta_deg=0.0, det_batch=120, tblk=200),
                     fourpi_train=dict(TRAIN_DEFAULTS))
 
     def cell_spec(self, c):
@@ -257,14 +256,15 @@ class FourPiPlainSetup(FourPiSetup):
             raise ValueError('setup fourpi_plain: four channels (the interference channels) are required in channels')
         if f['pattern']: raise ValueError('setup fourpi_plain: no SIM pattern (fourpi.pattern false; 4Pi-SIMFLUX: setup fourpi)')
         if f['window'] < 1: raise ValueError('setup fourpi_plain: fourpi.window >= 1')
-        for k in ('psf', 'detector', 'emitter'):
-            if not f[k]: raise ValueError(f'setup fourpi_plain: fourpi.{k} is required')
+        if not f.get('psf'): raise ValueError('setup fourpi_plain: fourpi.psf is required')
+        if not (f.get('intensity_solve') or f.get('joint_solve')):
+            raise ValueError('setup fourpi_plain: fourpi.intensity_solve (or fourpi.joint_solve) is required')
 
     def delta(self, c):
         return (0.0,)
 
-    def solve_kw(self, c, net):
-        zm = net.prior.zmax
+    def solve_kw(self, c, net=None):
+        zm = float(c.get('fourpi_train', {}).get('zmax', 0.6))
         return dict(k=None, delta=(0.0,), ang=(0,) * c['fourpi']['window'], zr=(-zm, zm))
 
 

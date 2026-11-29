@@ -1,10 +1,10 @@
 from types import SimpleNamespace
 import torch
-from simcode.v1net.sim6 import Sim6
+from simcode.detector.sim import SimWindow
 
 
 def test_resumed_training_replays_the_next_scene_and_consumer_draw():
-    sim = Sim6.__new__(Sim6)
+    sim = SimWindow.__new__(SimWindow)
     sim.seed, sim.batch = 4, 2
     sim.live = SimpleNamespace(source=SimpleNamespace(batch=lambda n: torch.rand(n)))
     def run(start, n):
@@ -15,7 +15,7 @@ def test_resumed_training_replays_the_next_scene_and_consumer_draw():
 
 
 def test_validation_stream_restores_outside_rng():
-    sim = Sim6.__new__(Sim6)
+    sim = SimWindow.__new__(SimWindow)
     sim.seed, sim.batch = 17, 2
     sim.live = SimpleNamespace(source=SimpleNamespace(batch=lambda n: torch.rand(n)))
     before = torch.get_rng_state().clone()
@@ -25,15 +25,15 @@ def test_validation_stream_restores_outside_rng():
 
 
 def test_input_statistics_use_a_separate_scene(monkeypatch):
-    from simcode.v1net import train_jlearn
-    sim = Sim6.__new__(Sim6)
-    sim.seed, sim.batch, sim.mid = 17, 1, 1
+    from simcode.intensity_solve import train as intensity_train
+    sim = SimWindow.__new__(SimWindow)
+    sim.seed, sim.batch, sim.mid, sim.T = 17, 1, 1, 6
     sim.live = SimpleNamespace(source=SimpleNamespace(batch=lambda n: {'frames': torch.rand(n, 18, 4, 4)}))
-    monkeypatch.setattr(train_jlearn.PI, 'a_maps', lambda A, frames: (None, frames, frames + 1))
+    monkeypatch.setattr(intensity_train.PI, 'a_maps', lambda A, frames: (None, frames, frames + 1))
     calibration = []
     readout = SimpleNamespace(set_input_stats=lambda head, feat: calibration.append(head.clone()))
     for count in (1, 3):
         val = list(sim.scenes(count, seed=24))[0]['frames'][:, 6:12]
-        train_jlearn.calibrate_inputs(readout, None, sim)
+        intensity_train.calibrate_inputs(readout, None, sim)
         assert not torch.equal(calibration[-1], val)
     assert torch.equal(*calibration)

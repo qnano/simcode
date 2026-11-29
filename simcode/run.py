@@ -107,46 +107,44 @@ def resolve(ap, argv):
         N = config.model_set(a.model)
     except (KeyError, ValueError, OSError) as e:
         ap.error(str(e))
-    a.v1net = N.get('v1net', ''); a.v1net_meta = N.get('v1net_json', '')
-    a.v1net_rule = json.dumps(N['v1net_rule']) if isinstance(N.get('v1net_rule'), dict) else N.get('v1net_rule', '')
-    a.v1net_sigma_scale = N.get('v1net_sigma_scale', '')
-    a.v1net_int = N.get('v1net_int', '')
+    a.detector = N.get('detector') or N.get('v1net', '')
+    a.detector_meta = N.get('detector_json') or N.get('v1net_json', '')
+    raw_rule = N.get('rule') if 'rule' in N else N.get('v1net_rule', '')
+    a.rule = json.dumps(raw_rule) if isinstance(raw_rule, dict) else raw_rule
+    a.sigma_scale = N.get('sigma_scale') or N.get('v1net_sigma_scale', '')
+    a.intensity = N.get('intensity') or N.get('v1net_int', '')
     a.cov_scale_fit = int(bool(N.get('pattern_cov_scale', False))) if a.cov_scale_fit == 'model' else int(a.cov_scale_fit)
-    if not a.v1net or not a.v1net_int:
-        ap.error(f'model {N["name"]!r} has no detection network and read-out (model.json keys "v1net", "v1net_int"); the first design\'s '
-                 'detector / emitter models (keys detector, emitter, ...) and the earlier V1Net models were removed (docs/DESIGN_HISTORY.md)')
-    gone = [k for k in ('v1net_pass2', 'v1net_pass2_json', 'v1net_det_pass2') if N.get(k)]
-    if gone:
-        ap.error(f'model {N["name"]!r} names {gone}: the pass-2 networks were removed (docs/DESIGN_HISTORY.md); delete these keys')
+    if not a.detector or not a.intensity:
+        ap.error(f'model {N["name"]!r} needs detector weights and intensity config (model.json keys "detector"/"intensity" or legacy "v1net"/"v1net_int")')
     a.cal_pass2 = N.get('cal_sim_pass2', '')
     return a, N, N.get('cal_sim') or ''
 
 
 def settings_of(a, cal):
-    """the fully resolved settings of a run (run_config.json 'settings'): every argument after the defaults, files as absolute paths"""
+    """Fully resolved settings of a run (run_config.json 'settings')."""
     r = config.resolve
     return dict(dataset=a.dataset, movie=os.path.abspath(os.path.expanduser(a.movie)), calib=r(a.calib), out=os.path.abspath(a.out), model=getattr(a, 'model_name', a.model),
-                cal=r(cal), cal_pass2=r(a.cal_pass2), v1net=r(a.v1net), v1net_meta=r(a.v1net_meta),
-                v1net_sigma_scale=r(getattr(a, 'v1net_sigma_scale', '')), v1net_int=r(getattr(a, 'v1net_int', '')),
+                cal=r(cal), cal_pass2=r(a.cal_pass2), detector=r(a.detector), detector_meta=r(a.detector_meta),
+                sigma_scale=r(getattr(a, 'sigma_scale', '')), intensity=r(getattr(a, 'intensity', '')),
+                pattern_frames=getattr(a, 'pattern_frames', ''), per_step_drift=int(getattr(a, 'per_step_drift', 0)),
                 cov_scale_fit=a.cov_scale_fit, crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
 
 
 def fixed_values():
-    """what a run does that is not an option (run_config.json 'fixed'), read from the code so that an in-memory override shows"""
+    """Fixed settings recorded in run_config.json."""
     from simcode.processing import run_uncalibrated as RU, pattern_estimation as PE
     from simcode.processing.common import CAND_PMIN
     from simcode import table as SP
-    from simcode.solve import solve as SV
     d = vars(RU.build_parser().parse_args(['--movie', 'x', '--calib', 'x', '--out', 'x']))
-    return dict(stages='pass 1, pattern estimation (+ brightness noise), pattern solve of the pass-1 rows, pass 2 (pattern-aware) + solve, tables', pass2=True,
-                window_frames=6, window_step=3, cand_pmin=CAND_PMIN, p_good=SP.P_GOOD,
-                solve_c='estimated per run with the pattern (pattern_estimation.estimate_brightness_noise; pattern_est.pt cmult; run_config pattern.brightness_noise)',
-                intensity_map='estimated by the pattern stage, used by every solve (pattern_estimation.estimate_relmap; pattern_est.pt relmap)',
-                kinetic_model=f'posterior average of the non-kinetic and kinetic fits for every row, BIC penalty {SV.KIN_PENALTY:.3f} = 2 ln 6 (solve.model_average)',
+    return dict(stages='pass1 (detector + intensity_solve), pattern (+ brightness noise), position_solve, tables',
+                cand_pmin=CAND_PMIN, p_good=SP.P_GOOD,
+                solve_c='estimated per run with the pattern (pattern_estimation.estimate_brightness_noise; pattern_est.pt cmult)',
+                intensity_map='estimated by the pattern stage, used by every solve (pattern_estimation.estimate_relmap)',
+                kinetic_model='posterior average of non-kinetic and kinetic fits, BIC penalty 2 ln T (position_solve.widefield.model_average)',
                 brightness_noise_rows=PE.BN_NMAX,
-                code_path='fast solve', compile=RU.COMPILE,
-                margin=d['margin'], nn_min=d['nn_min'], min_phot=d['min_phot'], v1net_batch=d['v1net_batch'],
+                compile=RU.COMPILE,
+                margin=d['margin'], nn_min=d['nn_min'], min_phot=d['min_phot'], batch=d['batch'],
                 solve_batch=d['solve_batch'], pattern_pitch_search_px=list(PE.estimate_k.__defaults__[0]),
                 crop_default='the whole frame (square sensors)',
                 tables={k: f'{v} (tag {SP.TABLES[k][0]}, {SP.TABLES[k][1]})' for k, v in SP.TABLE_DOC.items()}, default_table=SP.DEFAULT_TABLE,
@@ -160,12 +158,8 @@ def _from_config(path, rest):
     REC = RC.load(path)
     if not REC.get('settings'): raise SystemExit(f'--config {path}: no settings in this record (status {REC.get("status")!r})')
     M = REC.get('model') or {}
-    if M.get('name') and M.get('definition') and M['name'] not in config.model_sets():        # e.g. the model of an automatic-pipeline dataset
-        config.model_sets()[M['name']] = {k: v for k, v in M['definition'].items() if k not in ('name', 'folder') + config.REMOVED_KEYS}
-    if (REC.get('settings') or {}).get('cal_kind') == 'real':
-        print(f'simcode.run --config: WARNING {path} was made with the real-data sigma calibrations (cal_kind real, removed '
-              '2026-11-17); this run uses the simulation-fitted ones (cal_sim), so its sigma columns (and the sigma selection) differ',
-              file=sys.stderr, flush=True)
+    if M.get('name') and M.get('definition') and M['name'] not in config.model_sets():
+        config.model_sets()[M['name']] = {k: v for k, v in M['definition'].items() if k not in ('name', 'folder')}
     W = REC.get('overrides')
     if W and not os.environ.get('AUTO_WRAP'):
         from simcode.pipeline import run_with_overrides
@@ -174,17 +168,19 @@ def _from_config(path, rest):
     return RC.rerun_argv(REC) + rest, REC, W
 
 
-def v1_files(settings):
-    """Metadata, weights and template calibrations opened indirectly by V1 fronts."""
+def model_files(settings):
+    """Metadata, weights and template calibrations opened indirectly by WidefieldFront."""
     from pathlib import Path
-    from simcode.v1net.infer import metadata_path
-    from simcode.processing.v1net_alt_front import alt_config, read_paths
+    from simcode.detector.infer import metadata_path
+    from simcode.processing.front import intensity_config, read_paths
     files = {}
-    if settings.get('v1net'):
-        files['v1net_meta'] = metadata_path(settings['v1net'], settings.get('v1net_meta'))
-    if settings.get('v1net_int'):
-        alt = alt_config(settings['v1net_int'])
-        files.update(base=alt['base'], base_meta=str(Path(alt['base']).with_name('v1net.json')))
+    det = settings.get('detector') or settings.get('v1net')
+    if det:
+        files['detector_meta'] = metadata_path(det, settings.get('detector_meta') or settings.get('v1net_meta'))
+    int_cfg = settings.get('intensity') or settings.get('v1net_int')
+    if int_cfg:
+        alt = intensity_config(int_cfg)
+        files.update(base=alt['base'], base_meta=metadata_path(alt['base']))
         files['jsolve'] = alt['jsolve']
         meta = Path(alt['jsolve']).with_name('jsolve.json')
         files['jsolve_meta'] = str(meta)
@@ -203,21 +199,18 @@ def main(argv=None):
         argv, REC, W0 = _from_config(c.config, rest); W = W or W0
     a, N, cal = resolve(ap, argv)
     if a.intensity_map == 0:
-        print('simcode.run: WARNING --intensity_map 0 is deprecated and ignored: the pattern stage always estimates the '
-              'per-orientation intensity map (2026-11-19)', file=sys.stderr, flush=True)
+        print('simcode.run: WARNING --intensity_map 0 is deprecated and ignored', file=sys.stderr, flush=True)
     a.model_name = N['name']
-    from simcode.util.proctitle import set_title; set_title('run')     # recognizable name in nvidia-smi / ps
+    from simcode.util.proctitle import set_title; set_title('run')
     from simcode.io.work import Units, atomic_json
     os.makedirs(a.out, exist_ok=True)
-    # ---- the run record (run_config.json): written now with status 'running', completed at the end
-    os.makedirs(a.out, exist_ok=True)
-    if a.v1net and not cal:      # the default solve calibration of a detection-network model, written to the run directory (recorded with the run)
-        from simcode.v1net.infer import DEFAULT_CAL
-        cal = os.path.abspath(os.path.join(a.out, 'cal_v1net.json')); atomic_json(cal, DEFAULT_CAL, indent=1)
+    if a.detector and not cal:
+        from simcode.detector.infer import DEFAULT_CAL
+        cal = os.path.abspath(os.path.join(a.out, 'cal_detector.json')); atomic_json(cal, DEFAULT_CAL, indent=1)
     S = settings_of(a, cal); FX = fixed_values()
-    files = dict(cal=S['cal'], cal_pass2=S['cal_pass2'], v1net=S['v1net'], v1net_sigma_scale=S['v1net_sigma_scale'],
-                 v1net_int=S['v1net_int'])
-    files.update(v1_files(S))
+    files = dict(cal=S['cal'], cal_pass2=S['cal_pass2'], detector=S['detector'], sigma_scale=S['sigma_scale'],
+                 intensity=S['intensity'])
+    files.update(model_files(S))
     rerun_of = None
     if REC is not None:
         warn = RC.verify(REC, fixed=FX)
@@ -225,7 +218,8 @@ def main(argv=None):
         cf = c.config if os.path.isfile(c.config) else os.path.join(c.config, RC.NAME)
         rerun_of = dict(config=os.path.abspath(cf), sha256=RC.sha256(cf), status_of_source=REC.get('status'), arguments_after_config=rest, differences=warn)
     RC.log_command(a.out, 'simcode.run', argv0)
-    RC.start(a.out, S, FX, RC.model_record(N['name'], N, files), RC.calib_record(a.calib), RC.movie_record(a.movie, a.nframes, a.chunk, a.chunk_list),
+    RC.start(a.out, S, FX, RC.model_record(N['name'], N, files), RC.calib_record(a.calib),
+             RC.movie_record(a.movie, a.nframes, a.chunk, a.chunk_list, pattern_frames=a.pattern_frames or None),
              overrides=W, rerun_of=rerun_of, argv=argv0)
     try:
         ST = _stages(a, N, cal, Units, atomic_json)
@@ -241,10 +235,10 @@ def _stages(a, N, cal, Units, atomic_json):
     t00 = time.time(); ST = {}
     common = ['--movie', a.movie, '--calib', a.calib, '--out', a.out, '--chunk', str(a.chunk), '--redo', str(a.redo),
               '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--cal', cal]
-    if a.v1net:
-        common += ['--v1net', a.v1net] + (['--v1net_meta', a.v1net_meta] if a.v1net_meta else []) + (['--v1net_rule', a.v1net_rule] if getattr(a, 'v1net_rule', '') else [])
-        common += ['--cal_pass2', a.cal_pass2 or cal] + (['--v1net_sigma_scale', a.v1net_sigma_scale] if getattr(a, 'v1net_sigma_scale', '') else []) \
-            + (['--v1net_int', a.v1net_int] if getattr(a, 'v1net_int', '') else [])
+    if a.detector:
+        common += ['--detector', a.detector] + (['--detector_meta', a.detector_meta] if a.detector_meta else []) + (['--rule', a.rule] if getattr(a, 'rule', '') else [])
+        common += ['--cal_pass2', a.cal_pass2 or cal] + (['--sigma_scale', a.sigma_scale] if getattr(a, 'sigma_scale', '') else []) \
+            + (['--intensity', a.intensity] if getattr(a, 'intensity', '') else [])
     if a.crop: common += ['--crop', a.crop]
     if a.phot_scale: common += ['--phot_scale', repr(float(a.phot_scale))]
     if a.cov_scale_fit: common += ['--cov_scale_fit', '1']

@@ -16,7 +16,7 @@ import math, os, sys
 import numpy as np, torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from simcode.solve import pattern as C
+from simcode.position_solve import pattern as C
 
 DEV = 'cuda' if torch.cuda.is_available() else 'cpu'
 T = 6
@@ -124,38 +124,24 @@ def _rows(n=400, seed=1):
 
 
 def test_solve_relg():
-    from simcode.solve import solve as SV, solve_fast as MF
+    from simcode.position_solve import widefield as SV
     o, PW, b = _rows()
     cal = SV.solve_cal(dict(prior_off=[0.0, 0.0], box=0.5, mix_T=1.0), 0.05)
     rm = lin_map(0.25, -0.1, 0.05, box=(10.0, 50.0, 10.0, 50.0))
     g = C.relmap_factors(rm, o['x'], o['y'])
     ptr = C.scale_rel(PW[b], g); bi = torch.arange(len(b), device=DEV)
-    for fn in (SV.solve_emitters, lambda *a: MF.solve_emitters_fast(*a, compile='off')):
-        a = fn(dict(o, relg=g), PW, b, cal)
-        r = fn(o, ptr, bi, cal)
-        n0 = fn(o, PW, b, cal)
-        for k in ('r', 's_cal', 'q'):
-            assert torch.allclose(a[k], r[k], atol=1e-6, rtol=1e-6), k
-        assert not torch.allclose(a['q'], n0['q']), 'the map has no effect'
+    a = SV.solve_emitters(dict(o, relg=g), PW, b, cal, compile='off')
+    r = SV.solve_emitters(o, ptr, bi, cal, compile='off')
+    n0 = SV.solve_emitters(o, PW, b, cal, compile='off')
+    for k in ('r', 's_cal', 'q'):
+        assert torch.allclose(a[k], r[k], atol=1e-6, rtol=1e-6), k
+    assert not torch.allclose(a['q'], n0['q']), 'the map has no effect'
 
 
 def test_config():
     from simcode.pipeline import acquisition_config as AC
-    import warnings
-    from simcode.pipeline import localization_pipeline as LP
-    assert AC.DEFAULTS['pattern']['intensity_map'] == 1 and 'pattern.intensity_map' not in LP.LATE_DEFAULTS
-    c = AC.load(dict(name='t', movie='x.tif', out='o', pattern=dict(intensity_map=1)))
-    assert c['pattern']['intensity_map'] == 1
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter('always')
-        c = AC.load(dict(name='t', movie='x.tif', out='o', pattern=dict(intensity_map=0)))
-    assert c['pattern']['intensity_map'] == 1 and any('intensity_map' in str(x.message) for x in w)
-    for bad in (-1, 2.5, True, 4, 11):
-        try:
-            AC.load(dict(name='t', movie='x.tif', out='o', pattern=dict(intensity_map=bad)))
-        except ValueError:
-            continue
-        raise AssertionError(f'intensity_map {bad!r} accepted')
+    c = AC.load(dict(name='t', movie='x.tif', out='o'))
+    assert c['pattern']['pattern_frames'] == [[0, 1, 2], [3, 4, 5]]
 
 
 if __name__ == '__main__':

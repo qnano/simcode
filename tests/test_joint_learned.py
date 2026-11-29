@@ -1,11 +1,11 @@
-"""simcode.v1net.joint_learned: the excess-variance joint intensity solve (CPU; the m1809 v4 calibration spline; skipped without it)."""
+"""simcode.intensity_solve.widefield: the excess-variance joint intensity solve (CPU; the m1809 v4 calibration spline; skipped without it)."""
 import os
 import pytest
 import torch
 
-from simcode.v1net import joint_intensity as JI
-from simcode.v1net import joint_learned as JL
-from simcode.v1net import patch_int as PI
+from simcode.intensity_solve import irls as JI
+from simcode.intensity_solve import widefield as JL
+from simcode.intensity_solve import templates as PI
 
 CALIB = '/mnt/data/dmdsf/simcode2_out/m1809_retrain_0fea4ac_joint/calib_z0700.psf.zip'
 BASE = '/mnt/data/dmdsf/simcode2_out/v1net_m1809/base_v4/v1net.pt'
@@ -99,7 +99,7 @@ def test_own_readout(jf):
 @pytest.mark.skipif(not os.path.exists(BASE), reason='base_v4 not available')
 def test_A_frozen_bit_identical(jf):
     """a training step of C leaves A's parameters and outputs bit-identical (A eval, no gradients, not in the optimizer)."""
-    from simcode.v1net.infer import load_base
+    from simcode.detector.infer import load_base
     A, _ = load_base(BASE, 'cpu')
     sd0 = {k: v.clone() for k, v in A.state_dict().items()}
     fr, bgA, det, head, feat = scene(jf, *PAIR, IPAIR)

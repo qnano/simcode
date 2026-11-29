@@ -1,14 +1,11 @@
-"""Train V1Net on the live scenes of simcode.simulate.live (the same stream as the DECODE baseline).
+"""Unified trainer for DetectorNet across widefield SIM (any T), 4Pi-SIMFLUX / plain 4Pi, and plain 3D SMLM.
 
-python -m simcode.v1net.train --config RUN/run.json
+  python -m simcode.detector.train --config RUN/run.json [--steps N --out DIR]
 
-Config keys (json): live (args.json of the SIMCODE stage), steps, seed, batch, size, halo, out (dir), model {V1Net kwargs},
-lr, weight_decay, warmup, decay_every, decay_gamma, count_loss_weight, label_min, val_batches, save_every, log_every, resume.
-Optimizer and loop follow the preprint trainer (Lion, StepLR) with the step budget scaled: see RESULT.md of the run.
-Data-parallel training (optional, off by default): torchrun --standalone --nproc_per_node 2 -m simcode.v1net.train --config RUN/run.json
-(simcode.v1net.ddp, as simcode.v1net.train6: per-rank stream seed + rank x 1000003, ddp_batch, SyncBatchNorm + DDP, rank 0 I/O).
-Scene prefetch (optional, off by default): prefetch_workers 1 (simcode.v1net.prefetch; the plain stream is ONE sequential RNG
-stream, so at most one worker: it runs the same Live.packets stream, from the resume seed, bit for bit), prefetch_threads, prefetch_depth.
+Scene mode (automatic from live args json or cfg['scene']):
+  - Widefield SIM (default): live args -> SimWindow (any number of excitation pattern frames T)
+  - 4Pi (live json has "scene": "fourpi"): Sim4Pi (registered sum or stacked channels, any T)
+  - Plain SMLM (cfg['scene'] == 'plain'): simulate.live.Live stream (3-frame or T-frame packets)
 """
 import argparse
 import functools
@@ -19,16 +16,16 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .model import V1Net, build_targets
+from .model import DetectorNet, build_targets
+from .sim4pi import scene_source
+from .tb import TB
+from . import ddp, prefetch
 
 
 def packet_to_batch(q, threshold, device):
-    """Packet of simulate.live.packet() -> (frames [B, 3, H, W], targets [B, 1, S, 6]).
-    Labels: the DECODE/SIMCODE rule (eligible and centre-frame photons >= threshold); x, y in pixels (pixel centre = integer, the
-    simulator's convention, as DECODE's targets), z in um, photons of the centre frame (detected photoelectrons, per frame),
-    bg: the centre-frame background map at the emitter's pixel."""
+    """Packet of simulate.live.packet() -> (frames [B, T, H, W], targets [B, 1, S, 6])."""
     b, _, h, w = q.frames.shape
-    t = q.targets                                             # photons, x, y, z (nm)
+    t = q.targets
     keep = t[:, 0] >= threshold
     t, fov = t[keep], q.fov[keep]
     assert len(t) == len(q.labels)
@@ -37,8 +34,8 @@ def packet_to_batch(q, threshold, device):
     fill = np.zeros(b, int)
     for row, f in zip(t, fov):
         i = fill[f]; fill[f] += 1
-        xi, yi = int(np.clip(round(row[1]), 0, w-1)), int(np.clip(round(row[2]), 0, h-1))
-        arr[f, i] = (1, row[1], row[2], row[3]/1000., q.bg[f, yi, xi], row[0])
+        xi, yi = int(np.clip(round(row[1]), 0, w - 1)), int(np.clip(round(row[2]), 0, h - 1))
+        arr[f, i] = (1, row[1], row[2], row[3] / 1000., q.bg[f, yi, xi], row[0])
     a = torch.from_numpy(arr).to(device)
     return (torch.from_numpy(q.frames).float().to(device),
             build_targets(a[..., 0], a[..., 1:4], a[..., 4], a[..., 5]))
@@ -50,7 +47,7 @@ def plain_labels(targets, names):
 
 
 def torch_backend():
-    """Numerical settings used for this run, alongside the seed in the resolved config."""
+    """Numerical backend flags recorded alongside the seed in config.resolved.json."""
     return dict(torch_version=str(torch.__version__), deterministic=torch.are_deterministic_algorithms_enabled(),
                 deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
                 cudnn_deterministic=torch.backends.cudnn.deterministic, cudnn_benchmark=torch.backends.cudnn.benchmark,
@@ -58,25 +55,44 @@ def torch_backend():
 
 
 def lr_at(step, cfg):
-    base = cfg['lr']*cfg['decay_gamma']**(step//cfg['decay_every'])
+    base = cfg['lr'] * cfg['decay_gamma'] ** (step // cfg['decay_every'])
     w = cfg['warmup']
-    return base*(0.01 + 0.99*step/w) if step < w else base
+    return base * (0.01 + 0.99 * step / w) if step < w else base
 
 
 def run_tag(out):
-    """Short run tag of the process title: the out dir's parent name without the 'v1net_' prefix (e.g. v1net_m1809/int_v4 -> 'm1809')."""
+    """Short run tag for the process title."""
     n = Path(out).resolve().parent.name
-    return n[len('v1net_'):] if n.startswith('v1net_') else n
+    for pfx in ('v1net_', 'detector_'):
+        if n.startswith(pfx):
+            return n[len(pfx):]
+    return n
 
 
-def prefetch_source(cfg, seed, batch, start, steps):
-    """(prefetch worker) the training batches of the plain stream from step start (one sequential worker: steps = range(start, ...)),
-    as the in-process loop: Live(seed), then the stream reseeded with seed + 1000 x start"""
-    from simcode.simulate.live import Live, packet
-    live = Live(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'])
-    torch.manual_seed(seed + 1000*start)
-    for q in live.packets(len(steps), seed=seed + 1000*start):
-        yield packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], 'cuda')
+def make_sim(cfg, seed, batch):
+    """Scene source for SIM / 4Pi modes (SimWindow or Sim4Pi)."""
+    return scene_source(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'],
+                        label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+
+
+def prefetch_source(cfg, seed, batch, steps, start=0):
+    """Prefetch worker generator yielding (frames, targets) for SIM/4Pi or plain SMLM."""
+    if cfg.get('scene') == 'plain':
+        from simcode.simulate.live import Live, packet
+        live = Live(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'])
+        torch.manual_seed(seed + 1000 * start)
+        for q in live.packets(len(steps), seed=seed + 1000 * start):
+            yield packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], 'cuda')
+    else:
+        S = make_sim(cfg, seed, batch)
+        for sc in prefetch.step_scenes(S, steps, mix=cfg['mix_presets']):
+            yield S.make(sc)
+
+
+def build(cfg, dev='cuda'):
+    if cfg.get('stage', 'base') != 'base':
+        raise ValueError(f"stage {cfg['stage']!r}: only 'base' detection networks are supported")
+    return DetectorNet(**cfg['model']).to(dev)
 
 
 def main(argv=None):
@@ -85,87 +101,150 @@ def main(argv=None):
     ap.add_argument('--steps', type=int, help='override (smoke runs)')
     ap.add_argument('--out', type=Path, help='override')
     a = ap.parse_args(argv)
-    cfg = dict(seed=20261122, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
-               count_loss_weight=0.01, label_min=100., val_batches=8, save_every=10000, log_every=1000, model={}, resume=True,
-               prefetch_workers=0)
+    cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
+               count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
+               scene='sim', init=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model',
+               mix_presets=1, prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
-    from . import ddp, prefetch
+    plain = cfg.get('scene') == 'plain'
+    if plain and cfg['label_min'] is None:
+        cfg['label_min'] = 100.
+
     ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
     if ctx.main:
-        set_title('v1-plain', run_tag(cfg['out']))
+        if cfg.get('title'):
+            set_title(*cfg['title'].split(' ', 1))
+        else:
+            set_title('det-plain' if plain else 'det-train', run_tag(cfg['out']))
+
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
-    from simcode.simulate.live import Live, packet
-    seed = ctx.seed(cfg['seed'])                              # DDP: the rank's stream (rank 0 / single process: the config seed)
-    live = Live(cfg['live'], seed, ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'])
     dev = 'cuda'
-    if ctx.main:
-        valid = Live(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
-        vb = [packet_to_batch(packet(v, cfg['label_min']), cfg['label_min'], dev)
-              for v in valid.packets(cfg['val_batches'], seed=valid.generator_seed)]
-    net = V1Net(**cfg['model']).to(dev)
+    seed = ctx.seed(cfg['seed'])
+    if plain:
+        from simcode.simulate.live import Live, packet
+        live = Live(cfg['live'], seed, ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'])
+        S = Sv = None
+        if ctx.main:
+            valid = Live(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+            vb = [packet_to_batch(packet(v, cfg['label_min']), cfg['label_min'], dev)
+                  for v in valid.packets(cfg['val_batches'], seed=valid.generator_seed)]
+            vl = None
+    else:
+        S = make_sim(cfg, seed, ctx.batch(cfg))
+        if 'window' not in cfg['model']:
+            cfg['model'] = dict(cfg['model'], window=getattr(S, 'n_planes', S.T))
+        if ctx.main:
+            Sv = make_sim(cfg, cfg['seed'] + 7, cfg['batch'])
+            vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
+            vb = [Sv.make(sc) for sc in vsc]
+            vl = [Sv.labels(sc) for sc in vsc]
+            del vsc
+
+    with torch.random.fork_rng():
+        torch.manual_seed(cfg['seed'] + 1)
+        net = build(cfg, dev)
+    if cfg['init'] and not (cfg['resume'] and (out / 'last.ckpt').exists()):
+        sd = torch.load(cfg['init'], map_location=dev)
+        net.load_state_dict(sd.get('net', sd))
     start = 0
-    ck = out/'last.ckpt'
+    ck = out / 'last.ckpt'
     s = torch.load(ck, map_location=dev) if cfg['resume'] and ck.exists() else None
     if s is not None:
         net.load_state_dict(s['net'])
     dnet = net
-    if ctx.on:          # SyncBatchNorm + DDP (rank 0's init broadcast); net = the bare module
+    if ctx.on:
         net, dnet = ddp.wrap_detection(net, ctx, cfg.get('ddp_find_unused', False))
     loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight']).to(dev)
     from lion_pytorch import Lion
-    opt = Lion(net.parameters(), lr=cfg['lr'], weight_decay=cfg['weight_decay'])
+    groups = [dict(params=[p for p in net.parameters() if p.requires_grad], lr_scale=1.)]
+    opt = Lion(groups, lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     if s is not None:
         opt.load_state_dict(s['opt']); start = s['step']
         if ctx.main: print('resumed at step', start, flush=True)
     del s
-    torch.manual_seed(seed + 1000*start)                      # the stream starts at its own seed (and a fresh one after a resume)
-    if ctx.main:
-        (out/'config.resolved.json').write_text(json.dumps(dict(cfg, ddp=ctx.info(cfg)) if ctx.on else cfg, indent=1))
+    if plain:
+        torch.manual_seed(seed + 1000 * start)
 
-    def validate(step):
+    tb = None
+    if ctx.main:
+        (out / 'config.resolved.json').write_text(json.dumps(dict(cfg, torch_backend=torch_backend(),
+                                                                  **({'ddp': ctx.info(cfg)} if ctx.on else {})), indent=1))
+        if not plain:
+            tb = TB(out, start, n_base=5, n_int=0, calib=cfg.get('calib'), labs=vl, model=net)
+
+    sup = (lambda t: t) if plain else S.supervised_grid
+    sup_v = (lambda t: t) if plain else Sv.supervised_grid if ctx.main else (lambda t: t)
+    call = lambda m, f: m(*f) if isinstance(f, tuple) else m(f)
+
+    def validate(step=None, images=False, crlb_ratio=False):
         net.eval()
         with torch.no_grad():
-            v = float(np.mean([float(loss_fn(net(f), t)) for f, t in vb]))
+            outs = [sup_v(call(net, f)) for f, _ in vb]
+            v = float(np.mean([float(loss_fn(o, t)) for o, (_, t) in zip(outs, vb)]))
+            ic = {}
+            if step is not None and tb is not None:
+                m = tb.validation(step, v, outs, vl, crlb_ratio)
+                ic = {k: x for k, x in m.items() if k not in ('matched', 'estimates', 'gt')}
+                if images:
+                    tb.images(step, vb[0][0][0] if isinstance(vb[0][0], tuple) else vb[0][0], outs[0], vl[0])
         net.train()
-        return v
+        return (v, ic) if step is not None else v
 
-    log = open(out/'train.log', 'a') if ctx.main else None
+    log = open(out / 'train.log', 'a') if ctx.main else None
     def emit(d):
-        s = json.dumps(d); print(s, flush=True); log.write(s + '\n'); log.flush()
-    if ctx.main:
-        emit(dict(step=start, validation_loss=validate(start), params=sum(p.numel() for p in net.parameters()), config=cfg))
+        s_ = json.dumps(d); print(s_, flush=True); log.write(s_ + '\n'); log.flush()
+
     net.train()
+    if plain:
+        stream = prefetch.Stream(
+            cfg, functools.partial(prefetch_source, cfg, seed, ctx.batch(cfg), start=start), start, cfg['steps'],
+            ((step, packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], dev))
+             for step, q in enumerate(live.packets(cfg['steps'] - start, seed=seed + 1000 * start), start)),
+            sequential=True)
+    else:
+        stream = prefetch.Stream(
+            cfg, functools.partial(prefetch_source, cfg, seed, ctx.batch(cfg)), start, cfg['steps'],
+            ((step, S.make(sc)) for step, sc in
+             enumerate(S.training_scenes(cfg['steps'] - start, start, mix=cfg['mix_presets']), start)))
+
+    if ctx.main:
+        emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),
+                  trainable=sum(p.numel() for p in net.parameters() if p.requires_grad), config=cfg))
     t0, run = time.time(), []
-    stream = prefetch.Stream(cfg, functools.partial(prefetch_source, cfg, seed, ctx.batch(cfg), start), start, cfg['steps'],
-                             ((step, packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], dev)) for step, q in
-                              enumerate(live.packets(cfg['steps'] - start, seed=seed + 1000*start), start)), sequential=True)
     for step, (f, t) in stream:
-        for g in opt.param_groups: g['lr'] = lr_at(step, cfg)
-        loss = loss_fn(dnet(f), t)
-        lv = ctx.mean_scalar(loss.detach()) if ctx.on else loss      # DDP: the global-batch loss
+        for g in opt.param_groups:
+            g['lr'] = lr_at(step, cfg) * g.get('lr_scale', 1.)
+        loss = loss_fn(sup(call(dnet, f)), t)
+        lv = ctx.mean_scalar(loss.detach()) if ctx.on else loss
         if not torch.isfinite(torch.as_tensor(lv)):
             raise ValueError(f'non-finite loss at step {step}')
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-        run.append(float(lv))
+        run.append(float(lv.detach()) if torch.is_tensor(lv) else lv)
         if not ctx.main:
             continue
+        if tb is not None and (step + 1) % 100 == 0:
+            tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
         if (step + 1) % cfg['log_every'] == 0:
-            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=validate(step + 1), lr=opt.param_groups[0]['lr'],
-                      s_per_step=(time.time() - t0)/len(run), **stream.log(len(run))))
+            v, ic = validate(step + 1, (step + 1) % cfg['tb_image_every'] == 0, (step + 1) % cfg['tb_crlb_every'] == 0)
+            emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=v, lr=opt.param_groups[0]['lr'],
+                      s_per_step=(time.time() - t0) / len(run), **stream.log(len(run)), **({'int_crlb': ic} if ic else {})))
             run, t0 = [], time.time()
         if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
-            torch.save(net.state_dict(), out/f'v1net.step{step + 1}.pt')
+            torch.save(net.state_dict(), out / f'detector.step{step + 1}.pt')
     stream.close()
     if ctx.main:
-        torch.save(net.state_dict(), out/'v1net.pt')
-        (out/'v1net.json').write_text(json.dumps(dict(model=cfg['model'], steps=cfg['steps'], units='x, y px (centre integer), z um, N photoelectrons/frame')))
+        torch.save(net.state_dict(), out / 'detector.pt')
+        meta = dict(model=cfg['model'], stage='base', scene=cfg['scene'], steps=cfg['steps'],
+                    units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum',
+                    photon_label=cfg['photon_label'])
+        (out / 'detector.json').write_text(json.dumps(meta, indent=1))
     ctx.close()
 
 

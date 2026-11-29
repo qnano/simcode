@@ -69,47 +69,44 @@ def sha256(path):
 
 
 def calib_batches(S, n_scenes, seed, mix, dev, presets):
-    """frames of n_scenes fresh scene batches (Sim6 S, fixed seed), `mix` scene batches per forward batch"""
+    """frames of n_scenes fresh scene batches (fixed seed), `mix` scene batches per forward batch"""
     buf = []
-    def cat(buf):
-        return torch.cat(buf)
     for sc in S.scenes(n_scenes, seed=seed):
         presets[str(sc.get('preset', '?'))] = presets.get(str(sc.get('preset', '?')), 0) + 1
-        from .sim4pi import Sim4Pi6
-        fr = sc['frames'] if isinstance(S, Sim4Pi6) else sc['frames'][:, S.mid*6:(S.mid + 1)*6]   # 4Pi scenes: one window (sum or stacked planes)
-        f = fr.float().to(dev)
+        f = S.window_frames(sc).to(dev)
         buf.append(f)
         if len(buf) == mix:
-            yield cat(buf); buf = []
+            yield torch.cat(buf); buf = []
     if buf:
-        yield cat(buf)
+        yield torch.cat(buf)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--src', type=Path, required=True, help='the checkpoint (v1net.pt / v1net.stepN.pt); v1net.json and '
+    ap.add_argument('--src', type=Path, required=True, help='the checkpoint (detector.pt or v1net.pt); metadata json and '
                     'config.resolved.json are read from its folder')
-    ap.add_argument('--out', type=Path, required=True, help='new model folder (must not hold a v1net.pt)')
+    ap.add_argument('--out', type=Path, required=True, help='new model folder (must not hold existing weights)')
     ap.add_argument('--n_scenes', type=int, default=256, help='calibration scene batches (x the recipe batch windows)')
     ap.add_argument('--mix', type=int, default=4, help='scene batches concatenated into one forward batch')
     ap.add_argument('--seed', type=int, default=DEFAULT_SEED)
     ap.add_argument('--config', type=Path, help='training config (default: config.resolved.json next to --src)')
     a = ap.parse_args(argv)
-    from .sim6 import Sim6
-    from .train6 import build
+    from .infer import metadata_path, META_JSON
+    from .model import DetectorNet
     src = a.src.resolve()
-    meta = json.loads((src.parent/'v1net.json').read_text())
+    meta = json.loads(Path(metadata_path(src)).read_text())
     cfgp = (a.config or src.parent/'config.resolved.json').resolve()
     cfg = json.loads(cfgp.read_text())
     if meta.get('stage', 'base') != 'base':
         raise ValueError(f"stage {meta.get('stage')!r}: only 'base' models")
     if 'seed' in cfg and a.seed in (cfg['seed'], cfg['seed'] + 7):
         raise ValueError(f'seed {a.seed} is the training / validation seed of the run')
-    if (a.out/'v1net.pt').exists():
-        raise FileExistsError(f'{a.out}/v1net.pt exists')
+    out_pt = a.out / 'detector.pt'
+    if out_pt.exists() or (a.out / 'v1net.pt').exists():
+        raise FileExistsError(f'{a.out} already contains weights')
     dev = 'cuda'
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
-    net = build(dict(cfg, stage=meta.get('stage', 'base'), model=meta['model']), dev)
+    net = DetectorNet(**meta['model']).to(dev)
     net.load_state_dict(torch.load(src, map_location=dev))
     ref = copy.deepcopy(net.state_dict())
     from .sim4pi import scene_source
@@ -123,13 +120,13 @@ def main(argv=None):
         if k not in bufs and not torch.equal(v, sd[k]):
             raise RuntimeError(f'parameter {k} changed during the recalibration')
     a.out.mkdir(parents=True, exist_ok=True)
-    torch.save(sd, a.out/'v1net.pt')
+    torch.save(sd, out_pt)
     shutil.copy(cfgp, a.out/'config.resolved.json')
     meta = dict(meta, bn_recal=dict(source=str(src), source_sha256=sha256(src), seed=a.seed, n_scenes=a.n_scenes, batch=S.batch,
                                     mix=a.mix, forwards=nf, windows=a.n_scenes*S.batch, presets=presets, bn_layers=len(bn_layers(net)),
                                     momentum='None (cumulative average)', tf32=False, date=datetime.date.today().isoformat(),
-                                    tool='simcode.v1net.bn_recal'))
-    (a.out/'v1net.json').write_text(json.dumps(meta, indent=1))
+                                    tool='simcode.detector.bn_recal'))
+    (a.out / META_JSON).write_text(json.dumps(meta, indent=1))
     print(json.dumps(meta['bn_recal'], indent=1))
 
 

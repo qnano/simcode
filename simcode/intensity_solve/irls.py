@@ -30,10 +30,8 @@ pair whose split is poorly determined), and the condition number of the Jacobi-s
 import warnings
 import torch
 
-from .patch_int import PSFTemplate, frame_fractions, patch_centres, RENDER
+from .templates import PSFTemplate, frame_fractions, patch_centres, RENDER
 from . import sparse_gram as SG
-
-T = 6
 
 
 # ------------------------------------------------------------------------------------------------ design

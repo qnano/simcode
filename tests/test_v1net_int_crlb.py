@@ -1,11 +1,11 @@
-"""Per-frame intensity CRLB of the v1net TensorBoard panel (simcode.v1net.tb.ni_crlb_from_psf / gt_ni_crlb)."""
+"""Per-frame intensity CRLB of the v1net TensorBoard panel (simcode.detector.tb.ni_crlb_from_psf / gt_ni_crlb)."""
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from simcode.v1net.tb import ni_crlb_from_psf
+from simcode.detector.tb import ni_crlb_from_psf
 
 CALIB = Path('/mnt/data/dmdsf/simcode2_out/m1809_retrain_0fea4ac_joint/calib_z0700.psf.zip')
 
@@ -42,7 +42,7 @@ def test_flat_psf_matches_closed_form():
 @pytest.mark.skipif(not (torch.cuda.is_available() and CALIB.exists()), reason='needs CUDA and the m1809 calibration')
 def test_gt_ni_crlb_scene_psf():
     """Scene PSF: bound >= the pure Poisson sqrt(N) bound, close to it for a bright emitter without bg, larger at 0.7 um, per frame."""
-    from simcode.v1net.tb import gt_ni_crlb
+    from simcode.detector.tb import gt_ni_crlb
     dev = 'cuda'
     n = 4
     Ni = torch.tensor([[2000.]*6, [2000.]*6, [100.]*6, [0.]*6], device=dev)

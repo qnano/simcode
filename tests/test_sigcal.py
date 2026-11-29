@@ -1,4 +1,4 @@
-"""Input-uncertainty calibration of the SIMCODE pattern solve: the per-photon-bin sigma factors (simcode.v1net.sigma_scale) and the
+"""Input-uncertainty calibration of the SIMCODE pattern solve: the per-photon-bin sigma factors (simcode.detector.sigma_scale) and the
 covariance scale a of the network intensity covariance (solve 'cov_scale', brightness_noise_fit.estimate_scale). a = 1 reproduces the
 previous results bit for bit; the joint fit recovers a known a."""
 import math
@@ -19,7 +19,7 @@ def _rows(n=600, seed=0):
 
 def test_sigma_scale_1d_and_refused_2d():
     """1-D factors per photon bin are applied; a json with the removed 2-D crowding factors is refused"""
-    from simcode.v1net import sigma_scale as SS
+    from simcode.detector import sigma_scale as SS
     d = _rows()
     S1 = dict(bin='N', edges=[0, 1000, 1e9], sz=[2.0, 3.0])
     o1 = SS.apply(S1, d)
@@ -40,8 +40,9 @@ def _case(n, seed=0, pitch=2.1):
 @cuda
 def test_cov_scale_one_bit_identical():
     """cal without the key == cal with cov_scale 1 == solve_cal(.., a=None); a pattern without cov_scale gives no key"""
-    from simcode.solve import solve as SV, solve_fast as MF
-    from simcode.solve import pattern as C
+    from simcode.position_solve import widefield as SV
+    MF = SV
+    from simcode.position_solve import pattern as C
     dev = 'cuda'
     n = 2000
     g, pt1 = _case(n)
@@ -59,14 +60,14 @@ def test_cov_scale_one_bit_identical():
     c0 = SV.solve_cal(base, 0.03); c1 = dict(c0, cov_scale=1.0); c2 = SV.solve_cal(base, 0.03, None)
     assert c0 == c2 and 'cov_scale' not in c0 and SV.pattern_cal(base, dict(cmult=0.03)) == c0
     assert SV.pattern_cal(base, dict(cmult=0.03, cov_scale=0.7))['cov_scale'] == 0.7
-    s0 = MF.solve_emitters_fast(o, PW, b, c0); s1 = MF.solve_emitters_fast(o, PW, b, c1)
+    s0 = MF.solve_emitters(o, PW, b, c0); s1 = MF.solve_emitters(o, PW, b, c1)
     for k in ('r', 's_cal', 'q', 'kin'):
         assert torch.equal(s0[k], s1[k]), k
     # a != 1: the same as a network covariance a L (up to the 1e-3 ridge, scaled too)
     a = 0.7
-    sa = MF.solve_emitters_fast(o, PW, b, dict(c0, cov_scale=a))
+    sa = MF.solve_emitters(o, PW, b, dict(c0, cov_scale=a))
     ob = dict(o, L=o['L'] * a)
-    sb = MF.solve_emitters_fast(ob, PW, b, c0)
+    sb = MF.solve_emitters(ob, PW, b, c0)
     assert float((sa['r'] - sb['r']).abs().max()) < 1e-3 and float((sa['s_cal'] / sb['s_cal'] - 1).abs().median()) < 1e-4
     assert float(sa['s_cal'].median()) < float(s0['s_cal'].median())
 
@@ -76,8 +77,8 @@ def test_cov_scale_one_bit_identical():
 def test_estimate_scale_recovers_a(a_true, c_true):
     """synthetic emitter-windows with intensity noise N(0, a^2 Sigma_net + c^2 diag(mu^2)): estimate_scale recovers (a, c);
     the c-only fit (estimate) cannot (it is the previous estimator, unchanged)"""
-    from simcode.solve import brightness_noise_fit as BN
-    from simcode.solve import pattern as C
+    from simcode.position_solve import brightness_noise as BN
+    from simcode.position_solve import pattern as C
     dev = 'cuda'
     n = 40000
     g, pt1 = _case(n, seed=1)

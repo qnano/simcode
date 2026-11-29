@@ -8,7 +8,6 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from simcode.detector.select import select_subpixel
 
 
 def same(a, b):
@@ -16,18 +15,6 @@ def same(a, b):
     if torch.is_tensor(b): b = b.detach().cpu().numpy()
     assert a.shape == b.shape and a.dtype == b.dtype
     assert a.tobytes() == b.tobytes()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-def test_nms_bits():
-    """Tied scores, threshold failures and chains of suppressing neighbours across rows and image borders."""
-    torch.manual_seed(71)
-    lg = torch.randint(-2, 5, (3, 17, 23), device='cuda').float()
-    dxy = torch.randn(3, 2, 17, 23, device='cuda').clamp(-1.5, 1.5)
-    for iters in (0, 1, 2, 4):
-        ref = select_subpixel(lg, dxy, 110, p_min=0.2, iters=iters)
-        got = select_subpixel(lg, dxy, 110, p_min=0.2, iters=iters, fixed_iterations=True)
-        for k in ref: same(ref[k], got[k])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')

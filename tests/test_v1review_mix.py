@@ -1,10 +1,10 @@
 from types import SimpleNamespace
 import torch
-from simcode.v1net.sim6 import Sim6
+from simcode.detector.sim import SimWindow
 
 
 def test_one_batch_contains_multiple_preset_draws():
-    sim = Sim6.__new__(Sim6)
+    sim = SimWindow.__new__(SimWindow)
     sim.batch, sim.seed = 5, 4
     def draw(n, preset):
         return dict(frames=torch.zeros(n, 6, 4, 4), gt=dict(fov=torch.arange(n)),

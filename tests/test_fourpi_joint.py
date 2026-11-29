@@ -55,7 +55,7 @@ def _scene(lut, nw=1, sep=1.6, seed=0, bg=2.0, noise=False, P=15, H=48):
         for t in range(6):
             ph = (Phi + DELTA[ANG[t]])[:, None, None]
             own[:, t, c] = Nt[:, t, None, None]*(inc + torch.cos(ph)*cr - torch.sin(ph)*ci)
-    from simcode.v1net.joint_fourpi import paint
+    from simcode.intensity_solve.fourpi import paint
     frames = frames + paint(frames.shape, b, ctr, own, dev)
     mu = frames.clone()
     if noise:
@@ -68,7 +68,7 @@ def _scene(lut, nw=1, sep=1.6, seed=0, bg=2.0, noise=False, P=15, H=48):
 
 def _net(lut, **kw):
     """the LOCAL variant (this file's tests); the field-wide default is tested in tests/test_fourpi_field.py"""
-    from simcode.v1net.joint_fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import JointFourPi
     J = JointFourPi(**dict(dict(solve='local'), **kw)).cuda(); J.lut = lut
     return J
 
@@ -76,7 +76,7 @@ def _net(lut, **kw):
 def test_perframe_windows(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.solve.fourpi import FourPiSolve
+    from simcode.position_solve.fourpi import FourPiSolve
     g = torch.Generator(device='cuda').manual_seed(1)
     n, K, P = 7, 5, 15
     W = torch.randn(n, 4, K, P, P, device='cuda', generator=g)
@@ -102,7 +102,7 @@ def test_exact_and_pair(work4pi):
     J = _net(lut)
     with torch.no_grad():
         o = J(frames, b0, det)
-    from simcode.v1net.joint_fourpi import project
+    from simcode.intensity_solve.fourpi import project
     Ys = project(o['W'], own)
     rel = float((o['Y'] - Ys).abs().max()/Ys.abs().max())
     # Y[..., 0] = incoherent photons of the patch (template sum)
@@ -147,7 +147,7 @@ def test_noise_zscores(work4pi):
 def test_solve_truth(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.solve.fourpi import FourPiSolve
+    from simcode.position_solve.fourpi import FourPiSolve
     frames, mu, b0, det, own, gt = _scene(lut, nw=20, sep=3.0, seed=5)
     J = _net(lut)
     with torch.no_grad():
@@ -169,7 +169,7 @@ def test_solve_truth(work4pi):
 def test_gradients(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net.joint_fourpi import fourpi_jsolve_loss
+    from simcode.intensity_solve.fourpi import fourpi_jsolve_loss
     frames, mu, b0, det, own, gt = _scene(lut, nw=40, sep=2.0, noise=True, seed=7)
     J = _net(lut)
     o = J(frames, b0, det)
@@ -202,7 +202,7 @@ def test_stored_resolve(work4pi):
     """the pipeline's re-solve of a candidate subset from its stored patches and neighbour geometry equals the forward solve"""
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net import joint_fourpi as J4
+    from simcode.intensity_solve import fourpi as J4
     frames, mu, b0, det, own, gt = _scene(lut, nw=6, sep=2.0, noise=True, seed=11)
     J = _net(lut)
     with torch.no_grad():
@@ -220,7 +220,7 @@ def test_stored_resolve(work4pi):
 def test_shared_weights(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
-    from simcode.v1net.joint_fourpi import project
+    from simcode.intensity_solve.fourpi import project
     frames, mu, b0, det, own, gt = _scene(lut, nw=3, sep=2.0)
     J = _net(lut, w_frames='shared')
     with torch.no_grad():

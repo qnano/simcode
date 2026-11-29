@@ -27,8 +27,8 @@ def layout(channels):
     return (int(channels) - 1)//2
 
 
-def grid_from_v1net(out, model=None):
-    """V1Net output [B, 1, 1 + 2 n, H, W] (p, mu x y z bg N, sigma ...; 3D) -> grid G."""
+def grid_from_output(out, model=None):
+    """DetectorNet output [B, 1, 1 + 2 n, H, W] (p, mu x y z bg N, sigma ...; 3D) -> grid G."""
     o = out[:, 0]
     n = layout(o.shape[1])
     G = dict(p=o[:, 0])

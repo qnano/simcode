@@ -1,5 +1,5 @@
 import torch
-from simcode.v1net.patch_int import match_rows
+from simcode.intensity_solve.templates import match_rows
 
 
 def test_maximum_admissible_matches():

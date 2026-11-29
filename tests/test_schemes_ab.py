@@ -3,8 +3,8 @@ import numpy as np
 import torch
 import pytest
 
-from simcode.v1net import joint_learned as JL, patch_int as PI, joint_intensity as JI
-from simcode.solve import pattern as PAT
+from simcode.intensity_solve import widefield as JL, templates as PI, irls as JI
+from simcode.position_solve import pattern as PAT
 from simcode.processing import pattern_estimation as PE
 
 CALIB = '/mnt/data/dmdsf/simcode2_out/m1809_retrain_0fea4ac_joint/calib_z0700.psf.zip'
@@ -90,7 +90,7 @@ def test_pattern_depth_unbiased_with_allow_neg_trough():
 
 
 def test_sparse_gram_exact_equivalence():
-    from simcode.v1net import joint_intensity as JI, sparse_gram as SG
+    from simcode.intensity_solve import irls as JI, sparse_gram as SG
     torch.manual_seed(7)
     Bn, Tf, H, W, S, K = 3, 6, 64, 64, 15, 3
     n = 48
@@ -122,9 +122,9 @@ def test_sparse_gram_exact_equivalence():
 
 
 def test_slim_p_head_and_custom_n_feat():
-    """Decoupled P_head < S and custom n_feat (e.g. slimmed V1Net with 48-ch combiner output) work with exact frame symmetry."""
-    from simcode.v1net.joint_learned import JointLearnedNet
-    from simcode.v1net import joint_intensity as JI
+    """Decoupled P_head < S and custom n_feat (e.g. slimmed DetectorNet with 48-ch combiner output) work with exact frame symmetry."""
+    from simcode.intensity_solve.widefield import JointLearnedNet
+    from simcode.intensity_solve import irls as JI
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     B, T, H, W = 1, 6, 32, 32
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
@@ -168,7 +168,7 @@ def test_slim_p_head_and_custom_n_feat():
 def test_train_jlearn_forwards_w_ve():
     """Regression test for docs/notes/BUG_w_ve_train_jlearn.md: widefield trainer must forward ve_ratio and w_ve."""
     from types import SimpleNamespace
-    from simcode.v1net import train_jlearn as TJ
+    from simcode.intensity_solve import train as TJ
     torch.manual_seed(0)
     N_all, N_m, T = 5, 3, 6
     I = torch.randn(N_all, T, requires_grad=True)
@@ -189,7 +189,7 @@ def test_train_jlearn_forwards_w_ve():
 
 
 def test_sanitize_bgA():
-    from simcode.v1net.joint_learned import sanitize_bgA
+    from simcode.intensity_solve.widefield import sanitize_bgA
     bg = torch.full((2, 32, 32), 10.0)
     bg[0, 5, 5] = -100.0
     bg[0, 10, 10] = 85.0

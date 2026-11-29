@@ -18,7 +18,7 @@ def test_solve_oracle(work4pi):
         print(f'  skip (needs a GPU and {f})'); return
     from simcode.psf import fourpi_spline
     from simcode.simulate.fourpi_patches import FourPiPatchSim
-    from simcode.solve.fourpi import FourPiSolve, psi_from_eps
+    from simcode.position_solve.fourpi import FourPiSolve, psi_from_eps
     lut = fourpi_spline(json.load(open(f))['psf'], 15, device='cuda')
     n = 2000
     S = FourPiPatchSim(lut, seed=5).sample(n, p_nb=0.0, p_on=1.0)

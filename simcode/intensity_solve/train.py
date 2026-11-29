@@ -32,14 +32,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .sim6 import Sim6
-from .train import lr_at, run_tag, torch_backend
-from .tb import TB
-from .infer import load_base
-from . import patch_int as PI
-from . import joint_learned as JL
-from . import ddp
-from . import prefetch
+from simcode.detector.sim import SimWindow
+from simcode.detector.train import lr_at, run_tag, torch_backend
+from simcode.detector.tb import TB
+from simcode.detector.infer import load_base
+from simcode.detector import ddp, prefetch
+from . import templates as PI
+from . import widefield as JL
 
 EST_BINS = ((30, 100), (100, 300), (300, 1000))
 
@@ -48,13 +47,13 @@ def calibrate_inputs(C, A, S):
     """input standardisation of the joint intensity solve C (head / feature statistics of the frozen A) on a calibration batch disjoint
     from training and validation (seed + 19)"""
     scene, = S.scenes(1, seed=S.seed + 19)
-    frames = scene['frames'][:, S.mid*6:(S.mid + 1)*6].float()
+    frames = S.window_frames(scene)
     out, head, feat = PI.a_maps(A, frames)
     C.set_input_stats(head, feat)
 
 
 def fraction_slope(e, t):
-    """OLS slope of the estimated per-frame fractions N_i / sum_i N_i on the true ones (v1net_m*/scripts/compare_bias.py); emitters whose
+    """OLS slope of the estimated per-frame fractions N_i / sum_i N_i on the true ones; emitters whose
     estimated window sum is <= 0.1 x the true one are left out (the read-out can be ~0 / negative there: the fractions are undefined)."""
     k = e.sum(1) > 0.1*t.sum(1); e, t = e[k], t[k]
     fe = e/np.maximum(e.sum(1, keepdims=True), 1e-9); ft = t/np.maximum(t.sum(1, keepdims=True), 1e-9)
@@ -64,8 +63,7 @@ def fraction_slope(e, t):
 def prepare(S, A, sc, p_joint, calibration=None):
     """scene -> dict: frames, A's head / feat / bg map, det (joint set), ie (matched index into det), tgt Ni, ig, labels, rn2."""
     lab = S.labels(sc)
-    sl = slice(S.mid*6, (S.mid + 1)*6)
-    frames = sc['frames'][:, sl].float()
+    frames = S.window_frames(sc)
     out, head, feat = PI.a_maps(A, frames)
     r = PI.calibrated_rows(out, A, p_joint, calibration)
     det = JL.det_dict(r)
@@ -79,12 +77,12 @@ def prepare(S, A, sc, p_joint, calibration=None):
 
 def make_sim(cfg, seed, batch):
     """the scene source of the config (training: the rank's seed and batch; validation: seed + 7, the config batch)"""
-    return Sim6(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    return SimWindow(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
 
 
 def prefetch_source(cfg, seed, batch, steps):
     """(prefetch worker) the prepared training batches of the absolute steps, as the in-process loop (own frozen A)"""
-    from .sigma_scale import load as load_scale
+    from simcode.detector.sigma_scale import load as load_scale
     A, _ = load_base(cfg['base'], 'cuda')
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
     S = make_sim(cfg, seed, batch)
@@ -138,18 +136,19 @@ def main(argv=None):
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
     A, MA = load_base(cfg['base'], dev)
-    mk = dict(input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.), n_feat=A.unet_combiner.outc.out_channels, **cfg['model'])
+    S = make_sim(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg))
+    mk = dict(T=S.T, input_scale=MA['model'].get('input_scale', 0.01), input_offset=MA['model'].get('input_offset', 3.),
+              n_feat=A.unet_combiner.outc.out_channels, **cfg['model'])
     with torch.random.fork_rng():
         torch.manual_seed(cfg['seed'] + 1)
         C = JL.JointLearnedNet(**mk).to(dev)
     jf = C.make_fitter(cfg['calib'], S=C.S, bg_poly=C.K, n_irls0=C.n_irls0, device=dev)
-    S = make_sim(cfg, ctx.seed(cfg['seed']), ctx.batch(cfg))
-    from .sigma_scale import load as load_scale
+    from simcode.detector.sigma_scale import load as load_scale
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
     if ctx.main:
         Sv = make_sim(cfg, cfg['seed'] + 7, cfg['batch'])
         V = [prepare(Sv, A, sc, cfg['p_joint'], calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
-        tb = TB(out, 0, n_base=5, n_int=6, calib=cfg['calib'], labs=[v['lab'] for v in V])
+        tb = TB(out, 0, n_base=5, n_int=S.T, calib=cfg['calib'], labs=[v['lab'] for v in V])
     opt = torch.optim.AdamW([p for p in C.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
     if cfg['resume'] and ck.exists():

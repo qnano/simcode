@@ -25,7 +25,22 @@ def onfrac(ton, toff, T):
 
 
 def angle_index(pt):
-    return (pt[..., 0].abs() < pt[..., 1].abs()).long()
+    """Angle index [..., T] per frame. For standard 2-axis SIM (|kx| >= |ky| vs |kx| < |ky|) returns 0/1;
+    for >=3 orientations groups frames by distinct wave-vector directions."""
+    k = pt[..., :2]
+    k0 = k.reshape(-1, k.shape[-2], 2)[0]                      # representative window [T, 2]
+    # Check whether 2-axis x/y partition matches all distinct k-vectors (fast path, exact compatibility)
+    if len(k0) > 0:
+        kn = k0 / k0.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+        reps = []
+        for row in kn:
+            if not any(float((row * r).sum().abs()) > 0.99 for r in reps):
+                reps.append(row)
+        if len(reps) > 2:
+            R = torch.stack(reps, 0).to(k.device, k.dtype)     # [A, 2]
+            kn_all = k / k.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+            return (kn_all @ R.T).abs().argmax(dim=-1).long()
+    return (k[..., 0].abs() < k[..., 1].abs()).long()
 
 
 # (2026-11-19) per-orientation intensity map of the pattern (pattern dict 'relmap', processing/pattern_estimation.estimate_relmap):
@@ -97,10 +112,11 @@ def scale_rel(pt, g):
 
 
 def angle_k(pt):
-    """mean k vector per angle [n,2(angle),2(kx,ky)] and the angle index of every frame [n,T]."""
+    """mean k vector per angle [n, A, 2] and the angle index of every frame [n, T]."""
     ang = angle_index(pt)
+    n_ang = max(int(ang.max().item()) + 1 if ang.numel() else 2, 2)
     ks = []
-    for a_ in (0, 1):
+    for a_ in range(n_ang):
         m_ = (ang == a_).float()
         ks.append((pt[..., :2] * m_[..., None]).sum(1) / m_.sum(1).clamp(min=1)[:, None])
     return torch.stack(ks, 1), ang
@@ -108,12 +124,19 @@ def angle_k(pt):
 
 def fringe_shifts(Km, nf=1):
     """position shifts of the fringe hypotheses: dr with k_a . dr = 2 pi n_a, n_a in {-nf..nf}; [n,H,2], H=(2nf+1)^2.
-    Index H//2 is (0, 0)."""
+    For A > 2 orientations, picks the first two linearly independent wave vectors to span the 2D fringe lattice."""
     n = Km.shape[0]
+    K2 = Km[:, :2]
+    if Km.shape[1] > 2:
+        # pick pair with largest |det([k0, ka])| so lattice is well-conditioned
+        k0 = Km[0, 0]
+        dets = [abs(float(k0[0] * Km[0, a, 1] - k0[1] * Km[0, a, 0])) for a in range(1, Km.shape[1])]
+        best_a = 1 + int(max(range(len(dets)), key=lambda i: dets[i]))
+        K2 = Km[:, [0, best_a]]
     nn_ = torch.tensor([[i, j] for i in range(-nf, nf + 1) for j in range(-nf, nf + 1)], device=Km.device,
                        dtype=torch.float32) * 2 * math.pi
     H = len(nn_)
-    return torch.linalg.solve(Km[:, None].expand(n, H, 2, 2), nn_[None].expand(n, H, 2)[..., None])[..., 0]
+    return torch.linalg.solve(K2[:, None].expand(n, H, 2, 2), nn_[None].expand(n, H, 2)[..., None])[..., 0]
 
 
 def kinetics_init(I, il0, T):

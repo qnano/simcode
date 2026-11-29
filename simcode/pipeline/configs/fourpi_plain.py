@@ -30,7 +30,7 @@ def acquisition(cell, movies, work, data):
         registration=dict(mode='file', map=f'{W4}/reg/reg_insitu_{cell}_000.json'),
         fourpi=dict(frame_dt_s=0.05, xlim=[4, 188], file_field=-2, z_period_um=0.24,
                     psf=f'{W4}/psf/psf4pi_{cell}_astig.json',
-                    detector=f'{W4}/models/det/final.pt', emitter=f'{W4}/models/emitter.pt',
+                    detector=f'{W4}/models/detector/detector.pt', intensity_solve=f'{W4}/models/jsolve4pi/jsolve4pi.pt',
                     tile=12.0, tblk=200, coh=1.0, min_photons=150.0, sb=1.0,
                     zstarts=[0.0], unwrap_r_px=8.0),           # the astigmatic prior's 4Pi period, then the structure's (STATUS.md)
         fourpi_train=dict(bg=[24.1, 19.6, 23.2, 20.0], emitter_size=128, emitter_scenes=16, emitter_steps=12000,

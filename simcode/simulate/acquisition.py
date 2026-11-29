@@ -403,62 +403,88 @@ class AcquisitionSim:
     def pattern(self, nb, exact_est=False):
         p = self.p; T = self.T; H, W = self.H, self.W
         g = lambda *s: torch.rand(*s, device=dev)
-        # per-FOV tensors ('wide' preset, wide_draw): k [nb, 2, 2], spacing [nb, 2, 1], depth ([nb], [nb]), depth_sd / step_rel_sd [nb, 1], relint [nb, 2]
-        k0 = p['k'] if torch.is_tensor(p['k']) else torch.tensor(p['k'], device=dev)
-        rot = (g(nb, 2) - 0.5) * 2 * math.radians(0.05); sc = 1 + (g(nb, 2) - 0.5) * 2e-3
-        k = torch.stack([k0[..., 0] * torch.cos(rot) - k0[..., 1] * torch.sin(rot),
-                         k0[..., 0] * torch.sin(rot) + k0[..., 1] * torch.cos(rot)], -1) * sc[..., None]   # [nb,2,2]
-        sp = p['spacing'] if torch.is_tensor(p['spacing']) else p['spacing'][0] + (p['spacing'][1] - p['spacing'][0]) * g(nb, 2, 1)
-        phi = (g(nb, 2, 1) * 2 * math.pi + torch.arange(3, device=dev) * sp).reshape(nb, 6)
-        if torch.is_tensor(p['depth'][0]):
-            dm = torch.stack([p['depth'][0]] * 3 + [p['depth'][1]] * 3, 1)
-        else:
-            dm = torch.tensor([p['depth'][0]] * 3 + [p['depth'][1]] * 3, device=dev)
-        m = (dm + torch.randn(nb, 1, device=dev) * p['depth_sd'] + torch.randn(nb, 6, device=dev) * 0.005).clamp(0, 1)
-        ar = p['angle_ratio'][0] + (p['angle_ratio'][1] - p['angle_ratio'][0]) * g(nb)        # angle 0 / angle 1
-        base = (p['relint'][:, [0, 0, 0, 1, 1, 1]] if torch.is_tensor(p['relint'])
-                else torch.tensor([p['relint'][0]] * 3 + [p['relint'][1]] * 3, device=dev))
-        rel = base * torch.cat([ar.sqrt()[:, None].expand(nb, 3), ar.rsqrt()[:, None].expand(nb, 3)], 1)
-        rel = rel * (1 + torch.randn(nb, 6, device=dev) * p['step_rel_sd'])
-        rel = rel / rel.mean(1, keepdim=True)
-        step0 = torch.randint(0, 2, (nb,), device=dev) * 3       # windows start at a step-0 or step-3 frame
-        steps = (step0[:, None] + torch.arange(T, device=dev)[None]) % 6
         pf_cfg = p.get('pattern_frames')
+        if pf_cfg is None:
+            pf_rows = [[0, 1, 2], [3, 4, 5]]
+        else:
+            pf_rows = [[int(v) for v in row] for row in pf_cfg]
+        n_ang = len(pf_rows)
+        n_cyc = sum(len(row) for row in pf_rows)
+        # Map each orientation/step to canonical slot index 0..n_cyc-1
+        angle_of_slot = [a for a, row in enumerate(pf_rows) for _ in row]
+        slot_of_frame = [0] * n_cyc
+        offset = 0
+        for a_idx, row in enumerate(pf_rows):
+            for j_idx, fr_idx in enumerate(row):
+                slot_of_frame[int(fr_idx)] = offset + j_idx
+            offset += len(row)
+        k0 = p['k'] if torch.is_tensor(p['k']) else torch.tensor(p['k'], device=dev)
+        if k0.shape[-2] != n_ang:
+            # Generate evenly spaced orientations at the mean |k| when custom n_ang != len(k0)
+            km = float(k0.float().norm(dim=-1).mean())
+            angs = [a * math.pi / n_ang for a in range(n_ang)]
+            k0 = torch.tensor([[km * math.cos(th), km * math.sin(th)] for th in angs], device=dev, dtype=torch.float32)
+        rot = (g(nb, n_ang) - 0.5) * 2 * math.radians(0.05); sc = 1 + (g(nb, n_ang) - 0.5) * 2e-3
+        k = torch.stack([k0[..., 0] * torch.cos(rot) - k0[..., 1] * torch.sin(rot),
+                         k0[..., 0] * torch.sin(rot) + k0[..., 1] * torch.cos(rot)], -1) * sc[..., None]   # [nb,n_ang,2]
+        sp = p['spacing'] if torch.is_tensor(p['spacing']) else p['spacing'][0] + (p['spacing'][1] - p['spacing'][0]) * g(nb, n_ang, 1)
+        if sp.shape[-2] != n_ang:
+            sp = sp.mean(-2, keepdim=True).expand(nb, n_ang, 1)
+        phi_list = []
+        phi0 = g(nb, n_ang, 1) * 2 * math.pi
+        for a_idx, row in enumerate(pf_rows):
+            ns = len(row)
+            step_sp = (2 * math.pi / ns) if ns != 3 else sp[:, a_idx:a_idx + 1, 0]
+            phi_list.append(phi0[:, a_idx, :] + torch.arange(ns, device=dev) * step_sp)
+        phi = torch.cat(phi_list, 1)                                                                         # [nb,n_cyc]
+        if torch.is_tensor(p['depth'][0]):
+            dm = torch.cat([p['depth'][min(a_idx, len(p['depth']) - 1)][:, None].expand(nb, len(row)) for a_idx, row in enumerate(pf_rows)], 1)
+        else:
+            dm = torch.tensor([p['depth'][min(a_idx, len(p['depth']) - 1)] for a_idx, row in enumerate(pf_rows) for _ in row], device=dev)
+        m = (dm + torch.randn(nb, 1, device=dev) * p['depth_sd'] + torch.randn(nb, n_cyc, device=dev) * 0.005).clamp(0, 1)
+        ar = p['angle_ratio'][0] + (p['angle_ratio'][1] - p['angle_ratio'][0]) * g(nb)
+        if torch.is_tensor(p['relint']):
+            idx_a = [min(a, p['relint'].shape[1] - 1) for a in angle_of_slot]
+            base = p['relint'][:, idx_a]
+        else:
+            base = torch.tensor([p['relint'][min(a, len(p['relint']) - 1)] for a in angle_of_slot], device=dev)
+        if n_ang == 2:
+            ar_f = torch.cat([ar.sqrt()[:, None].expand(nb, len(pf_rows[0])), ar.rsqrt()[:, None].expand(nb, len(pf_rows[1]))], 1)
+        else:
+            ar_f = torch.ones(nb, n_cyc, device=dev)
+        rel = base * ar_f
+        rel = rel * (1 + torch.randn(nb, n_cyc, device=dev) * p['step_rel_sd'])
+        rel = rel / rel.mean(1, keepdim=True)
+        stride_start = max(1, n_cyc // max(n_ang, 1))
+        step0 = torch.randint(0, max(n_ang, 1), (nb,), device=dev) * stride_start
+        steps = (step0[:, None] + torch.arange(T, device=dev)[None]) % n_cyc
         if pf_cfg is not None:
-            slot_of_frame = [0] * 6
-            for a_idx, row in enumerate(pf_cfg):
-                for j_idx, fr_idx in enumerate(row):
-                    slot_of_frame[int(fr_idx)] = 3 * a_idx + j_idx
             steps = torch.tensor(slot_of_frame, device=dev, dtype=torch.long)[steps]
         gen = self.p_std is not None
-        if gen:   # generic pass-2 training draw (_generic), made after all SIMCODE draws (the emitters are the same)
+        if gen and n_cyc == 6 and n_ang == 2:
             k, phi, m, rel, steps = self._generic(nb, k, phi, m, rel, steps)
-        angle = steps // 3
+        angle = torch.tensor(angle_of_slot, device=dev, dtype=torch.long)[steps]
         kk = k[torch.arange(nb, device=dev)[:, None], angle]                                    # [nb,T,2]
-        if gen:   # drift 0.25 nm / frame converted with each frame's own |k| (not the fixed 2.07 px pitch)
+        if gen:
             eps = cumsum(torch.randn(nb, T, device=dev), 1) * (0.25 / PX_NM) * kk.norm(dim=-1)
         else:
-            eps = cumsum(torch.randn(nb, T, device=dev), 1) * (0.25 / PX_NM * 2 * math.pi / 2.07)   # drift (rad)
+            eps = cumsum(torch.randn(nb, T, device=dev), 1) * (0.25 / PX_NM * 2 * math.pi / 2.07)
         ph = phi.gather(1, steps) + eps; mm = m.gather(1, steps); rr = rel.gather(1, steps)
         patt = torch.stack([kk[..., 0], kk[..., 1], ph, mm, rr], -1)                             # [nb,T,5]
         # estimate errors
         pe = patt.clone()
-        e_ang = torch.zeros(nb, 2, device=dev); ramp = torch.zeros(nb, 2, 2, device=dev)
+        e_ang = torch.zeros(nb, n_ang, device=dev); ramp = torch.zeros(nb, n_ang, 2, device=dev)
         if not exact_est:
-            e_ang = torch.randn(nb, 2, device=dev) * 0.06
+            e_ang = torch.randn(nb, n_ang, device=dev) * 0.06
             pe[..., 2] = ph + e_ang.gather(1, angle) + torch.randn(nb, T, device=dev) * 0.01 - eps + eps.mean(1, keepdim=True)
             pe[..., 3] = (mm + torch.randn(nb, 1, device=dev) * 0.02).clamp(0, 1)
             pe[..., 4] = rr * (1 + torch.randn(nb, T, device=dev) * 0.02)
-            # linear phase-field ramp error across the FOV: d(phase) = g . (r - centre), |g| <= 0.08 rad / (H / 2)
-            ramp = (g(nb, 2, 2) - 0.5) * 2 * 0.08 / (H / 2)
-            gr = ramp[torch.arange(nb, device=dev)[:, None], angle]                               # [nb,T,2]
-            # phase(r) error = gr . (r - c): absorb as a k error and a phase offset
+            ramp = (g(nb, n_ang, 2) - 0.5) * 2 * 0.08 / (H / 2)
+            gr = ramp[torch.arange(nb, device=dev)[:, None], angle]
             cx, cy = (W - 1) / 2, (H - 1) / 2
             pe[..., 0] = kk[..., 0] + gr[..., 0]; pe[..., 1] = kk[..., 1] + gr[..., 1]
             pe[..., 2] = pe[..., 2] + gr[..., 0] * cx + gr[..., 1] * cy
-        # common per-angle error = translation of the pattern (errors are measured in the estimated-pattern frame)
-        Km = k
-        shift = torch.linalg.solve(Km, e_ang[..., None])[..., 0]
+        shift = torch.linalg.lstsq(k, e_ang[..., None]).solution[..., 0] if n_ang != 2 else torch.linalg.solve(k, e_ang[..., None])[..., 0]
         return dict(patt=patt, patt_est=pe, steps=steps, angle=angle, k=k, shift_est=shift)
 
     # ----------------------------------------------------------------------------------------------- background

@@ -115,19 +115,23 @@ class SimLive(Live):
         from simcode.simulate.scenes import sim_scene_source
         from simcode.simulate.batches import TrainingBatches, parse_bnoise, BGR
         a = json.loads(Path(args_json).read_text())
+        pf = a.get('pattern_frames')
+        if pf is not None:
+            self.WINDOW = sum(len(row) for row in pf)
         # the detector's halo is 0; the pass-1 emitter trains with halo 16 (supervised 64 x 64 square, 16 px context)
         self.halo = int(a.get('halo') or 16) if halo is None else int(halo)
         self.size = int(a.get('size', 64)) if size is None else int(size)
         self.batch = int(batch or a.get('batch', 16))
         side = self.size + 2*self.halo
         calib = calib or a['calib']
-        # background range per frame: the override (bg, per 6-sum), else the stage's own --bgr (the config's train.bgr), else the generator default
+        # background range per frame: the override (bg, per window sum), else the stage's own --bgr, else the generator default
         bgr = ([v/self.WINDOW for v in bg] if bg is not None else
                tuple(map(float, a['bgr'].split(','))) if a.get('bgr') else None)
         self.gen = TrainingBatches(side, side, self.WINDOW*self.NWIN, seed=int(a.get('seed', 0)), bgr=bgr,
                                    calib=[config.resolve(c) for c in str(calib).split(',')],
                                    bnoise=parse_bnoise(a.get('bnoise', '')), photon_scale=float(a.get('photon_scale', 1.)),
-                                   bright_tail=not a.get('no_bright_tail', False), preset=a.get('preset'))
+                                   bright_tail=not a.get('no_bright_tail', False), preset=a.get('preset'),
+                                   pattern_frames=pf)
         e = SimpleNamespace(dens=a.get('dens') or '0.0005,0.04', tau=a.get('tau') or '15,80',
                             med=a.get('med') or '40,2500', pair_frac=float(a.get('pair_frac', .25)), bnoise=a.get('bnoise', ''))
         self.source = sim_scene_source(e, self.gen)

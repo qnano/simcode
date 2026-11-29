@@ -60,25 +60,23 @@ def calibration_batches(source, nb, seed, dev, net, plain, label_min):
             frames, targets = packet_to_batch(packet(q, label_min), label_min, dev)
             yield frames, plain_labels(targets, net.param_names)
     else:
-        from .sim4pi import Sim4Pi6
         for sc in source.scenes(nb, seed=seed):
-            fr = sc['frames'] if isinstance(source, Sim4Pi6) else sc['frames'][:, source.mid*6:(source.mid+1)*6]
-            yield fr.float().to(dev), source.labels(sc)
+            yield source.window_frames(sc).to(dev), source.labels(sc)
 
 
-def _collect(net, S6, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=108.33):
+def _collect(net, S, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=108.33):
     import torch
     from scipy.optimize import linear_sum_assignment
-    from simcode.v1net import infer
+    from . import infer
     PX = px_nm
     E = {k: [] for k in ('N', 'zt', 'Nt', 'ex', 'ey', 'ez', 'sx', 'sy', 'sz', 'eI', 'sI')}
     nwin = ngt = ndet = 0
-    for f6, labels in calibration_batches(S6, nb, seed, dev, net, plain, label_min):
+    for f_win, labels in calibration_batches(S, nb, seed, dev, net, plain, label_min):
         lab = {k: v.cpu().numpy() for k, v in labels.items()}
         with torch.no_grad():
-            d = infer.window_rows(net(f6), p_min=p_min, model=net)
+            d = infer.window_rows(net(f_win), p_min=p_min, model=net)
         d = {k: v.float().cpu().numpy() if hasattr(v, 'cpu') else v for k, v in d.items()}
-        B = f6.shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
+        B = f_win.shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
         for w in range(B):
             gi = np.nonzero(lab['fov'] == w)[0]; ri = np.nonzero(d['b'] == w)[0]
             if not len(gi) or not len(ri): continue
@@ -141,26 +139,26 @@ def main(argv=None):
     ap.add_argument('--edges', default=None, help='comma-separated N-hat bin edges (default DEFAULT_EDGES; 4Pi scenes: FOURPI_EDGES)')
     ap.add_argument('--label_min', type=float, default=150.0)
     a = ap.parse_args(argv)
-    from simcode.util.proctitle import set_title; set_title('v1-sigscale')
-    from simcode.v1net import infer
-    from simcode.v1net.sim6 import Sim6
+    from simcode.util.proctitle import set_title; set_title('det-sigscale')
+    from . import infer
+    from .sim import SimWindow
     dev = 'cuda'
-    net, meta = infer.load_model(a.model, None, dev)      # x / y / z factors (no per-frame intensities)
+    net, meta = infer.load_model(a.model, None, dev)
     plain = meta.get('scene') == 'plain'
-    from .sim4pi import is_fourpi, Sim4Pi6
+    from .sim4pi import is_fourpi, Sim4Pi
     fourpi = is_fourpi(a.live)
-    if fourpi:     # 4Pi-SIMFLUX detection network (2026-11-27): the 4Pi scenes of the run's live args, 64 px (the training size)
-        S6 = Sim4Pi6(a.live, a.seed, 16, size=64, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'detected'))
+    if fourpi:
+        S_src = Sim4Pi(a.live, a.seed, 16, size=64, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'detected'))
     elif plain:
         from simcode.simulate.live import Live
-        S6 = Live(a.live, a.seed, 16, size=40, halo=0)
+        S_src = Live(a.live, a.seed, 16, size=40, halo=0)
     else:
-        S6 = Sim6(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
+        S_src = SimWindow(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
     zr = tuple(float(v) for v in (a.zr or ('-0.45,0.45' if fourpi else '0,0.45')).split(','))
     edges = [float(v) for v in a.edges.split(',')] if a.edges else list(FOURPI_EDGES if fourpi else DEFAULT_EDGES)
     pxn = 128.0 if fourpi else 108.33
-    Ef = _collect(net, S6, a.nb, a.seed, a.p_min, dev, plain, a.label_min, pxn)
-    Ec = _collect(net, S6, a.nb, a.seed + 1, a.p_min, dev, plain, a.label_min, pxn)
+    Ef = _collect(net, S_src, a.nb, a.seed, a.p_min, dev, plain, a.label_min, pxn)
+    Ec = _collect(net, S_src, a.nb, a.seed + 1, a.p_min, dev, plain, a.label_min, pxn)
     keys = [k for k in a.keys.split(',') if k]
     S = dict(bin='N', edges=edges)
     raw_f, _ = _stats(Ef, None, edges, zr)

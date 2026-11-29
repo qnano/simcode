@@ -1,9 +1,9 @@
 import torch
-from simcode.v1net.sim6 import Sim6
+from simcode.detector.sim import SimWindow
 
 
 def test_targets_share_full_frame_coordinates():
-    sim = Sim6.__new__(Sim6)
+    sim = SimWindow.__new__(SimWindow)
     sim.mid, sim.halo, sim.min_on, sim.min_phot, sim.photon_label, sim.illum = 0, 2, 1, 0, 'model', False
     frames = torch.zeros(1, 6, 10, 10)
     frames[:, :, 4, 3] = 1

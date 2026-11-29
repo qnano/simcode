@@ -41,11 +41,11 @@ class Movie:
 
 
 def front(monkeypatch, net):
-    from simcode.v1net import infer
-    from simcode.processing.v1net_front import V1Front
+    from simcode.detector import infer
+    from simcode.processing.front import WidefieldFront
     monkeypatch.setattr(infer, 'load_model', lambda w, m=None, dev='cuda': (net, dict(stage='base')))
 
-    class Front(V1Front):
+    class Front(WidefieldFront):
         def intensities(self, frames, d, d_raw, ctx):            # the read-out: N_i = 100 + 10 i, sd 5 + i
             n, i = len(d['b']), torch.arange(T).float()
             return dict(d, Ni=(100. + 10*i).expand(n, T).clone(), sNi=(5. + i).expand(n, T).clone())

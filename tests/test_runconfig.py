@@ -53,32 +53,24 @@ def _settings_roundtrip(M):
     assert S['movie'] == os.path.abspath(os.path.join(DR, RUN.PROD['datasets']['1809_2']['movie']))                # the dataset's movie under --data-root
     try: _settings(['--dataset', '1809_2', '--model', M, '--out', 'x']); raise AssertionError('--dataset needs --data-root')
     except SystemExit: pass
-    assert not set(S) & {'sigma_max', 'subset', 'format', 'prefetch', 'u_max', 'strict_q'} and os.path.isabs(S['v1net']) and S['v1net_int'] == os.path.join(M, 'int.json')
-    assert S['crop'] == '5,5,110' and 'sig_u' not in S                                                 # the dataset's crop; no sigma rescale
-    assert _settings(['--movie', 'm.tif', '--calib', 'c.json', '--model', M, '--out', 'x'])['crop'] == ''   # the whole frame
+    assert not set(S) & {'sigma_max', 'subset', 'format', 'prefetch', 'u_max', 'strict_q'} and os.path.isabs(S['detector']) and S['intensity'] == os.path.join(M, 'int.json')
+    assert S['crop'] == '5,5,110' and 'sig_u' not in S
+    assert _settings(['--movie', 'm.tif', '--calib', 'c.json', '--model', M, '--out', 'x'])['crop'] == ''
     S2 = _settings(RC.rerun_argv(dict(settings=S)) + ['--out', 'y'])
     for k in S:
         if k not in ('out', 'dataset'): assert S[k] == S2[k], (k, S[k], S2[k])
     S = _settings(['--movie', 'm.tif', '--calib', 'g13/calib_gauss1.3.psf.zip', '--model', M, '--crop', '5,5,110', '--out', 'x'])
     assert S['model'] == 'mfold' and 'sig_u' not in S
-    S2 = _settings(RC.rerun_argv(dict(settings=S)) + ['--out', 'y', '--chunk', '3000'])      # an argument after the record overrides
+    S2 = _settings(RC.rerun_argv(dict(settings=S)) + ['--out', 'y', '--chunk', '3000'])
     assert S2['chunk'] == 3000 and all(S[k] == S2[k] for k in S if k not in ('out', 'dataset', 'chunk'))
-    # --model is required; a record's settings that are no longer options are not passed on (rerun_argv takes RERUN_KEYS only)
     try: _settings(['--movie', 'm.tif', '--calib', 'c.json', '--out', 'x']); raise AssertionError('--model is required')
     except SystemExit: pass
     old = dict(settings=dict(S, subset='main,u,strict', sigma_max=12.0, format='npz', prefetch=1, sig_u='', u_max=0.45, strict_q=None, det='/x/det.pt', cal_kind='real'))
     av = RC.rerun_argv(old)
     assert not {'--subset', '--sigma_max', '--format', '--prefetch', '--sig_u', '--u_max', '--det', '--cal_kind'} & set(av) and av[av.index('--crop') + 1] == '5,5,110'
-    assert 'cal_kind' not in S                                                                        # one calibration per pass (2026-11-17)
-    # a record of format 1 (file keys det / head / p2_* before 2026-11-15) is read with the present names
-    R1 = dict(format='simcode.run_config/1', settings=dict(det='/a.pt', head='/b.pt', p2_det='/c.pt', p2_head='/d.pt', p2_cal='/e.json'),
-              fixed=dict(head_batch=1024), model=dict(name='m', definition=dict(det='/a.pt', p2_cal_real='/e.json'), files=dict(det={}, sig_u_p1={})))
-    U = RC.upgrade(R1)
-    assert U['format'] == RC.FORMAT and U['settings'] == dict(detector='/a.pt', emitter='/b.pt', detector_pass2='/c.pt', emitter_pass2='/d.pt', cal_pass2='/e.json')
-    assert U['model']['definition'] == dict(detector='/a.pt', cal_real_pass2='/e.json') and set(U['model']['files']) == {'detector', 'sig_u_pass1'}
-    assert U['fixed'] == dict(emitter_batch=1024) and RC.upgrade(U) == U
+    assert 'cal_kind' not in S
     F = RUN.fixed_values()
-    assert F['cand_pmin'] == 0.3 and F['pass2'] is True and F['v1net_batch'] == 16 and F['pattern_pitch_search_px'] == [1.6, 2.8]
+    assert F['cand_pmin'] == 0.3 and F['batch'] == 16 and F['pattern_pitch_search_px'] == [1.6, 2.8]
     print('  ok settings -> arguments -> the same settings; fixed values')
 
 

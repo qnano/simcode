@@ -1,6 +1,6 @@
-"""Data-parallel training (simcode.v1net.ddp): the gradient of a 2-rank run on a fixed batch split over the ranks = the single-process
+"""Data-parallel training (simcode.detector.ddp): the gradient of a 2-rank run on a fixed batch split over the ranks = the single-process
 gradient on the full batch, for the losses of the two trainers:
-  * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, V1NetLoss;
+  * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, DetectorLoss;
     also the BatchNorm running statistics after the step = those of the full batch;
   * joint intensity solve (train_jlearn): jsolve_loss with the Reducer (nll, slope terms; with and without the excess-variance prior w_ve).
 The 2 ranks run on ONE GPU (gloo backend with CUDA tensors; NCCL refuses two ranks on one device), small models / batches: real live
@@ -36,8 +36,8 @@ def _exact():
 
 
 def _sim(batch, size, seed=4242):
-    from simcode.v1net.sim6 import Sim6
-    return Sim6(str(LIVE), seed, batch, size=size, label_min=150, photon_label='detected')
+    from simcode.detector.sim import SimWindow
+    return SimWindow(str(LIVE), seed, batch, size=size, label_min=150, photon_label='detected')
 
 
 def _perturb(m, s=0.02, seed=5):
@@ -60,7 +60,7 @@ def _run(worker, data, tmp):
 def _init(rank, tmp):
     os.environ.update(WORLD_SIZE=str(W), RANK=str(rank), LOCAL_RANK=str(rank), SIMCODE_DDP_DEVICE='0')
     dist.init_process_group('gloo', init_method=f'file://{tmp}/pg', rank=rank, world_size=W)
-    from simcode.v1net import ddp
+    from simcode.detector import ddp
     ctx = ddp.Context().init()
     _exact()
     return ctx, torch.load(Path(tmp)/'data.pt', weights_only=False)
@@ -68,12 +68,12 @@ def _init(rank, tmp):
 
 # ------------------------------------------------------------------------------------------------ detection network
 def _det_worker(rank, tmp):
-    from simcode.v1net import ddp
-    from simcode.v1net.model import V1Net
+    from simcode.detector import ddp
+    from simcode.detector.model import DetectorNet
     ctx, D = _init(rank, tmp)
     res = []
     for case, ref in zip(DET_CASES, D):
-        net = V1Net(**SMALL_A, **case).cuda()
+        net = DetectorNet(**SMALL_A, **case).cuda()
         net.load_state_dict(ref['sd0'])
         net.train()
         net, dnet = ddp.wrap_detection(net, ctx)
@@ -90,7 +90,7 @@ def _det_worker(rank, tmp):
 
 
 def test_detection_gradient_equals_full_batch():
-    from simcode.v1net.model import V1Net
+    from simcode.detector.model import DetectorNet
     _exact()
     S = _sim(4, 32)
     sc, = S.scenes(1)
@@ -98,7 +98,7 @@ def test_detection_gradient_equals_full_batch():
     for case in DET_CASES:
         f, t = S.make(sc)
         torch.manual_seed(1)
-        net = V1Net(**SMALL_A, **case).cuda()
+        net = DetectorNet(**SMALL_A, **case).cuda()
         _perturb(net)
         sd0 = {k: v.clone() for k, v in net.state_dict().items()}
         net.train()
@@ -146,7 +146,8 @@ def _js_out(o, ie):
 
 
 def _js_worker(rank, tmp):
-    from simcode.v1net import ddp, joint_learned as JL
+    from simcode.detector import ddp
+    from simcode.intensity_solve import widefield as JL
     ctx, D = _init(rank, tmp)
     jf = JL.JointLearnedNet.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cuda')
     red = ddp.Reducer()
@@ -166,10 +167,10 @@ def _js_worker(rank, tmp):
 
 
 def test_jsolve_gradient_equals_full_batch():
-    from simcode.v1net import joint_learned as JL
-    from simcode.v1net.infer import load_base
-    from simcode.v1net.train_jlearn import calibrate_inputs
-    from simcode.v1net.train_jlearn import prepare
+    from simcode.intensity_solve import widefield as JL
+    from simcode.detector.infer import load_base
+    from simcode.intensity_solve.train import calibrate_inputs
+    from simcode.intensity_solve.train import prepare
     _exact()
     A, _ = load_base(str(BASE))
     S = _sim(4, 64)

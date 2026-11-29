@@ -1,4 +1,4 @@
-"""simcode.v1net.bn_recal: BatchNorm running statistics re-estimated at fixed weights (CPU, a tiny random V1Net).
+"""simcode.detector.bn_recal: BatchNorm running statistics re-estimated at fixed weights (CPU, a tiny random DetectorNet).
 Run: python -m pytest tests/test_v1net_bn_recal.py"""
 import copy
 import pytest
@@ -9,10 +9,10 @@ TINY = dict(window=6, enable3D=True, unet_shared_features=(4, 8), unet_combiner_
 
 
 def nets():
-    from simcode.v1net.model import V1Net
-    from simcode.v1net.bn_recal import bn_layers
+    from simcode.detector.model import DetectorNet
+    from simcode.detector.bn_recal import bn_layers
     torch.manual_seed(0)
-    a = V1Net(**TINY)
+    a = DetectorNet(**TINY)
     b = copy.deepcopy(a)
     for k, m in enumerate(bn_layers(b)):            # different (garbage) stored moments in the copy
         m.running_mean.normal_(); m.running_var.uniform_(0.1, 5.); m.num_batches_tracked.fill_(1000 + k)
@@ -25,7 +25,7 @@ def batches(n=5, seed=1):
 
 
 def test_recal_cumulative_and_weights_fixed():
-    from simcode.v1net.bn_recal import recalibrate, bn_layers
+    from simcode.detector.bn_recal import recalibrate, bn_layers
     a, b = nets()
     params0 = {k: v.clone() for k, v in b.named_parameters()}
     first = bn_layers(a)[0]
@@ -47,7 +47,7 @@ def test_recal_cumulative_and_weights_fixed():
 
 
 def test_recal_needs_batches():
-    from simcode.v1net.bn_recal import recalibrate
+    from simcode.detector.bn_recal import recalibrate
     a, _ = nets()
     with pytest.raises(ValueError):
         recalibrate(a, [])

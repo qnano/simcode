@@ -1,8 +1,8 @@
-"""Detection rules on toy grids with known pairs (simcode.v1net.decode_rules)."""
+"""Detection rules on toy grids with known pairs (simcode.detector.candidates)."""
 import pytest
 import torch
 
-from simcode.v1net import decode_rules as DR
+from simcode.detector import candidates as DR
 
 
 def grid(spec, H=10, W=10, s=0.05, sz=0.05):
@@ -58,11 +58,3 @@ def test_deterministic_and_batch_independent():
     b = DR.merge(G2, p_min=0.5)
     assert all(torch.equal(a[k], b[k]) for k in a)
     assert (a['b'] == 0).sum() == (a['b'] == 1).sum() == 2
-
-
-def test_extra_merged():
-    G = grid(PAIR)
-    G['extra'] = torch.stack([G['N'], 2*G['N']]); G['sextra'] = torch.ones(2, 1, 10, 10)
-    r = DR.merge(G, p_min=0.5)
-    o = torch.argsort(r['x'])
-    assert torch.allclose(r['extra'][o][:, 1], torch.tensor([2000., 1000.]), atol=1e-2)

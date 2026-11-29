@@ -48,7 +48,7 @@ import torch.nn.functional as F
 
 from simcode.layers.blocks import ResBlock, norm_photons
 from simcode.psf import fourpi_component
-from .joint_learned import spd_solve, PatchTrunk
+from .widefield import spd_solve, PatchTrunk
 
 BASIS = ('inc', 'cr', 'ci', 'dx', 'dy', 'dz')
 EXPORT = BASIS + ('flat',)
@@ -249,7 +249,7 @@ class JointFourPi(nn.Module):
     def __init__(self, T=6, C=4, P=15, basis=BASIS, export_flat=True, nb_basis=('inc', 'cr', 'ci'), M=6, nb_r=11.5, n_irls0=3,
                  wch=48, wblk=4, ch=64, nblk=4, hidden=192, logw_clamp=4.0, learn_bg=True, ridge=1e-6, eps=1e-3, vread=VREAD,
                  bf16=True, a_range=(-1.0, 3.0), w_frames='per_frame', solve='field', logw_soft=False, logw_center=False, bg_qmax=0.0,
-                 weight_mode='logw', huber_tau=0.0):
+                 weight_mode='logw', huber_tau=0.0, ang=None, pattern_frames=None):
         super().__init__()
         if w_frames not in ('per_frame', 'shared'):
             raise ValueError(f"w_frames {w_frames!r}: 'per_frame' or 'shared'")
@@ -293,7 +293,16 @@ class JointFourPi(nn.Module):
         self.head = PatchTrunk(cin_e, self.nsc, T + C*self.K, ch, nblk, hidden)
         self.lut = None             # the 4Pi LUT (simcode.psf.fourpi_spline), set by the caller
         self.luts_angle = None      # optional per-angle LUTs [angle0, angle1] (excitation-angle dependent PSF); None = self.lut for every frame
-        self.ang = (0, 0, 0, 1, 1, 1)[:T] if T == 6 else (0,)*T
+        if ang is not None:
+            self.ang = tuple(int(a) for a in ang)
+        elif pattern_frames is not None:
+            aos = [0] * T
+            for a_idx, row in enumerate(pattern_frames):
+                for fr_idx in row:
+                    aos[int(fr_idx)] = a_idx
+            self.ang = tuple(aos)
+        else:
+            self.ang = (0, 0, 0, 1, 1, 1)[:T] if T == 6 else (0,) * T
 
     def kwargs(self):
         return dict(T=self.T, C=self.C, P=self.P, w_frames=self.w_frames, solve=self.solve_mode, basis=list(self.basis), export_flat=self.export_flat, nb_basis=list(self.nb_basis), M=self.M,

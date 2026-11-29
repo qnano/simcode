@@ -1,4 +1,4 @@
-"""V1Net 'detected' photon labels (simcode.v1net.sim6 photon_label): N / N_i = the photons rendered into the image.
+"""DetectorNet 'detected' photon labels (simcode.detector.sim photon_label): N / N_i = the photons rendered into the image.
 
 Needs CUDA and the m1809 v4 calibration + v1net_m1809 live args (skipped without them)."""
 import json
@@ -20,8 +20,8 @@ def live_args(tmp_path):
 def test_detected_label_matches_render_sum(tmp_path):
     """Sum of (frames - bg) of a FOV holding one bright emitter = its detected window photons (within the Poisson noise), and far from
     the model photons at z = 0.7 um."""
-    from simcode.v1net.sim6 import Sim6, W
-    S = Sim6(live_args(tmp_path), seed=3, batch=2, size=64, photon_label='detected')
+    from simcode.detector.sim import SimWindow, W
+    S = SimWindow(live_args(tmp_path), seed=3, batch=2, size=64, photon_label='detected')
     rs = S.live.gen.rs['0.5nM']
     assert rs.record_psf_sum
     dev = 'cuda'
@@ -40,7 +40,7 @@ def test_detected_label_matches_render_sum(tmp_path):
     assert torch.all((img - det).abs() < 4*sd + 0.002*det), (img, det)
     assert torch.all(det/model < 0.97)
     assert float((det/model)[-1]) < 0.6                             # z = 0.7 um: ~0.49 of the model photons on 41 x 41
-    # the labels of Sim6 apply the same factor per frame
+    # the labels of SimWindow apply the same factor per frame
     ps = g['psf_sum']
     assert ps.shape == g['phot'].shape and torch.all((ps > 0.3) & (ps < 1.0))
 
@@ -48,8 +48,8 @@ def test_detected_label_matches_render_sum(tmp_path):
 def test_default_labels_unchanged_and_detected_scaling(tmp_path):
     """Same seed: identical frames in both modes (the PSF-sum record draws no random numbers); default = 'model' labels;
     detected N_i = model N_i x psf_sum, N = sum N_i, the cut on the detected N, N_model = the model labels."""
-    from simcode.v1net.sim6 import Sim6, W
-    S = Sim6(live_args(tmp_path), seed=11, batch=4, size=64)       # default
+    from simcode.detector.sim import SimWindow, W
+    S = SimWindow(live_args(tmp_path), seed=11, batch=4, size=64)       # default
     assert S.photon_label == 'model' and not any(r.record_psf_sum for r in S.live.gen.all_rs())
 
     def run(mode, label_min):
@@ -76,4 +76,4 @@ def test_default_labels_unchanged_and_detected_scaling(tmp_path):
     assert float((lx['N']/lm0['N']).median()) < 0.8
     assert torch.equal(l150['x'], lx['x'][lx['N'] >= 150])          # the cut applies to the detected photons
     with pytest.raises(ValueError):
-        Sim6(live_args(tmp_path), seed=1, batch=1, size=16, photon_label='total')
+        SimWindow(live_args(tmp_path), seed=1, batch=1, size=16, photon_label='total')

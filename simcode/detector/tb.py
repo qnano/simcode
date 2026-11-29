@@ -38,9 +38,9 @@ def detections(out, p_th=0.5, model=None, rule=None):
     """Detections of the pipeline's default rule (offset-aware merging, simcode.v1net.decode_rules via infer.window_rows) with merged
     p >= p_th -> est [n, C] in the network's column layout (p, mu ..., sigma ...), frame index [n]."""
     from .infer import window_rows
-    from .decode_rules import layout
+    from .candidates import layout
     r = window_rows(out.detach().float(), p_min=p_th, model=model, rule=rule)
-    n = model.gmm_params if model is not None else layout(out.shape[2])[0]
+    n = model.gmm_params if model is not None else layout(out.shape[2])
     cols = [r['p']] + [r[k] for k in ('x', 'y', 'z', 'bg', 'N')]
     if n > 5 and r['Ni'] is not None: cols += [r['Ni'][:, i] for i in range(r['Ni'].shape[1])]
     cols += [r[k] for k in ('sx', 'sy', 'sz')] + [torch.zeros_like(r['p']), r['sN']]

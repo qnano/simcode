@@ -4,7 +4,7 @@ the per-movie channel registration (stage registration, in situ) runs after the 
 multi-channel widefield movie (two-colour, biplane) is not part of the pipeline yet."""
 from simcode.setups.base import Setup
 
-STAGES = ['order', 'camera', 'spots', 'cammaps', 'tracks', 'beads', 'psf', 'train', 'process', 'report']
+STAGES = ['camera', 'spots', 'cammaps', 'tracks', 'beads', 'psf', 'train', 'process', 'report']
 
 
 class WidefieldSetup(Setup):
@@ -24,7 +24,7 @@ class WidefieldSetup(Setup):
 
     def stages(self, c):
         if c.get('channels') and len(c['channels']) > 1:
-            return ['order', 'camera', 'registration']
-        if c['psf']['file']: return ['order', 'psf', 'train', 'process', 'report']
+            return ['camera', 'registration']
+        if c['psf']['file']: return ['psf', 'train', 'process', 'report']
         return list(STAGES)
 

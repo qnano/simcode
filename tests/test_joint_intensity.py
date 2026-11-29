@@ -1,9 +1,9 @@
-"""simcode.v1net.joint_intensity: the joint pure-intensity fit at known positions (CPU; the m1809 v4 calibration spline)."""
+"""simcode.intensity_solve.irls: the joint pure-intensity fit at known positions (CPU; the m1809 v4 calibration spline)."""
 import os
 import pytest
 import torch
 
-from simcode.v1net import joint_intensity as JI
+from simcode.intensity_solve import irls as JI
 
 CALIB = '/mnt/data/dmdsf/simcode2_out/m1809_retrain_0fea4ac_joint/calib_z0700.psf.zip'
 pytestmark = pytest.mark.skipif(not os.path.exists(CALIB), reason='m1809 calibration not available')

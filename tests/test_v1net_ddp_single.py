@@ -1,4 +1,4 @@
-"""Single-process training is unchanged by the data-parallel option (simcode.v1net.ddp): python -m <trainer> (train6,
+"""Single-process training is unchanged by the data-parallel option (simcode.detector.ddp): python -m <trainer> (train6,
 train_jlearn, train) on a tiny config gives bit-identical weights and logged losses with the code before the DDP commits (git
 archive of the parent of the commit that added simcode/v1net/ddp.py), same config / seeds, on one GPU (CUDA_VISIBLE_DEVICES), deterministic CUDA kernels (both runs).
 Skipped without CUDA, the m1809 files, or before ddp.py is committed."""

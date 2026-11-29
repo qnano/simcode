@@ -40,11 +40,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
-from . import patch_int as PI
-from . import joint_intensity as JI
+from . import templates as PI
+from . import irls as JI
 from . import sparse_gram as SG
-
-T = 6
 
 
 # ------------------------------------------------------------------------------------------------ linear algebra
@@ -129,7 +127,7 @@ class JointLearnedNet(nn.Module):
     """The excess-variance joint intensity solve (module doc). forward(frames, head, feat, bgA, det, jf, rn2) with jf = make_fitter(...)."""
     NHEAD = 11
 
-    def __init__(self, T=T, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
+    def __init__(self, T=6, S=21, wch=48, wblk=4, ch=64, nblk=4, n_proj=16, hidden=192, n_feat=256, bg_poly=3, n_irls0=3,
                  ridge=1e-6, eps=1e-3, bf16=True, input_scale=0.01, input_offset=3., huber_tau=3.5, scale_free=True, P_head=None,
                  bg_sanitize=True, **stored):
         super().__init__()
@@ -398,11 +396,11 @@ def fraction_slope_t(I, Ig, min_frac=0.1, red=None):
 
 
 def jsolve_loss(o, Ig, w_slope=0., slope_bins=None, slope_min=20, w_ve=0., red=None):
-    """nll_full / 6 (+ the slope term, + w_ve x mean log(1 + ve_ratio)) -> loss, parts. red (simcode.v1net.ddp.Reducer, data-parallel
+    """nll_full / T (+ the slope term, + w_ve x mean log(1 + ve_ratio)) -> loss, parts. red (simcode.detector.ddp.Reducer, data-parallel
     training; default None): every mean over the emitters of all ranks."""
     nll, _ = PI.nll_full(Ig, o['I'], o['L'])
     m = red.mean(nll) if red is not None else nll.mean()
-    loss, parts = m/6, dict(nll=float(m.detach()))
+    loss, parts = m / max(int(Ig.shape[1]), 1), dict(nll=float(m.detach()))
     st, sp = slope_term(o['I'], Ig, w_slope, slope_bins, slope_min, red=red)
     parts.update(sp)
     if st is not None:

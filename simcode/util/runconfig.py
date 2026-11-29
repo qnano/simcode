@@ -35,17 +35,12 @@ Re-run with exactly the settings of a record: python -m simcode.run --config <ru
 import contextlib, hashlib, json, os, platform, shlex, socket, subprocess, sys, time
 import numpy as np
 from simcode import config
-from simcode.util.legacy_names import RUN_RECORD_FORMAT1_KEYS, RUN_RECORD_FORMAT1_FIXED
 
 FORMAT = 'simcode.run_config/2'
-# format 1 (records written before 2026-11-15; key names in util/legacy_names.py): load / update read it and convert the names (upgrade)
 NAME = 'run_config.json'
 REPO = str(config.REPO)
-FRAME_ORDER = ('blocked: frame f = pattern step f % 6 = orientation (f % 6) // 3, phase step f % 3 (2 orientations x 3 steps); '
-               'windows of 6 frames starting every 3 frames')
-# arguments of simcode.run that define the results (the others: out, claim, redo, config)
-# (intensity_map: an option 2026-11-19 only, now always on; a record's value is not passed)
-RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb', 'phot_scale', 'cov_scale_fit')
+RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb',
+              'phot_scale', 'cov_scale_fit', 'pattern_frames', 'per_step_drift')
 
 
 def now():
@@ -260,7 +255,7 @@ def calib_record(path):
     return r
 
 
-def movie_record(path, nframes=0, chunk=6000, chunk_list=''):
+def movie_record(path, nframes=0, chunk=6000, chunk_list='', pattern_frames=None):
     p = os.path.abspath(os.path.expanduser(path))
     m = None
     try:
@@ -268,7 +263,8 @@ def movie_record(path, nframes=0, chunk=6000, chunk_list=''):
         m = open_movie(p); nf = min(m.n, nframes) if nframes else m.n
         chunks = [int(v) for v in chunk_list.split(',')] if chunk_list else list(range(0, nf, chunk))
         return dict(path=p, parts=[file_record(q) for q in m.parts], n_frames=int(m.n), frame_shape=[int(v) for v in m.shape[-2:]],
-                    frames_processed=int(nf), chunk=int(chunk), chunks=chunks, frame_order=FRAME_ORDER)
+                    frames_processed=int(nf), chunk=int(chunk), chunks=chunks,
+                    pattern_frames=pattern_frames or [[0, 1, 2], [3, 4, 5]])
     except Exception as e:
         return dict(path=p, error=f'{type(e).__name__}: {e}')
     finally:
@@ -356,28 +352,10 @@ def locked(out, name=NAME, wait=True):
         yield
 
 
-def upgrade(R):
-    """a record of format 1 -> the present format (file keys renamed, legacy_names.RUN_RECORD_FORMAT1_*); other records unchanged"""
-    if not R or R.get('format') != 'simcode.run_config/1': return R
-    ren = lambda d: {RUN_RECORD_FORMAT1_KEYS.get(k, k): v for k, v in d.items()} if isinstance(d, dict) else d
-    R = dict(R, format=FORMAT, converted_from='simcode.run_config/1')
-    if 'settings' in R: R['settings'] = ren(R['settings'])
-    if isinstance(R.get('fixed'), dict):
-        R['fixed'] = {RUN_RECORD_FORMAT1_FIXED.get(k, k): v for k, v in R['fixed'].items()}
-        if isinstance(R['fixed'].get('solve_c'), str): R['fixed']['solve_c'] = R['fixed']['solve_c'].replace('/ p2_cal,', '/ cal_pass2,')
-    if isinstance(R.get('model'), dict):
-        R['model'] = dict(R['model'], definition=ren(R['model'].get('definition')), files=ren(R['model'].get('files') or {}))
-    if R.get('earlier_settings'):
-        R['earlier_settings'] = [dict(e, settings=ren(e.get('settings')),
-                                      model=dict(e['model'], definition=ren(e['model'].get('definition')), files=ren(e['model'].get('files') or {}))
-                                      if isinstance(e.get('model'), dict) else e.get('model')) for e in R['earlier_settings']]
-    return R
-
-
 def load(path):
-    """a run_config.json, or the one of a run directory (a format-1 record converted, upgrade)"""
+    """Load run_config.json (or the one inside a run directory)."""
     if os.path.isdir(path): path = os.path.join(path, NAME)
-    return upgrade(json.load(open(path)))
+    return json.load(open(path))
 
 
 def _yaml_text(R):
@@ -401,7 +379,7 @@ def update(out, fn):
     """locked read-modify-write of <out>/run_config.json; fn(record or None) -> record"""
     with locked(out):
         p = os.path.join(out, NAME)
-        try: R = upgrade(json.load(open(p)))
+        try: R = json.load(open(p))
         except (OSError, ValueError): R = None
         R = fn(R); write(out, R)
     return R

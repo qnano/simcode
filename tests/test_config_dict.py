@@ -145,12 +145,12 @@ def test_python_loader_and_schema():
 
 def test_schema_of_derived_config():
     base = ConfigDict(movie='m.tif', out='o', optics=dict(pixel_um=0.065), pattern=dict(pattern_frames=[[0, 2, 4], [1, 3, 5]]))
-    c = base.updated(name='x', train=dict(steps=dict(detector=5)), camera=dict(offset_adu=np.float32(100.0)), process=dict(crop=(5, 5, 390)))
+    c = base.updated(name='x', train=dict(photon_scale=0.8), camera=dict(offset_adu=np.float32(100.0)), process=dict(crop=(5, 5, 390)))
     r = AC.load(c)
     assert type(r) is dict and r['optics']['pixel_um'] == 0.065 and r['optics']['NA'] == 1.49 and r['_file'] is None
     assert r['camera']['offset_adu'] == 100.0 and type(r['camera']['offset_adu']) is float and r['process']['crop'] == [5, 5, 390]
-    assert r['train']['steps'] == dict(AC.DEFAULTS['train']['steps'], detector=5) and AC.needs_reorder(r)
-    assert r == AC.load(c.to_dict()) and c.train.steps == dict(detector=5)     # same as the dict form; the input is not changed
+    assert r['train']['photon_scale'] == 0.8 and AC.slot_of_frame(r) == [0, 3, 1, 4, 2, 5]
+    assert r == AC.load(c.to_dict()) and c.train.photon_scale == 0.8        # same as the dict form; the input is not changed
     assert AC.load(r) == r                                                # a resolved config resolves to itself
     with tempfile.TemporaryDirectory() as d:                              # same as the yaml / json forms
         for ext in ('yaml', 'json'):
@@ -160,7 +160,11 @@ def test_schema_of_derived_config():
     assert 'spots.thrr' in str(e)
     raises(KeyError, AC.load, c.updated(colour=1))
     raises(ValueError, AC.load, base)                                     # name is required
-    raises(ValueError, AC.load, c.updated(pattern=dict(pattern_frames=[[0, 1, 2, 3], [4, 5, 6, 7]])))   # validate(): 2 x 3 only
+    # Arbitrary valid pattern_frames layouts (e.g. 2x4, 3x3) are accepted; <3 steps or duplicate indices raise ValueError
+    assert AC.load(c.updated(pattern=dict(pattern_frames=[[0, 1, 2, 3], [4, 5, 6, 7]])))['pattern']['pattern_frames'] == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    assert AC.load(c.updated(pattern=dict(pattern_frames=[[0, 1, 2], [3, 4, 5], [6, 7, 8]])))['pattern']['pattern_frames'] == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+    raises(ValueError, AC.load, c.updated(pattern=dict(pattern_frames=[[0, 1], [2, 3]])))
+    raises(ValueError, AC.load, c.updated(pattern=dict(pattern_frames=[[0, 0, 2], [3, 4, 5]])))
     raises(ValueError, AC.load, c.updated(name=1809))
 
 
@@ -194,14 +198,14 @@ def test_pipeline_class():
             assert p._stage_name(p.estimate_psf) == 'psf' and p._stage_name('estimate_psf') == 'psf' and p._stage_name('psf') == 'psf'
             raises(ValueError, p._stage_name, 'nope'); raises(ValueError, p.run, only=['nope'])
             ran = []
-            p._st_order = lambda: ran.append('order') or dict(checks=[])
-            p._st_camera = lambda: ran.append('camera') or dict(checks=[dict(name='c', value=1, ok=False)])
-            assert p.determine_frame_order()['stage'] == 'order' and p.done('order')
-            p.determine_frame_order(); assert ran == ['order']             # finished: skipped
-            p.determine_frame_order(redo=True); assert ran == ['order', 'order']
-            raises(P.StageFailed, p.calibrate_camera); assert not p.done('camera')
-            p.run(only=[p.determine_frame_order, p.calibrate_camera], redo=[p.calibrate_camera], force=True)
-            assert ran == ['order', 'order', 'camera', 'camera'] and p.done('camera')
+            p._st_camera = lambda: ran.append('camera') or dict(checks=[])
+            p._st_spots = lambda: ran.append('spots') or dict(checks=[dict(name='c', value=1, ok=False)])
+            assert p.calibrate_camera()['stage'] == 'camera' and p.done('camera')
+            p.calibrate_camera(); assert ran == ['camera']             # finished: skipped
+            p.calibrate_camera(redo=True); assert ran == ['camera', 'camera']
+            raises(P.StageFailed, p.find_spots); assert not p.done('spots')
+            p.run(only=[p.calibrate_camera, p.find_spots], redo=[p.find_spots], force=True)
+            assert ran == ['camera', 'camera', 'spots', 'spots'] and p.done('spots')
             raises(FileNotFoundError, p.run_dir)
         finally:
             for l, was in zip(link, pre):
@@ -217,25 +221,25 @@ def test_dependency_chain():
         ran, n = [], [0]
         def pipe(**over):
             p = P.LocalizationPipeline(dict(dict(name='depchain', movie=movie, out=os.path.join(d, 'out')), **over), log=lambda *a: None)
-            def order():
-                ran.append('order'); open(os.path.join(p.dir('order'), 'a.txt'), 'w').write(f'order {n[0]}'); return dict(checks=[])
             def camera():
-                ran.append('camera'); open(os.path.join(p.dir('camera'), 'c.txt'), 'w').write('camera'); return dict(checks=[])
-            p._st_order, p._st_camera = order, camera
+                ran.append('camera'); open(os.path.join(p.dir('camera'), 'a.txt'), 'w').write(f'camera {n[0]}'); return dict(checks=[])
+            def spots():
+                ran.append('spots'); open(os.path.join(p.dir('spots'), 'c.txt'), 'w').write('spots'); return dict(checks=[])
+            p._st_camera, p._st_spots = camera, spots
             return p
         try:
-            run = lambda **over: pipe(**over).run(only=['order', 'camera'])
-            run(); assert ran == ['order', 'camera']
-            run(); run(gpus=[3]); assert ran == ['order', 'camera']                       # up to date; gpus is not a setting
-            os.remove(os.path.join(d, 'out', 'order', 'a.txt'))
-            run(); assert ran == ['order', 'camera', 'order']                             # output missing: order again, same output
-            assert os.path.isdir(os.path.join(d, 'out', 'order.previous'))
-            n[0] = 1; open(os.path.join(d, 'out', 'order', 'a.txt'), 'w').write('edited')
-            run(); assert ran[3:] == ['order', 'camera']                                   # output changed -> order, then camera
-            run(camera=dict(gain_e_per_adu=0.5)); assert ran[5:] == ['camera']            # a camera setting: camera only
+            run = lambda **over: pipe(**over).run(only=['camera', 'spots'])
+            run(); assert ran == ['camera', 'spots']
+            run(); run(gpus=[3]); assert ran == ['camera', 'spots']                       # up to date; gpus is not a setting
+            os.remove(os.path.join(d, 'out', 'camera', 'a.txt'))
+            run(); assert ran == ['camera', 'spots', 'camera']                             # output missing: camera again, same output
+            assert os.path.isdir(os.path.join(d, 'out', 'camera.previous'))
+            n[0] = 1; open(os.path.join(d, 'out', 'camera', 'a.txt'), 'w').write('edited')
+            run(); assert ran[3:] == ['camera', 'spots']                                   # output changed -> camera, then spots
+            run(spots=dict(thr=4.0)); assert ran[5:] == ['spots']                          # a spots setting: spots only
             open(movie, 'w').write('movie 2, longer')
-            run(camera=dict(gain_e_per_adu=0.5)); assert ran[6:] == ['order', 'camera']   # the movie changed
-            assert pipe().stale('camera') == ['settings changed: camera']
+            run(spots=dict(thr=4.0)); assert ran[6:] == ['camera', 'spots']               # the movie changed
+            assert pipe().stale('spots') == ['settings changed: spots']
         finally:
             if not pre and os.path.islink(link): os.remove(link)
 

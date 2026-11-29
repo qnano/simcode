@@ -206,18 +206,19 @@ def build_table(out, tag, px_nm=PX_NM_DEFAULT, drift=None, *, kind='net', crop=N
         T.update(z=f(zc[0]), sz=R[zc[1]].astype(np.float32), cov_xz=R[zc[2]].astype(np.float32), cov_yz=R[zc[3]].astype(np.float32),
                  z_prior=f('z_prior'))
     else: zinfo = ''
+    n_win = int(T['I'].shape[1]) if T['I'].ndim == 2 else 6
     T['good'] = T['p'] >= P_GOOD
     T['sel'] = phase_thr(T['p'], T['x'], T['y'], T['photons'])
-    T['disjoint'] = T['frame'] % 6 == 0
+    T['disjoint'] = T['frame'] % n_win == 0
     if p2: T['p1_index'] = pass1_index(out, R)
-    if p2 and 'p2_only' in R:      # pass-2 files of a run with a pattern-aware detection network (removed; earlier runs): no pass-1 detection
+    if p2 and 'p2_only' in R:
         T['p2_only'] = R['p2_only'].astype(bool)
     xc, yc = T['x'], T['y']
     if drift is not None:
         d = np.load(drift, allow_pickle=True)
         if isinstance(d, np.lib.npyio.NpzFile):
             d = d['R'].item()['drift_full'] if 'R' in d.files else d['drift']
-        fi = np.clip(T['frame'] + 3, 0, len(d) - 1)
+        fi = np.clip(T['frame'] + n_win // 2, 0, len(d) - 1)
         xc = T['x'] - d[fi, 0]; yc = T['y'] - d[fi, 1]
         T['x_dc'] = xc; T['y_dc'] = yc
     ii = np.nonzero(T['good'] & in_crop(xc, yc, crop))[0]

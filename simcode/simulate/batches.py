@@ -67,12 +67,21 @@ def z_target_px(z_um, sim):
 
 class TrainingBatches:
     def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None, photon_scale=1., bright_tail=True, bgr=None,
-                 preset=None):
-        # preset (2026-11-26): None = the two presets, one drawn per batch (unchanged); 'wide' = ONE regime: every FOV draws its own
-        # pattern / background / emitter-variation settings from ranges covering both presets (acquisition.WIDE; emitter_batch only)
+                 preset=None, pattern_frames=None):
         if preset not in (None, 'wide'): raise ValueError(f"preset {preset!r}: None (the two presets) or 'wide'")
         self.preset = preset
-        self.bgr = None if bgr is None else tuple(float(v) for v in bgr)     # scene background range (e-/px/frame), None: the method default (1, 30)
+        self.pattern_frames = [[int(v) for v in row] for row in pattern_frames] if pattern_frames is not None else None
+        if self.pattern_frames is not None:
+            self.n_frames = sum(len(row) for row in self.pattern_frames)
+            aos = [0] * self.n_frames
+            for a_idx, row in enumerate(self.pattern_frames):
+                for fr_idx in row:
+                    aos[int(fr_idx)] = a_idx
+            self.angle_of_step = aos
+        else:
+            self.n_frames = 6
+            self.angle_of_step = [0, 0, 0, 1, 1, 1]
+        self.bgr = None if bgr is None else tuple(float(v) for v in bgr)
         if self.bgr is not None and not (0 < self.bgr[0] <= self.bgr[1]): raise ValueError('bgr must be 0 < lo <= hi')
         self.photon_scale = float(photon_scale)
         if not math.isfinite(self.photon_scale) or self.photon_scale <= 0:
@@ -98,6 +107,9 @@ class TrainingBatches:
             if preset == 'wide':
                 self.rs['wide'] = AcquisitionSim('wide', H, W, T, seed=seed, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF)
                 self.rs['wide'].sim = self.rs['0.5nM'].sim; self.rs['wide'].psfs = self.rs['0.5nM'].psfs
+        if self.pattern_frames is not None:
+            for rs in self.all_rs():
+                rs.p['pattern_frames'] = self.pattern_frames
         self.H, self.W, self.T = H, W, T
         self.p_std = p_std
         if p_std is not None:      # pass-2 setup (illumination_batch)

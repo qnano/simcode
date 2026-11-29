@@ -189,7 +189,7 @@ def test_config_names():
     sets = [k for k in S if not k.startswith('_')]
     for n in sets:
         N = config.model_set(n)
-        assert not set(N) & set(config.REMOVED_KEYS + config.OLD_KEYS), (n, N)      # no first-design / real-data-calibration keys
+        assert N['name'] == n
     for ds, D in config.production()['datasets'].items():
         assert not D['model'] or D['model'] in sets
         assert os.path.exists(os.path.join(config.REPO, 'models', D['calib'])), D['calib']

@@ -1,6 +1,6 @@
 import pytest
 import torch
-from simcode.v1net.joint_intensity import nnls
+from simcode.intensity_solve.irls import nnls
 
 
 def test_cap_reports_each_system():

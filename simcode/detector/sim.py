@@ -19,17 +19,17 @@ import torch
 
 from .model import build_targets
 
-W = 6
 
-
-class Sim6:
+class SimWindow:
+    """Live SIM scenes as T-frame-window batches for DetectorNet and JointLearnedNet (supports any number of pattern frames T)."""
     def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', label_min=None, photon_label='model'):
-        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected' (module doc)"""
+        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected'"""
         if photon_label not in ('model', 'detected'):
             raise ValueError(f"photon_label {photon_label!r}: 'model' or 'detected'")
         self.photon_label = photon_label
         from simcode.simulate.live import SimLive
         self.live = SimLive(args_json, seed, batch, size=size, halo=halo)
+        self.T = int(getattr(self.live.gen, 'n_frames', 6))
         self.mid = 1          # index of the input window in the scene (3 windows: blinking context)
         self.halo, self.size, self.batch, self.seed, self.device = self.live.halo, self.live.size, self.live.batch, seed, device
         self.min_on, self.min_phot = self.live.min_on, self.live.label_min if label_min is None else float(label_min)
@@ -37,6 +37,10 @@ class Sim6:
         if photon_label == 'detected':
             for rs in self.live.gen.all_rs():
                 rs.record_psf_sum = True
+
+    def window_frames(self, scene):
+        """Extract the centre T-frame window [B, T, H, W] (float32) from a simulated scene."""
+        return scene['frames'][:, self.mid * self.T:(self.mid + 1) * self.T].float()
 
     def scenes(self, n, seed=None):
         with torch.random.fork_rng():
@@ -84,10 +88,10 @@ class Sim6:
                 yield scene
 
     def labels(self, scene):
-        """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, 6], bg, onf, bgi [n, 6] (per-frame bg at the pixel),
-        rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, 6] with photon_label 'detected') (tensors on the scene's device)."""
-        g, h, mid = scene['gt'], self.halo, self.mid
-        sl = slice(mid*W, (mid + 1)*W)
+        """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, T], bg, onf, bgi [n, T] (per-frame bg at the pixel),
+        rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device)."""
+        g, h, mid, T = scene['gt'], self.halo, self.mid, self.T
+        sl = slice(mid * T, (mid + 1) * T)
         frames = scene['frames'][:, sl]
         side = frames.shape[-1]
         phot = g['phot'][:, sl]
@@ -134,17 +138,22 @@ class Sim6:
         return act, out
 
     def angles(self, scene):
-        """[B, 6] pattern angle (step // 3) of every frame of the input window."""
-        return (scene['steps'][:, self.mid*W:(self.mid + 1)*W]//3).long()
+        """[B, T] pattern angle of every frame of the input window."""
+        T = self.T
+        st = scene['steps'][:, self.mid * T:(self.mid + 1) * T].long()
+        aos = getattr(self.live.gen, 'angle_of_step', None)
+        if aos is not None:
+            return torch.as_tensor(aos, device=st.device, dtype=torch.long)[st]
+        return (st // 3).long()
 
     def supervised_grid(self, tensor):
         h = self.halo
         return tensor[..., h:-h, h:-h] if h else tensor
 
     def make(self, scene):
-        """-> (frames [B, 6, H, W], targets (x, y, z, bg, N))"""
+        """-> (frames [B, T, H, W], targets (x, y, z, bg, N))"""
         lab = self.labels(scene)
-        frames = scene['frames'][:, self.mid*W:(self.mid + 1)*W].float()
+        frames = self.window_frames(scene)
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
         return frames, build_targets(act, xyz, p['bg'], p['N'])

@@ -1,9 +1,9 @@
-"""Data-parallel training end to end (simcode.v1net.ddp), the real trainers on tiny configs, 2 ranks on ONE GPU (torchrun, gloo with
+"""Data-parallel training end to end (simcode.detector.ddp), the real trainers on tiny configs, 2 ranks on ONE GPU (torchrun, gloo with
 CUDA tensors: SIMCODE_DDP_BACKEND=gloo, SIMCODE_DDP_DEVICE=0):
 train6 (detection network), train_jlearn (joint intensity solve) and train (plain trainer)
 run under torchrun, write their outputs on rank 0 only, resume from their last.ckpt (under torchrun and in a single process), and the
 saved weights load strictly (no 'module.' prefix) into the single-process model and the pipeline loaders (infer.load_model,
-load_jsolve, V1AltFront's JointLearnedNet construction). Bit identity of the single-process path:
+load_jsolve, WidefieldFront's JointLearnedNet construction). Bit identity of the single-process path:
 test_v1net_ddp_single.py.
 Run with CUDA_VISIBLE_DEVICES=<one GPU>; skipped without CUDA or the m1809 files."""
 import json
@@ -54,7 +54,7 @@ def _train(trainer, out, steps, ddp, root=ROOT, deterministic=False):
     head = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node', '2', '-m'] if ddp else \
         ([sys.executable, '-c', DETERMINISTIC] if deterministic else [sys.executable, '-m'])
     env = dict(_env(root), CUBLAS_WORKSPACE_CONFIG=':4096:8') if deterministic else _env(root)
-    r = subprocess.run(head + [f'simcode.v1net.{trainer}', '--config', str(out.parent/f'{out.name}.json')], cwd=out.parent,
+    r = subprocess.run(head + [f'simcode.detector.{trainer}', '--config', str(out.parent/f'{out.name}.json')], cwd=out.parent,
                        env=env, capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-6000:]
     return [json.loads(l) for l in (out/'train.log').read_text().splitlines()]
@@ -63,17 +63,17 @@ def _train(trainer, out, steps, ddp, root=ROOT, deterministic=False):
 def _load_pipeline(trainer, out):
     """the saved weights through the pipeline's loaders (strict state dict loads)."""
     w = str(out/WEIGHTS[trainer])
-    if trainer == 'train':          # the plain trainer's v1net.json has no stage: the bare V1Net
-        from simcode.v1net.model import V1Net
+    if trainer == 'train':          # the plain trainer's v1net.json has no stage: the bare DetectorNet
+        from simcode.detector.model import DetectorNet
         M = json.loads((out/'v1net.json').read_text())
-        net = V1Net(**M['model']).cuda(); net.load_state_dict(torch.load(w, map_location='cuda'))
+        net = DetectorNet(**M['model']).cuda(); net.load_state_dict(torch.load(w, map_location='cuda'))
         return net.state_dict()
     if trainer == 'train6':
-        from simcode.v1net.infer import load_model
+        from simcode.detector.infer import load_model
         net, M = load_model(w, dev='cuda', allow_base=True)
         return net.state_dict()
-    from simcode.v1net import joint_learned as JL
-    from simcode.v1net.train_jlearn import load_jsolve
+    from simcode.intensity_solve import widefield as JL
+    from simcode.intensity_solve.train import load_jsolve
     _, C, _, M = load_jsolve(w)
     C2 = JL.JointLearnedNet(**M['model']).cuda(); C2.load_state_dict(torch.load(w, map_location='cuda'))
     return C2.state_dict()

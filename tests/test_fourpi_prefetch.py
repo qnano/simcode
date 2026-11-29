@@ -1,4 +1,4 @@
-"""Scene prefetch (simcode.v1net.prefetch) on the 4Pi trainers: the 4Pi detection network (train6 with Sim4Pi6) and the 4Pi joint
+"""Scene prefetch (simcode.detector.prefetch) on the 4Pi trainers: the 4Pi detection network (train6 with Sim4Pi) and the 4Pi joint
 intensity solve (train_jsolve4pi, default 2 workers; the older key 'prefetch' still accepted):
   * the prefetched batches = the in-process stream, bit for bit, from a resume step (2 workers);
   * train_jsolve4pi end to end, prefetch_workers 0 vs 2 (and the legacy 'prefetch' key), 2 steps + a resume to 4, deterministic kernels:
@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_fourpi_ddp as F
 from test_v1net_prefetch import same, DET_SHIM
 
-from simcode.v1net import prefetch as PF
+from simcode.detector import prefetch as PF
 
 BASE = os.path.expanduser('~/simcode2/out/4pi_final/smoke/det/v1net.pt')        # a small-run 4Pi detection network (bg_frames 6)
 pytestmark = F.pytestmark + [pytest.mark.skipif(not os.path.exists(BASE), reason='4Pi smoke detection network not available')]
@@ -34,11 +34,11 @@ def _compare(source, local, start, stop, n=2):
 
 
 def test_stream_train6_fourpi(tmp_path):
-    from simcode.v1net import train6 as M
+    from simcode.detector import train as M
     cfg = dict(live=F._live(tmp_path), batch=2, size=32, halo=0, label_min=150, photon_label='detected', stage='base', mix_presets=1,
                model={k: v for k, v in SMALL_A.items() if k != 'bg_frames'})
     S = M.make_sim(cfg, 20261128, cfg['batch'])
-    assert type(S).__name__ == 'Sim4Pi6'
+    assert type(S).__name__ == 'Sim4Pi'
     start, stop = 3, 7
     local = ((step, S.make(sc)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=1), start))
     _compare(functools.partial(M.prefetch_source, cfg, 20261128, cfg['batch']), local, start, stop)
@@ -54,13 +54,13 @@ def _js_cfg(live, **kw):
 
 
 def test_stream_jsolve4pi(tmp_path):
-    from simcode.v1net import train_jsolve4pi as M
-    from simcode.v1net.infer import load_base
-    from simcode.v1net.sim4pi import Sim4Pi6
+    from simcode.intensity_solve import train_fourpi as M
+    from simcode.detector.infer import load_base
+    from simcode.detector.sim4pi import Sim4Pi
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True      # the trainer's settings
     cfg = _js_cfg(F._live(tmp_path))
     A, _ = load_base(BASE, 'cuda')
-    S = Sim4Pi6(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=0, label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    S = Sim4Pi(cfg['live'], cfg['seed'], cfg['batch'], size=cfg['size'], halo=0, label_min=cfg['label_min'], photon_label=cfg['photon_label'])
     start, stop = 2, 6
     local = ((step, M.prepare(S, A, sc, cfg, None)) for step, sc in enumerate(S.training_scenes(stop - start, start), start))
     _compare(functools.partial(M.prefetch_source, cfg, cfg['seed'], cfg['batch']), local, start, stop)
@@ -73,7 +73,7 @@ def _run(out, steps, live, **kw):
     shim = out.parent/'det_shim.py'; shim.write_text(DET_SHIM)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(F.ROOT), os.path.expanduser('~/tpsf_cc0ce45')]), OMP_NUM_THREADS='2',
                CUBLAS_WORKSPACE_CONFIG=':4096:8')
-    r = subprocess.run([sys.executable, str(shim), 'simcode.v1net.train_jsolve4pi', '--config', str(cj)], cwd=out.parent, env=env,
+    r = subprocess.run([sys.executable, str(shim), 'simcode.intensity_solve.train_fourpi', '--config', str(cj)], cwd=out.parent, env=env,
                        capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-6000:]
     return [json.loads(l) for l in (out/'train.log').read_text().splitlines()]

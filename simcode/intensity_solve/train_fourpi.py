@@ -41,13 +41,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .train import lr_at, run_tag, torch_backend
-from .sim4pi import Sim4Pi6
-from . import patch_int as PI
-from . import joint_learned as JL
-from . import joint_fourpi as J4
-from . import ddp
-from . import prefetch
+from simcode.detector.train import lr_at, run_tag, torch_backend
+from simcode.detector.sim4pi import Sim4Pi
+from simcode.detector import ddp, prefetch
+from . import templates as PI
+from . import widefield as JL
+from . import fourpi as J4
 
 
 def lut_of(psf, work=None, dev='cuda'):
@@ -100,11 +99,11 @@ def prepare(S, A, sc, cfg, calibration):
 def prefetch_source(cfg, seed, batch, steps):
     """(prefetch worker) scene simulation + prepare (labels, frozen detection network, native geometry, background start, matching,
     own images) of the absolute steps, as the in-process loop (own frozen detection network)"""
-    from .infer import load_base
-    from .sigma_scale import load as load_scale
+    from simcode.detector.infer import load_base
+    from simcode.detector.sigma_scale import load as load_scale
     A, _ = load_base(cfg['base'], 'cuda')
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
-    S = Sim4Pi6(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    S = Sim4Pi(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
     for sc in prefetch.step_scenes(S, steps):
         yield prepare(S, A, sc, cfg, calibration)
 
@@ -129,7 +128,7 @@ def main(argv=None):
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'
-    from .infer import load_base
+    from simcode.detector.infer import load_base
     A, MA = load_base(cfg['base'], dev)
     live = json.loads(Path(cfg['live']).read_text())
     psf = cfg['psf'] or live['psf']
@@ -141,12 +140,12 @@ def main(argv=None):
     if pa1:
         J.luts_angle = [J.lut, lut_of(pa1, live.get('work'), dev)]
     kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
-    S = Sim4Pi6(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), **kw)
-    from .sigma_scale import load as load_scale
+    S = Sim4Pi(cfg['live'], ctx.seed(cfg['seed']), ctx.batch(cfg), **kw)
+    from simcode.detector.sigma_scale import load as load_scale
     calibration = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
     V = []
     if ctx.main:        # validation: rank 0 only, the config batch
-        Sv = Sim4Pi6(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
+        Sv = Sim4Pi(cfg['live'], cfg['seed'] + 7, cfg['batch'], **kw)
         V = [prepare(Sv, A, sc, cfg, calibration) for sc in Sv.scenes(cfg['val_batches'], seed=Sv.seed)]
     opt = torch.optim.AdamW([p for p in J.parameters() if p.requires_grad], lr=cfg['lr'], weight_decay=cfg['weight_decay'])
     start, ck = 0, out/'last.ckpt'
@@ -286,7 +285,7 @@ class Profile:
 
 def load_jsolve4pi(weights, dev='cuda'):
     """jsolve4pi.pt (+ jsolve4pi.json next to it) -> (detection network A in eval mode, JointFourPi in eval mode with its LUT(s), meta)"""
-    from .infer import load_base
+    from simcode.detector.infer import load_base
     M = json.loads((Path(weights).parent/'jsolve4pi.json').read_text())
     A, _ = load_base(M['base'], dev)
     J = J4.JointFourPi(**dict(dict(solve='local'), **M['model'])).to(dev)     # files written before the 'solve' key: the local solve

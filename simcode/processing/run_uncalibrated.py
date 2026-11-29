@@ -66,23 +66,18 @@ def build_parser():
     ap.add_argument('--cal_pass2', default='', help='solve calibration of a pass-2 model (default --cal)')
     ap.add_argument('--chunk_list', default='')         # explicit chunk starts, e.g. '12000,60000' (default: all)
     ap.add_argument('--solve_batch', type=int, default=16384)
-    # the model's networks (simcode/v1net; processing/v1net_front.py, v1net_alt_front.py)
-    ap.add_argument('--v1net', default='', help='weights of the detection network (v1net.pt, its v1net.json next to it)')
-    ap.add_argument('--v1net_rule', default='', help='detection rule of --v1net pass 1 (simcode.v1net.decode_rules): a name (merge, decode) or a json {"rule": name, kwargs}; default merge')
-    ap.add_argument('--v1net_meta', default='', help='the v1net.json of --v1net if not next to the weights')
-    ap.add_argument('--v1net_sigma_scale', default='', help='json of the per-photon-bin sigma rescale of the detection network (model.json key '
-                    'v1net_sigma_scale; simcode/v1net/sigma_scale.py), applied to the network sigmas at inference')
-    ap.add_argument('--v1net_int', default='', help='json of the per-frame intensity read-out at the detections (model.json key v1net_int; '
-                    'processing/v1net_alt_front.py: the joint intensity solve)')
-    ap.add_argument('--cov_scale_fit', type=int, default=0, choices=(0, 1), help='pattern stage: fit the covariance scale a of the network '
-                    'intensity covariance together with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2); '
-                    'solve/brightness_noise_fit.estimate_scale; pattern_est.pt cov_scale, used by every solve); 0 = c only (default)')
-    ap.add_argument('--v1net_batch', type=int, default=16, help='6-frame windows per network batch (--v1net)')
-    ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment in a 6-frame cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
-    ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: estimate per-step piezo phase drift dphi [6,K] with spatial split-half EB shrinkage')
-    ap.add_argument('--depth_vs_nn', type=int, default=0, choices=(0, 1), help='pattern stage: also the depth-vs-isolation diagnostic '
-                    '(the depth at nn_min 2 / 3 / 4 / 5 px, pattern_est.json depth_vs_nn; 4 extra depth fits, the pattern is the same)')
-    ap.add_argument('--allow_neg_trough', type=int, default=-1, help='1: allow negative trough frames in pattern estimation (per-angle sum > 0); 0: require all I > 0; -1: auto from v1net_int json')
+    # the model's networks (simcode/detector + simcode/intensity_solve; processing/front.py)
+    ap.add_argument('--detector', '--v1net', dest='detector', default='', help='weights of DetectorNet (detector.pt or v1net.pt)')
+    ap.add_argument('--rule', '--v1net_rule', dest='rule', default='', help='candidate extraction rule (simcode.detector.candidates): merge or decode')
+    ap.add_argument('--detector_meta', '--v1net_meta', dest='detector_meta', default='', help='metadata json if not next to detector weights')
+    ap.add_argument('--sigma_scale', '--v1net_sigma_scale', dest='sigma_scale', default='', help='per-photon-bin sigma_scale json')
+    ap.add_argument('--intensity', '--v1net_int', dest='intensity', default='', help='joint intensity solve config json (model.json key intensity)')
+    ap.add_argument('--cov_scale_fit', type=int, default=0, choices=(0, 1), help='pattern stage: fit covariance scale a together with brightness noise c')
+    ap.add_argument('--batch', '--v1net_batch', dest='batch', type=int, default=16, help='windows per network batch')
+    ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment per cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
+    ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: estimate per-step piezo phase drift dphi [T,K] with spatial split-half EB shrinkage')
+    ap.add_argument('--depth_vs_nn', type=int, default=0, choices=(0, 1), help='pattern stage: also compute depth-vs-isolation diagnostic')
+    ap.add_argument('--allow_neg_trough', type=int, default=-1, help='1: allow negative trough frames in pattern estimation; 0: require all I > 0; -1: auto from intensity json')
     return ap
 
 
@@ -115,31 +110,31 @@ def photon_scale(a):
     """Conversion for the active pass-1 intensity readout, including pattern-only reruns."""
     if a.phot_scale:
         return a.phot_scale
-    if not a.v1net:
+    det = getattr(a, 'detector', '') or getattr(a, 'v1net', '')
+    if not det:
         return 1.
     from pathlib import Path
-    from simcode.v1net.infer import metadata_path
-    from simcode.processing.v1net_front import V1_PHOT_RATIO
-    if a.v1net_int:
-        from simcode.processing.v1net_alt_front import alt_config
-        alt = alt_config(config.resolve(a.v1net_int))
+    from simcode.detector.infer import metadata_path
+    from simcode.processing.front import PHOT_RATIO, intensity_config
+    int_cfg = getattr(a, 'intensity', '') or getattr(a, 'v1net_int', '')
+    if int_cfg:
+        alt = intensity_config(config.resolve(int_cfg))
         meta = Path(alt['jsolve']).with_name('jsolve.json')
         default = 'detected'
     else:
-        meta = Path(metadata_path(config.resolve(a.v1net), config.resolve(a.v1net_meta)))
+        meta = Path(metadata_path(config.resolve(det), config.resolve(getattr(a, 'detector_meta', '') or getattr(a, 'v1net_meta', ''))))
         default = 'model'
     label = json.loads(meta.read_text()).get('photon_label', default)
-    return {'model': 1., 'detected': V1_PHOT_RATIO}[label]
+    return {'model': 1., 'detected': PHOT_RATIO}[label]
 
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
     if a.intensity_map == 0:
         import warnings
-        warnings.warn('--intensity_map 0 is deprecated and ignored: the pattern stage always estimates the per-orientation intensity '
-                      'map (2026-11-19)', stacklevel=2)
-    from simcode.util.proctitle import set_title; set_title('pipeline')     # recognizable name in nvidia-smi / ps
-    for k in ('calib', 'cal', 'cal_pass2', 'v1net', 'v1net_meta', 'v1net_sigma_scale', 'v1net_int'):
+        warnings.warn('--intensity_map 0 is deprecated and ignored', stacklevel=2)
+    from simcode.util.proctitle import set_title; set_title('pipeline')
+    for k in ('calib', 'cal', 'cal_pass2', 'detector', 'detector_meta', 'sigma_scale', 'intensity'):
         setattr(a, k, config.resolve(getattr(a, k)))
     a.phot_scale = photon_scale(a)
     a.movie = os.path.abspath(os.path.expanduser(a.movie))
@@ -186,42 +181,38 @@ def _run_stages(a, movie, log):
 
     if 'pass1' in stages:
         t0 = time.time()
-        if not (a.v1net and a.v1net_int):
-            raise SystemExit('stage pass1 needs --v1net and --v1net_int (the detection network and the read-out of a model)')
-        from simcode.processing.v1net_alt_front import V1AltFront
-        p1 = V1AltFront(a.v1net, a.v1net_int, a.v1net_meta or None, rule=a.v1net_rule, sigma_scale=a.v1net_sigma_scale or None)
-        say(f'pass1: per-frame intensities from {a.v1net_int}: {json.dumps(p1.cfg)}')
-        RT['networks_pass1'] = dict(v1net=a.v1net, cal=a.cal, rule=a.v1net_rule or 'default', sigma_scale=a.v1net_sigma_scale or None,
-                                    intensities=p1.cfg, phot_scale=a.phot_scale)
-        RT['fast'] = dict(v1net_batch=a.v1net_batch, solve_batch=a.solve_batch)
+        if not (a.detector and a.intensity):
+            raise SystemExit('stage pass1 needs --detector and --intensity (DetectorNet weights and JointLearnedNet config)')
+        from simcode.processing.front import WidefieldFront
+        p1 = WidefieldFront(a.detector, a.intensity, a.detector_meta or None, rule=a.rule, sigma_scale=a.sigma_scale or None)
+        say(f'pass1: per-frame intensities from {a.intensity}: {json.dumps(p1.cfg)}')
+        RT['networks_pass1'] = dict(detector=a.detector, cal=a.cal, rule=a.rule or 'default', sigma_scale=a.sigma_scale or None,
+                                    intensities=p1.cfg, phot_scale=a.phot_scale, window=p1.T)
+        RT['fast'] = dict(batch=a.batch, solve_batch=a.solve_batch)
         torch.cuda.synchronize(); RT['setup_nets_s'] = time.time() - t0
         RT.setdefault('pass1', {})
         U = units('pass1')
         mv1 = movie
         if prefetch:
-            mv1 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin))
+            mv1 = Prefetch(movie, chunk_read_plan(movie, [f0 for f0 in chunks if not U.done(f0)], a.chunk, nf, crop, a.margin, T=p1.T))
         for f0 in U.todo(chunks):
             tm = {}; t0 = time.time()
-            R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.v1net_batch)
+            R, info = p1.run_chunk(mv1, cal, f0, min(f0 + a.chunk, nf), crop=crop, margin=a.margin, timing=tm, batch=a.batch)
             tm['total'] = time.time() - t0
             U.save(f0, **R, X0=info['X0'], Y0=info['Y0'], S=info['S'], own=np.array(info['own']),
                    loaded=np.array(info['loaded']), crop=np.array(crop))
             U.record(f0, dict(tm, n_det=int(len(R['x'])), n_out=int(R['out'].sum()), frames=int(min(f0 + a.chunk, nf) - f0)))
-            if getattr(p1, 'stats', None) is not None: RT['v1net_int_stats'] = dict(p1.stats)
+            if getattr(p1, 'stats', None) is not None: RT['intensity_stats'] = dict(p1.stats)
             save_rt('pass1', U)
             say(f'pass1 f0={f0}: {len(R["x"])} detections, {int(R["out"].sum())} localizations; ' +
                 ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
         if prefetch: mv1.close()
 
     if 'pattern' in stages:
-        # one unit: with --claim 1 only one worker estimates the pattern (the others wait for pattern_est.pt); without
-        # claiming the stage always runs when it is requested (as before)
         UP = Units(a.out, 'pattern', pattern='pattern_est.pt', claim=a.claim, redo=not a.claim, log=say)
         for _ in UP.todo(['']):
-            from simcode.processing.pattern_estimation import estimate_pattern
+            from simcode.processing.pattern_estimation import estimate_pattern, estimate_brightness_noise
             t0 = time.time()
-            # the constant prior-position bias of the head (cal 'prior_off', px) is removed before the pattern estimation too;
-            # otherwise the estimated phases absorb it and it reappears in the final positions
             po = json.load(open(a.cal)).get('prior_off')
             R = load_pass1_rows(a.out, chunks, crop, po)
             if po is not None: say(f'pattern: prior_off {po} px removed from the pass-1 priors')
@@ -230,9 +221,9 @@ def _run_stages(a, movie, log):
             if a.phot_scale != 1.0: say(f'pattern: rows in a photon convention {a.phot_scale:.3f} x model photons: min_phot {a.min_phot:g} -> '
                                         f'{a.min_phot * a.phot_scale:g}, photon weight cap / bins scaled alike')
             allow_neg = (a.allow_neg_trough == 1)
-            if a.allow_neg_trough < 0 and a.v1net_int:
+            if a.allow_neg_trough < 0 and a.intensity:
                 try:
-                    allow_neg = bool(json.load(open(a.v1net_int)).get('allow_neg_trough', False))
+                    allow_neg = bool(json.load(open(a.intensity)).get('allow_neg_trough', False))
                 except Exception:
                     allow_neg = False
             if allow_neg:
@@ -242,9 +233,6 @@ def _run_stages(a, movie, log):
                                               per_step_drift=bool(a.per_step_drift),
                                               pattern_frames=(a.pattern_frames or None), depth_vs_nn=bool(a.depth_vs_nn))
             t_pat = time.time() - t0; t0 = time.time()
-            # the dataset's brightness noise c on the same clean emitter-windows (pattern_estimation step 6); every solve of the
-            # run (pass 1, pass 2) uses it (solve.pattern_cal)
-            from simcode.processing.pattern_estimation import estimate_brightness_noise
             c, binfo = estimate_brightness_noise(a.out, R, clean, P, a.cal, verbose=say, fit_scale=bool(a.cov_scale_fit))
             P['cmult'] = float(c); info['brightness_noise'] = binfo
             RT['pattern'] = dict(load_s=t_load, estimate_s=t_pat, brightness_noise_s=time.time() - t0, cmult=float(c))
@@ -255,12 +243,11 @@ def _run_stages(a, movie, log):
             save_rt(); say(f'pattern estimation {RT["pattern"]["estimate_s"]:.1f}s -> {a.out}/pattern_est.pt')
 
     if 'pass1_solve' in stages:
-        # the pattern solve of the pass-1 rows (pass2_est)
         pats = [('est', f'{a.out}/pattern_est.pt')]
         for tag, pf in pats:
             Pt = torch.load(pf)
-            from simcode.solve.solve import pattern_cal
-            scal1 = pattern_cal(a.cal, Pt)                 # the model's calibration + the run's brightness noise c
+            from simcode.position_solve.widefield import pattern_cal
+            scal1 = pattern_cal(a.cal, Pt)
             RT.setdefault(f'pass2_{tag}', {})
             U = units(f'pass2_{tag}')
             for f0, L in _solve_chunks(U, chunks):
@@ -272,9 +259,7 @@ def _run_stages(a, movie, log):
                 U.save(f0, **O, pattern=pf)
                 U.record(f0, tm); save_rt(f'pass2_{tag}', U)
                 say(f'pass2 [{tag}] f0={f0}: ' + ' '.join(f'{k} {v:.1f}s' for k, v in tm.items()))
-    if 'pass2' in stages and a.v1net:
-        # the 'pass 2' files (tag est2, the result tables) are the pass-1 solve (tag est) with p1_row = the row itself (the i-th 'out' row of
-        # pass1_<f0>.npz), so that the tables, Dataset.from_run and the selection work as before
+    if 'pass2' in stages and a.detector:
         Pt = f'{a.out}/pattern_est.pt'
         RT.setdefault('pass2_est2', {})
         U = units('pass2_est2')
@@ -286,7 +271,7 @@ def _run_stages(a, movie, log):
             U.save(f0, **O, pattern=Pt); U.record(f0, {}); save_rt('pass2_est2', U)
             say(f'pass2 [est2] f0={f0}: the pass-1 solve ({len(O["x_hy0"])} localizations)')
     elif 'pass2' in stages:
-        raise SystemExit('stage pass2 needs --v1net (the detection network of a model)')
+        raise SystemExit('stage pass2 needs --detector (DetectorNet weights)')
     say('done')
 
 

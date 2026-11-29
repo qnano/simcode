@@ -29,7 +29,7 @@ def _ident_grids(B, C, H, W, dev='cpu'):
 
 
 def test_frame_channel_fractions(work4pi=None):
-    from simcode.v1net.joint_fourpi import frame_channel_fractions
+    from simcode.intensity_solve.fourpi import frame_channel_fractions
     g = torch.Generator().manual_seed(0)
     B, T, C, H, W = 3, 6, 4, 64, 64
     lam = 0.4 + 1.6*torch.rand(B, T, C, generator=g)
@@ -44,7 +44,7 @@ def test_frame_channel_fractions(work4pi=None):
 
 
 def test_bg_start(work4pi=None):
-    from simcode.v1net import joint_fourpi as J4
+    from simcode.intensity_solve import fourpi as J4
     g = torch.Generator().manual_seed(1)
     B, T, C, H, W = 2, 6, 4, 32, 40
     frames = 1 + torch.rand(B, T, C, H, W, generator=g)*torch.rand(1, T, C, 1, 1, generator=g)*3
@@ -80,7 +80,7 @@ def test_logw_options(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
     from test_fourpi_joint import _scene
-    from simcode.v1net.joint_fourpi import JointFourPi
+    from simcode.intensity_solve.fourpi import JointFourPi
     frames, mu, b0, det, own, gt = _scene(lut, nw=4, sep=2.0, noise=True, seed=5)
 
     def mk(**kw):
@@ -124,7 +124,7 @@ def test_collapse_monitors(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
     from test_fourpi_joint import _scene
-    from simcode.v1net.joint_fourpi import JointFourPi, collapse_monitors
+    from simcode.intensity_solve.fourpi import JointFourPi, collapse_monitors
     frames, mu, b0, det, own, gt = _scene(lut, nw=6, sep=3.0, noise=True, seed=9)
     J = JointFourPi(solve='field').cuda(); J.lut = lut
     with torch.no_grad():

@@ -4,12 +4,12 @@ pattern).
   folder  a model folder: a randomly initialised small detection network (v1net.pt + v1net.json, stage base) and a freshly initialised
           joint intensity solve (jsolve.pt + jsolve.json; its zero-initialised heads make it the Poisson-weighted joint solve), int.json
           (mode jsolve), a 1-D sigma calibration
-  front   V1AltFront.run_chunk: the pass-1 chunk-file columns / shapes
+  front   WidefieldFront.run_chunk: the pass-1 chunk-file columns / shapes
   e2e     simcode.run on the synthetic movie with a stand-in for the detection network's maps (box sums of the movie: centroid position,
           window photons; the trained network is not needed to test the plumbing) and the joint intensity solve as the read-out:
           pass 1 -> pattern estimation -> pattern solve -> 'pass 2' (= the pass-1 solve) -> the four tables; the pattern pitch is
           recovered, the solved positions are closer to the emitters than the prior
-  refused stages other than 'base' (the removed V1NetI / V1NetP2 / V1NetD2) and models without a read-out
+  refused stages other than 'base' (the removed DetectorNetI / DetectorNetP2 / DetectorNetD2) and models without a read-out
 Run: python tests/test_v1net_pipeline.py (or pytest tests)."""
 from contextlib import closing
 import json, os, sys, tempfile
@@ -76,11 +76,11 @@ def stand_in_maps(A, x):
 
 def model_folder(d, stage='base'):
     """a detection-network model folder (module doc); stage: the v1net.json stage (anything but 'base' is refused)"""
-    from simcode.v1net.model import V1Net
-    from simcode.v1net.joint_learned import JointLearnedNet
+    from simcode.detector.model import DetectorNet
+    from simcode.intensity_solve.widefield import JointLearnedNet
     os.makedirs(d, exist_ok=True)
     torch.manual_seed(0)
-    torch.save(V1Net(**SMALL).state_dict(), f'{d}/v1net.pt')
+    torch.save(DetectorNet(**SMALL).state_dict(), f'{d}/v1net.pt')
     json.dump(dict(model=SMALL, stage=stage), open(f'{d}/v1net.json', 'w'))
     torch.save(JointLearnedNet(**JS).state_dict(), f'{d}/jsolve.pt')
     json.dump(dict(model=JS, base=f'{d}/v1net.pt', calib=CALIB, psf_template='mean', p_joint=0.5, photon_label='detected'),
@@ -93,14 +93,14 @@ def model_folder(d, stage='base'):
 
 
 def test_front_columns(monkeypatch):
-    from simcode.processing.v1net_alt_front import V1AltFront
+    from simcode.processing.front import WidefieldFront
     from simcode.processing.common import load_calib
     from simcode.psf import open_movie
-    from simcode.v1net import patch_int
-    monkeypatch.setattr(patch_int, 'a_maps', stand_in_maps)
+    from simcode.intensity_solve import templates
+    monkeypatch.setattr(templates, 'a_maps', stand_in_maps)
     with tempfile.TemporaryDirectory() as d:
         movie_tif(f'{d}/m.tif'); model_folder(f'{d}/model')
-        front = V1AltFront(f'{d}/model/v1net.pt', f'{d}/model/int.json', sigma_scale=f'{d}/model/sigma_scale.json')
+        front = WidefieldFront(f'{d}/model/v1net.pt', f'{d}/model/int.json', sigma_scale=f'{d}/model/sigma_scale.json')
         with closing(open_movie(f'{d}/m.tif')) as movie:
             R, info = front.run_chunk(movie, load_calib(CALIB), 0, 24, crop=(5, 5, 110))
     n = len(R['x']); assert n > 0
@@ -115,7 +115,7 @@ def test_front_columns(monkeypatch):
 
 
 def test_refused():
-    from simcode.v1net import infer
+    from simcode.detector import infer
     from simcode import run as R
     with tempfile.TemporaryDirectory() as d:
         for st in ('int', 'p2', 'p2det'):
@@ -130,8 +130,8 @@ def test_refused():
 
 def test_run_end_to_end(monkeypatch):
     from simcode import run as R, table as SP
-    from simcode.v1net import patch_int
-    monkeypatch.setattr(patch_int, 'a_maps', stand_in_maps)
+    from simcode.intensity_solve import templates
+    monkeypatch.setattr(templates, 'a_maps', stand_in_maps)
     with tempfile.TemporaryDirectory() as d:
         truth = movie_tif(f'{d}/m.tif'); model_folder(f'{d}/model')
         R.main(['--movie', f'{d}/m.tif', '--calib', CALIB, '--model', f'{d}/model', '--out', f'{d}/out', '--chunk', '240'])

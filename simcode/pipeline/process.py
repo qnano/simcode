@@ -29,6 +29,9 @@ def argv(ds, out, calib=None, nframes=None, chunk_list=None, model=None):
     name, _ = model if model is not None else model_of(ds)
     calib = calib or p['calib'] or ds.summary('psf')['calib']
     a = ['--movie', ds.movie, '--calib', calib, '--out', out, '--model', name, '--chunk', p['chunk']]
+    pf = ds.c.get('pattern', {}).get('pattern_frames')
+    if pf:
+        a += ['--pattern_frames', ';'.join(','.join(str(int(x)) for x in row) for row in pf)]
     if p['crop']: a += ['--crop', ','.join(str(v) for v in p['crop'])]
     n = p['nframes'] if nframes is None else nframes
     if n: a += ['--nframes', n]

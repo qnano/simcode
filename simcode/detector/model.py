@@ -1,4 +1,4 @@
-"""V1Net / V1NetLoss: SFLocalizationModel (preprint v1, smlmtorch) without the intensity U-Net. See __init__.py."""
+"""DetectorNet / DetectorLoss: shared per-frame U-Net -> window combiner U-Net -> grouped 1x1 output heads."""
 import numpy as np
 import torch
 import torch.nn as nn
@@ -8,13 +8,13 @@ from .unet import UNet, Conv
 
 
 def build_targets(active, xyz, bg, photons):
-    """GMM targets [batch, 1, max_spots, 1 + 5]: columns [active, x, y, z, bg, N] (the order of V1Net.param_names).
+    """GMM targets [batch, 1, max_spots, 1 + 5]: columns [active, x, y, z, bg, N] (the order of DetectorNet.param_names).
     active [B, S] (0/1), xyz [B, S, 3] (x, y: pixels, pixel centre = integer; z: um), bg [B, S], photons [B, S]."""
     return torch.cat([active[..., None], xyz, bg[..., None], photons[..., None]], dim=-1)[:, None]
 
 
-class V1NetLoss(nn.Module):
-    """The preprint GMM loss (+ count loss) on the centre-frame output; mirrors SFLocalizationModelLoss with num_intensities = 1."""
+class DetectorLoss(nn.Module):
+    """Gaussian mixture model loss (+ count loss) on the window detection output."""
     def __init__(self, param_names, **gmm_kwargs):
         super().__init__()
         self.param_names = param_names
@@ -25,24 +25,22 @@ class V1NetLoss(nn.Module):
         return self.gmm_loss(model_output, targets).mean()
 
 
-class V1Net(nn.Module):
+class DetectorNet(nn.Module):
     """Shared per-frame U-Net -> combiner U-Net over the window -> main output head (grouped 1x1 convs, one group per output).
     Input [batch, window, H, W]; output [batch, 1, 1 + 2 * n_params, H, W] = p, mu(x, y[, z], bg, N), sigma(...), global pixel
-    coordinates (x column index, y row index, pixel centre = integer), parameters scaled to physical units like the original.
+    coordinates (x column index, y row index, pixel centre = integer), parameters scaled to physical units.
 
-    cov: a stored kwarg of the removed full-covariance head (cov 'full_xyz', docs/DESIGN_HISTORY.md); only None is accepted.
-
-    bg_frames / bg_init: stored kwargs of the removed per-frame background maps (bg_frames > 1, docs/DESIGN_HISTORY.md); only bg_frames 1
-    is accepted (bg_init has no effect then).
+    cov: legacy kwarg (only None is accepted).
+    bg_frames / bg_init: legacy kwargs (only bg_frames == 1 is accepted).
     """
     def __init__(self, window=3, max_intensity=20000., max_bg=100., xyz_scale=(1., 1., 1.), enable3D=True,
                  unet_shared_features=(48, 96), unet_combiner_features=(48, 96, 192), unet_combiner_output_features=256,
                  output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None, bg_frames=1, bg_init=2., cov=None):
         super().__init__()
         if cov is not None:
-            raise ValueError(f"V1Net cov {cov!r}: the full-covariance head (cov 'full_xyz') was removed (docs/DESIGN_HISTORY.md)")
+            raise ValueError(f"DetectorNet cov {cov!r}: only None is supported")
         if int(bg_frames) != 1:
-            raise ValueError(f'V1Net bg_frames {bg_frames}: the per-frame background maps (bg_frames > 1) were removed (docs/DESIGN_HISTORY.md); 1 only')
+            raise ValueError(f'DetectorNet bg_frames {bg_frames}: only bg_frames=1 is supported')
         xyz_scale = list(xyz_scale)[:3 if enable3D else 2]
         names = ['x', 'y', 'z'][:len(xyz_scale)]
         self.param_names = [*names, 'bg', 'N']
@@ -115,4 +113,4 @@ class V1Net(nn.Module):
         return self.to_global_coords(self.apply_output_scaling(self.trunk(images)))
 
     def create_loss(self, **gmm_kwargs):
-        return V1NetLoss(self.param_names, **gmm_kwargs)
+        return DetectorLoss(self.param_names, **gmm_kwargs)

@@ -33,7 +33,6 @@ The 'q/dof' of the solve uses dof = T + 2 - n_free
 import numpy as np, torch
 from scipy.optimize import minimize
 
-T = 6
 PHB = [(200, 400), (400, 700), (700, 1200), (1200, 2000), (2000, 4000), (4000, 1e9)]
 dev = 'cuda'
 tt = lambda a: torch.tensor(np.asarray(a), device=dev, dtype=torch.float32)
@@ -42,8 +41,7 @@ tt = lambda a: torch.tensor(np.asarray(a), device=dev, dtype=torch.float32)
 # ------------------------------------------------------------------------------------------------------------- sources
 def chunk_rows(d, pattern, rows_of_chunk):
     """estimator rows from the pass-1 chunk files of a pipeline output dir: rows_of_chunk {f0: row indices into pass1_<f0>.npz},
-    pattern = pattern dict (pattern_est.pt). Returns a list of (o-dict, PW, b, ph, iso) per chunk, as the solve of the pass-1
-    rows takes them (processing/pattern_solve.run_chunk_pattern_solve)."""
+    pattern = pattern dict (pattern_est.pt). Returns a list of (o-dict, PW, b, ph, iso) per chunk."""
     from simcode.processing.common import pattern_frames
     out = []
     for f0, keep in sorted(rows_of_chunk.items()):
@@ -52,12 +50,13 @@ def chunk_rows(d, pattern, rows_of_chunk):
         R = np.load(f'{d}/pass1_{f0}.npz')
         X0, Y0 = int(R['X0']), int(R['Y0'])
         ws = R['wstart'][keep]
+        T_win = int(R['I'].shape[1])
         uw, inv = np.unique(ws, return_inverse=True)
-        PW = pattern_frames(pattern, (uw[:, None] + np.arange(T)[None]).reshape(-1), X0, Y0, dev).reshape(len(uw), T, 5)
+        PW = pattern_frames(pattern, (uw[:, None] + np.arange(T_win)[None]).reshape(-1), X0, Y0, dev).reshape(len(uw), T_win, 5)
         o = dict(I=tt(R['I'][keep]), L=tt(R['L'][keep]), C=tt(R['C'][keep]), x=tt(R['x'][keep] - X0), y=tt(R['y'][keep] - Y0),
                  lsxy=torch.log(tt(np.c_[R['sx'][keep], R['sy'][keep]])), x_det=tt(R['x_det'][keep] - X0), y_det=tt(R['y_det'][keep] - Y0))
-        if pattern.get('relmap') is not None:      # the pattern's per-orientation intensity map at each row (2026-11-19)
-            from simcode.solve.pattern import relmap_factors
+        if pattern.get('relmap') is not None:
+            from .pattern import relmap_factors
             o['relg'] = relmap_factors(pattern['relmap'], tt(R['x'][keep]), tt(R['y'][keep]))
         out.append((o, PW, torch.tensor(inv, device=dev), R['I'][keep].sum(1), np.ones(len(keep), bool)))
     return out
@@ -66,18 +65,16 @@ def chunk_rows(d, pattern, rows_of_chunk):
 # ------------------------------------------------------------------------------------------------------------- solve
 def with_c(cal, c, a=None):
     """the model's solve calibration (without c) + the brightness noise c (+ the covariance scale a, None = none)"""
-    from simcode.solve import solve as SV
+    from . import widefield as SV
     return SV.solve_cal({k: v for k, v in cal.items() if k not in (SV.BN_KEY, SV.CS_KEY)}, c, a)
 
 
 @torch.no_grad()
 def solve_rows(rows, cal, chunk=8192, keep_all=False, fast=True):
-    """non-kinetic pattern solve on all rows (cal from with_c); per-row residual quantities at the MAP (torch, concatenated).
-    Only the rows flagged iso are kept unless keep_all. fast: solve_fast.solve_emitters_fast instead of solve.solve_emitters."""
-    from simcode.solve import solve_fast as MF
-    from simcode.solve import solve as SV
-    from simcode.solve import pattern as C
-    solve = MF.solve_emitters_fast if fast else SV.solve_emitters
+    """non-kinetic pattern solve on all rows (cal from with_c); per-row residual quantities at the MAP (torch, concatenated)."""
+    from . import widefield as SV
+    from . import pattern as C
+    solve = SV.solve_emitters
     acc = {}
     add = lambda k, v: acc.setdefault(k, []).append(v)
     for (o, PW, b, ph, iso) in rows:
@@ -103,7 +100,8 @@ def sigma_c(S, c, a=1.0):
     """Sigma(c) = Sigma_net + c^2 diag(mu^2) of the rows of S (a != 1: a^2 Sigma_net + c^2 diag(mu^2))"""
     mu = S['mu'].clamp(min=0)
     Sn = S['Sn'] if a == 1.0 else (a * a) * S['Sn']
-    return Sn + torch.diag_embed((c * mu) ** 2) + 1e-6 * torch.eye(T, device=dev)
+    T_win = mu.shape[1]
+    return Sn + torch.diag_embed((c * mu) ** 2) + 1e-6 * torch.eye(T_win, device=mu.device)
 
 
 def resid_cov(S, c, a=1.0):

@@ -30,7 +30,7 @@ from simcode.pipeline import acquisition_config as C
 from simcode.io.work import atomic_json
 
 # stage name (directory under <out>, command line) -> the public method, in run order (each set-up runs a subset: Setup.stages)
-METHODS = dict(order='determine_frame_order', camera='calibrate_camera', registration='register_channels', spots='find_spots',
+METHODS = dict(camera='calibrate_camera', registration='register_channels', spots='find_spots',
                cammaps='estimate_camera_maps', tracks='extract_tracks', beads='fit_beads', psf='estimate_psf', train='train_model',
                process='process', report='report')
 STAGES = list(METHODS)
@@ -43,17 +43,14 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # ({relative path: [size, mtime_ns, sha256]} of the files in <out>/<stage>/, without summaries and logs).
 # Settings per stage (config keys); the set-up's own section (e.g. 'fourpi') counts for every stage. gpus, name, out are not
 # settings of any stage (they do not change the results).
-STAGE_SETTINGS = dict(order=['movie', 'pattern.pattern_frames', 'pattern.cache'], camera=['movie', 'camera'],
-                      registration=['movie', 'camera', 'optics', 'registration', 'channels'], spots=['optics', 'spots', 'camera'],
+STAGE_SETTINGS = dict(camera=['movie', 'camera'],
+                      registration=['movie', 'camera', 'optics', 'registration', 'channels'], spots=['movie', 'optics', 'spots', 'camera'],
                       cammaps=['camera', 'spots'], tracks=['spots', 'psf.nsamples'], beads=['beads', 'optics'],
                       psf=['optics', 'pattern', 'psf', 'camera'], train=['train', 'optics', 'hints'],
                       process=['process', 'train.model', 'pattern', 'optics'], report=[])
 # config keys added after work folders existed, with the value that reproduces the earlier behaviour: at that value they are
 # left out of a stage's settings, so a stage recorded before the key does not become stale (another value does).
-# psf.pixel_integration: 'box' = the fits before the key; the default is 'exact' since 2026-11-19, so a psf stage fitted with
-# box becomes stale under the default (intended)
-LATE_DEFAULTS = {'psf.pixel_integration': 'box', 'train.bgr': None,
-                 'train.joint_detector': C.DEFAULTS['train']['joint_detector']}
+LATE_DEFAULTS = {'psf.pixel_integration': 'box', 'train.bgr': None}
 FULL_HASH_MAX = 1 << 30            # files up to 1 GB are fingerprinted by sha256; larger ones (a movie) by size and mtime
 
 
@@ -147,8 +144,7 @@ class LocalizationPipeline:
 
     @property
     def movie(self):
-        s = self.summary('order')
-        return s['movie'] if s else self.c['movie']
+        return self.c['movie']
 
     def gpu(self, need_gb=8):
         """first GPU of the config list with >= need_gb free"""
@@ -233,10 +229,6 @@ class LocalizationPipeline:
 
     # ---- the stages: each returns its summary (also <out>/<stage>/summary.json = the done marker; a finished stage is
     # skipped). force = accept failed checks; redo = run it again (the later stages are then redone by the next run()).
-    def determine_frame_order(self, force=False, redo=False):
-        """frame order of the acquisition; writes / verifies the blocked-order movie when the order is not blocked"""
-        return self._stage('order', force, redo)
-
     def calibrate_camera(self, force=False, redo=False):
         """gain, offset, read noise from the movie (stage a1)"""
         return self._stage('camera', force, redo)
@@ -447,19 +439,6 @@ class LocalizationPipeline:
         self._record(name, S)
         self.log(f'[{name}] done in {S["time_s"]:.0f} s')
         return S
-
-    # ---- stage: frame order
-    def _st_order(self):
-        c = self.c
-        if not C.needs_reorder(c):
-            return dict(movie=c['movie'], reordered=False, checks=[])
-        from simcode.pipeline import frame_order
-        cache = c['pattern']['cache'] or os.path.join(self.out, 'movie_blocked.tif')
-        inv = list(np.argsort(C.slot_of_frame(c)))           # cache slot s <- acquisition frame inv[s]
-        if not os.path.exists(cache):
-            frame_order.write_blocked(c['movie'], cache, inv, log=self.log)
-        chk = frame_order.verify(c['movie'], cache, inv, log=self.log)
-        return dict(movie=cache, reordered=True, perm_slot_from_frame=inv, **chk['info'], checks=chk['checks'])
 
     # ---- stage registration (several channels; widefield: one map for the movie)
     def _st_registration(self):

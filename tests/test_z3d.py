@@ -23,7 +23,7 @@ def prior_cov(out):
 
 
 def test_z_given_xy():
-    from simcode.solve.z_conditioning import z_given_xy
+    from simcode.position_solve.widefield import z_given_xy
     g = torch.Generator().manual_seed(3); n = 40
     o = dict(x=torch.randn(n, generator=g), y=torch.randn(n, generator=g), z=torch.randn(n, generator=g),
              lsxy=0.3 * torch.randn(n, 2, generator=g) - 1, lsz=0.3 * torch.randn(n, generator=g) - 0.5, bz=torch.randn(n, 2, generator=g))

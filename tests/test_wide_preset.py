@@ -1,6 +1,6 @@
 """The 'wide' training preset (simcode.simulate.batches.TrainingBatches(preset='wide'), acquisition.WIDE): per-FOV settings inside
 the ranges, scenes render, the option is opt-in and refuses the combinations it does not support. The bit-identity of the
-default path (no preset) with the code before the option was checked against b6295ed on Sim6 live_v3 scenes (mix 1 and 2)."""
+default path (no preset) with the code before the option was checked against b6295ed on SimWindow live_v3 scenes (mix 1 and 2)."""
 import pytest
 import torch
 
@@ -41,8 +41,8 @@ def test_wide_refuses_other_batches_and_mixing():
 
 def test_mix_presets_refused_with_wide():
     from types import SimpleNamespace
-    from simcode.v1net.sim6 import Sim6
-    sim = Sim6.__new__(Sim6)
+    from simcode.detector.sim import SimWindow
+    sim = SimWindow.__new__(SimWindow)
     sim.batch, sim.seed = 4, 1
     sim.live = SimpleNamespace(gen=SimpleNamespace(preset='wide'), source=None)
     with pytest.raises(ValueError):
