@@ -148,7 +148,11 @@ class WidefieldFront:
             st = starts[bi:bi + batch]
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
             out = self.net(x)
-            ctx['_bgA'] = out[:, 0, 4]
+            bgA = out[:, 0, 4]
+            if bgA.shape[-2:] != x.shape[-2:]:
+                s = bgA.shape[-1] // x.shape[-1]
+                bgA = torch.nn.functional.avg_pool2d(bgA[:, None], s)[:, 0]
+            ctx['_bgA'] = bgA
             d = self.infer.window_rows(out, DET_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d
             if self.sscale is not None:

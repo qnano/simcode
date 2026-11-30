@@ -35,12 +35,17 @@ class DetectorNet(nn.Module):
     """
     def __init__(self, window=3, max_intensity=20000., max_bg=100., xyz_scale=(1., 1., 1.), enable3D=True,
                  unet_shared_features=(48, 96), unet_combiner_features=(48, 96, 192), unet_combiner_output_features=256,
-                 output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None, bg_frames=1, bg_init=2., cov=None):
+                 output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None, bg_frames=1, bg_init=2.,
+                 cov=None, grid_scale=1):
         super().__init__()
         if cov is not None:
             raise ValueError(f"DetectorNet cov {cov!r}: only None is supported")
         if int(bg_frames) != 1:
             raise ValueError(f'DetectorNet bg_frames {bg_frames}: only bg_frames=1 is supported')
+        grid_scale = int(grid_scale)
+        if grid_scale < 1:
+            raise ValueError(f'DetectorNet grid_scale {grid_scale}: must be >= 1')
+        self.grid_scale = grid_scale
         xyz_scale = list(xyz_scale)[:3 if enable3D else 2]
         names = ['x', 'y', 'z'][:len(xyz_scale)]
         self.param_names = [*names, 'bg', 'N']
@@ -60,6 +65,13 @@ class DetectorNet(nn.Module):
         self.unet_shared = UNet(1, unet_shared_features, unet_shared_features[0], act, batch_norm=unet_batch_norm)
         self.unet_combiner = UNet(unet_shared_features[0]*window, unet_combiner_features, unet_combiner_output_features, act,
                                   batch_norm=unet_batch_norm)
+        self.upsample = (
+            nn.Sequential(
+                nn.Upsample(scale_factor=grid_scale, mode='bilinear', align_corners=False),
+                Conv(unet_combiner_output_features, unet_combiner_output_features, activation=act, batch_norm=unet_batch_norm),
+                Conv(unet_combiner_output_features, unet_combiner_output_features, activation=act, batch_norm=unet_batch_norm),
+            ) if grid_scale > 1 else None
+        )
         main = 1 + 2*n                                   # p, mu, sigma
         self.output_heads_layer_main = nn.Sequential(
             Conv(unet_combiner_output_features, output_head_features*main, activation=nn.ELU(), batch_norm=False),
@@ -79,10 +91,12 @@ class DetectorNet(nn.Module):
     base_modules = ('unet_shared', 'unet_combiner', 'output_heads_layer_main')      # the base (stage-1) modules of every V1Net
 
     def present_base_modules(self):
-        return list(self.base_modules)
+        return list(self.base_modules) + (['upsample'] if self.upsample is not None else [])
 
     def head(self, feat):
-        """combiner output [B, F, H, W] -> raw head output [B, 1, C, H, W] in the output layout (before output scaling)."""
+        """combiner output [B, F, H, W] -> raw head output [B, 1, C, s*H, s*W] in the output layout (before output scaling)."""
+        if self.upsample is not None:
+            feat = self.upsample(feat)
         return self.output_heads_layer_main(feat)[:, None]
 
     def apply_output_scaling(self, x):
@@ -97,8 +111,15 @@ class DetectorNet(nn.Module):
     def to_global_coords(self, output):
         _, _, _, height, width = output.shape
         output = output.clone()
-        output[:, :, 1 + self.xy_param_ix[1]] += torch.arange(height, dtype=torch.float32, device=output.device)[None, None, :, None]
-        output[:, :, 1 + self.xy_param_ix[0]] += torch.arange(width, dtype=torch.float32, device=output.device)[None, None, None, :]
+        s = self.grid_scale
+        if s == 1:
+            output[:, :, 1 + self.xy_param_ix[1]] += torch.arange(height, dtype=torch.float32, device=output.device)[None, None, :, None]
+            output[:, :, 1 + self.xy_param_ix[0]] += torch.arange(width, dtype=torch.float32, device=output.device)[None, None, None, :]
+        else:
+            cy = (torch.arange(height, dtype=torch.float32, device=output.device) + 0.5) / s - 0.5
+            cx = (torch.arange(width, dtype=torch.float32, device=output.device) + 0.5) / s - 0.5
+            output[:, :, 1 + self.xy_param_ix[1]] = output[:, :, 1 + self.xy_param_ix[1]] / s + cy[None, None, :, None]
+            output[:, :, 1 + self.xy_param_ix[0]] = output[:, :, 1 + self.xy_param_ix[0]] / s + cx[None, None, None, :]
         return output
 
     def trunk(self, images):

@@ -75,5 +75,8 @@ def window_rows(out, p_min=0.3, rule=None, rule_kw=None, model=None):
     rule, kw = rule, dict(rule_kw or {})
     if rule is None:
         rule, kw = DEFAULT_RULE, {**DEFAULT_RULE_KW, **kw}
+    gs = int(getattr(model, 'grid_scale', 1)) if model is not None else 1
+    if rule == 'merge' and gs > 1:
+        kw.setdefault('R', 2 * gs)
     G = C.grid_from_output(out, model=model)
     return C.detect(G, rule, p_min=p_min, **kw)

@@ -186,7 +186,11 @@ def bg_start(A, out, grids, frames, stacked=False, mode='auto'):
     """Background start b0 [B, T, C, H, W] from DetectorNet output (warped window bg map x f_tc)."""
     if mode not in BG_STARTS:
         raise ValueError(f"bg_start {mode!r}: one of {BG_STARTS}")
-    return native_bg_start_window(out[:, 0, 4], grids, frames)
+    bgA = out[:, 0, 4]
+    if bgA.shape[-2:] != frames.shape[-2:]:
+        s = bgA.shape[-1] // frames.shape[-1]
+        bgA = F.avg_pool2d(bgA[:, None], s)[:, 0]
+    return native_bg_start_window(bgA, grids, frames)
 
 
 def model_image(a, G):
