@@ -226,7 +226,7 @@ def main(argv=None):
     set_title(role, tag)
     os.environ['SIMCODE_PROCTITLE'] = tag
 
-    torch_backend(cfg)
+    torch_backend()
     dev = 'cuda'
     torch.manual_seed(cfg['seed'])
 
