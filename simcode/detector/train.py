@@ -102,9 +102,9 @@ def main(argv=None):
     ap.add_argument('--out', type=Path, help='override')
     a = ap.parse_args(argv)
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
-               count_loss_weight=0.01, gmm_components=0, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
-               scene='sim', init=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model',
-               mix_presets=1, prefetch_workers=0)
+               count_loss_weight=0.01, gmm_components=0, val_batches=16, save_every=10000, ckpt_every=None, log_every=1000, model={},
+               resume=True, stage='base', scene='sim', init=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None,
+               photon_label='model', mix_presets=1, prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -234,9 +234,11 @@ def main(argv=None):
             emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=v, lr=opt.param_groups[0]['lr'],
                       s_per_step=(time.time() - t0) / len(run), **stream.log(len(run)), **({'int_crlb': ic} if ic else {})))
             run, t0 = [], time.time()
-        if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
+        ckpt_every = int(cfg['ckpt_every'] or cfg['log_every'])
+        if (step + 1) % ckpt_every == 0 or (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), step=step + 1), ck.with_suffix('.tmp'))
             ck.with_suffix('.tmp').replace(ck)
+        if (step + 1) % cfg['save_every'] == 0 or step + 1 == cfg['steps']:
             torch.save(net.state_dict(), out / f'detector.step{step + 1}.pt')
     stream.close()
     if ctx.main:
