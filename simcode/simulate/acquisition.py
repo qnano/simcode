@@ -552,16 +552,19 @@ class AcquisitionSim:
     # ----------------------------------------------------------------------------------------------- render
     @staticmethod
     def _add_stamps(img, cx, cy, fov, phot, steps, psf, psf1=None):
-        """Add overlapping emitter stamps to their camera frames in emitter order."""
+        """Add overlapping emitter stamps to their camera frames deterministically on GPU (fixed-point int64 index_add_)."""
+        if len(cx) == 0:
+            return
         _, frames, height, width = img.shape
         side = psf.shape[-1]
         offsets = torch.arange(side, device=img.device)
         footprint = (offsets[:, None] * width + offsets).flatten()
         stamp_origin = (fov * frames * height + cy) * width + cx
         frame_offset = torch.arange(frames, device=img.device) * height * width
-        # CUDA deterministic index_add sorts its indices. Bound both the input
-        # and its sort workspace independently of the density and batch size.
-        emitters_per_chunk = max(1, (2 ** 21) // (frames * side * side))
+        emitters_per_chunk = max(1, (2 ** 23) // (frames * side * side))
+        use_i64 = img.is_cuda and not torch.are_deterministic_algorithms_enabled()
+        scale = float(1 << 20)
+        acc = torch.zeros(img.numel(), device=img.device, dtype=torch.int64) if use_i64 else None
         for start in range(0, len(cx), emitters_per_chunk):
             chunk = slice(start, start + emitters_per_chunk)
             origin = stamp_origin[chunk, None] + frame_offset
@@ -572,15 +575,13 @@ class AcquisitionSim:
                 stamps = torch.where(first_axis, stamps, psf1[chunk].flatten(1)[:, None, :])
             values = phot[chunk, :, None] * stamps
             idx, val = indices.flatten(), values.flatten()
-            if img.is_cuda and not torch.are_deterministic_algorithms_enabled():
-                # Reduce equal pixels in a fixed emitter order. Only distinct
-                # destinations are written, independent of CUDA block scheduling.
-                order = idx.argsort(stable=True)
-                pixels, counts = torch.unique_consecutive(idx[order], return_counts=True)
-                totals = torch.segment_reduce(val[order], 'sum', lengths=counts)
-                img.view(-1)[pixels] += totals
+            if use_i64:
+                # Integer addition is associative/commutative: bit-exact deterministic without sorting or CPU-GPU sync.
+                acc.index_add_(0, idx, torch.round(val * scale).to(torch.int64))
             else:
                 img.view(-1).index_add_(0, idx, val)
+        if use_i64:
+            img.view(-1).add_(acc.float(), alpha=1.0 / scale)
 
     def scene(self, nb, em=None, bgmode='fluct', exact_est=False, emitter_var=True, cam_err=None, psf_var=None, **kw):
         cam_err = emitter_var if cam_err is None else cam_err
