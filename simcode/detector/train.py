@@ -10,6 +10,7 @@ Scene mode (automatic from live args json or cfg['scene']):
 import argparse
 import functools
 import json
+import os
 import time
 from pathlib import Path
 
@@ -114,11 +115,15 @@ def main(argv=None):
 
     ctx = ddp.Context().init()
     from simcode.util.proctitle import set_title
-    if ctx.main:
-        if cfg.get('title'):
-            set_title(*cfg['title'].split(' ', 1))
-        else:
-            set_title('det-plain' if plain else 'det-train', run_tag(cfg['out']))
+    if cfg.get('title'):
+        role, *rest = cfg['title'].split(' ', 1)
+        tag = rest[0] if rest else ''
+    else:
+        role = 'det-plain' if plain else 'det-train'
+        tag = run_tag(cfg['out'])
+    rank_tag = f'{tag} r{ctx.rank}'.strip() if ctx.on else tag
+    set_title(role, rank_tag)
+    os.environ['SIMCODE_PROCTITLE'] = rank_tag
 
     out = Path(cfg['out']); out.mkdir(parents=True, exist_ok=True)
     dev = 'cuda'

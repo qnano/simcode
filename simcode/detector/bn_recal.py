@@ -91,6 +91,8 @@ def main(argv=None):
     ap.add_argument('--seed', type=int, default=DEFAULT_SEED)
     ap.add_argument('--config', type=Path, help='training config (default: config.resolved.json next to --src)')
     a = ap.parse_args(argv)
+    from simcode.util.proctitle import set_title
+    set_title('det-bnrecal', a.out.name)
     from .infer import metadata_path, META_JSON
     from .model import DetectorNet
     src = a.src.resolve()

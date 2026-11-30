@@ -90,11 +90,16 @@ def _put(q, item, stop):
     return False
 
 
-def _worker(source, steps, q, stop, device, flags, threads, ppid):
+def _worker(source, steps, q, stop, device, flags, threads, ppid, title=''):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _pdeathsig()
     if os.getppid() != ppid:            # the trainer is already gone
         return
+    try:
+        from simcode.util.proctitle import set_title
+        set_title('sim', title)
+    except Exception:
+        pass
     torch.set_num_threads(threads)
     if device is not None:
         torch.cuda.set_device(device)
@@ -142,8 +147,10 @@ class Prefetch:
         self._stop = mc.Event()
         self.q = [mc.Queue(max(1, int(depth))) for _ in range(self.n)]
         flags = backend_flags()
+        base_title = os.environ.get('SIMCODE_PROCTITLE', '')
         self.p = [mc.Process(target=_worker, daemon=True, name=f'prefetch{w}',
-                             args=(source, range(start + w, stop, self.n), self.q[w], self._stop, device, flags, int(threads), os.getpid()))
+                             args=(source, range(start + w, stop, self.n), self.q[w], self._stop, device, flags, int(threads), os.getpid(),
+                                   f'{base_title} w{w}'.strip()))
                   for w in range(self.n)]
         # the workers inherit the thread limits (set before their first import of torch / numpy) and an ignored SIGINT
         old_env = {k: os.environ.get(k) for k in _THREAD_ENV}
