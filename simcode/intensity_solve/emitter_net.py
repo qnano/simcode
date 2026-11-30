@@ -352,11 +352,160 @@ class FullEmitterIntNet(nn.Module):
         return dict(I=I, L=L, sig=sig, bg_t=bg, Ilin=Ilin)
 
 
+class IntensityUNet(nn.Module):
+    """Per-emitter 2-level residual U-Net intensity estimator (~900k params, no WLS pass).
+
+    Pads the P x P patch (default 21 x 21) to a multiple of 4 (24 x 24) for a clean 2-level U-Net
+    encoder-decoder with skip connections, crops back to P x P, and applies the exact unit-gain
+    readout w_t . g = 1 (positive template modulation + orthogonal signed per-frame filter D_t),
+    local per-frame background bg_t, bounded residual c * dI, and full T x T Cholesky covariance L.
+    """
+
+    arch = 'intensity_unet'
+
+    def __init__(self, T=6, P=21, ch=48, bf16=True):
+        super().__init__()
+        self.T = int(T)
+        self.P = int(P)
+        self.ch = int(ch)
+        self.bf16 = bool(bf16)
+        in_ch = 2 * self.T + 7  # norm(pt), norm(mean), lin, lin_mean, cx, cy, nbr(2), g_norm
+        c1, c2, c3 = ch, ch * 2, ch * 3
+        self.enc1 = nn.Sequential(nn.Conv2d(in_ch, c1, 3, padding=1), ResBlock(c1, 1))
+        self.down1 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
+        self.enc2 = ResBlock(c2, 1)
+        self.down2 = nn.Conv2d(c2, c3, 3, stride=2, padding=1)
+        self.mid = ResBlock(c3, 1)
+        self.up2 = nn.Conv2d(c3 + c2, c2, 3, padding=1)
+        self.dec2 = ResBlock(c2, 1)
+        self.up1 = nn.Conv2d(c2 + c1, c1, 3, padding=1)
+        self.dec1 = ResBlock(c1, 1)
+
+        self.wmap = nn.Sequential(nn.Conv2d(c1, 32, 3, padding=1), nn.GELU(), nn.Conv2d(32, 1, 1))
+        nn.init.zeros_(self.wmap[-1].weight)
+        nn.init.zeros_(self.wmap[-1].bias)
+        self.dmap = nn.Sequential(nn.Conv2d(c1, 32, 3, padding=1), nn.GELU(), nn.Conv2d(32, self.T, 1))
+        nn.init.zeros_(self.dmap[-1].weight)
+        nn.init.zeros_(self.dmap[-1].bias)
+
+        self.pool = nn.AdaptiveAvgPool2d(3)
+        nsc = self.T + 3  # norm(b0) [T], off [2], z [1]
+        self.mlp = nn.Sequential(nn.Linear(c3 * 9 + nsc, 256), nn.GELU(), nn.Linear(256, 256), nn.GELU())
+        nt = self.T * (self.T + 1) // 2
+        self.out = nn.Linear(256, self.T + nt + self.T)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+        self.tril = torch.tril_indices(self.T, self.T, -1)
+
+    def _diag_idx(self, dev):
+        c = getattr(self, '_idx_cache', None)
+        if c is None or c[0] != dev:
+            c = (dev, torch.arange(self.T, device=dev), self.tril[0].to(dev), self.tril[1].to(dev))
+            self._idx_cache = c
+        return c[1:]
+
+    def forward(self, frames, det, p_map, tmpl, cand=None):
+        B, T, H, W = frames.shape
+        dev = frames.device
+        b = det['b'].long()
+        n = len(b)
+        if n == 0:
+            z0 = frames.new_zeros(0, T)
+            return dict(I=z0, L=frames.new_zeros(0, T, T), sig=z0, bg_t=z0, Ilin=z0)
+
+        P = self.P
+        if p_map.shape[-2:] != (H, W):
+            s = p_map.shape[-1] // W
+            p_map = F.max_pool2d(p_map[:, None].float(), s)[:, 0]
+
+        cd = det if cand is None else cand
+        cb = cd['b'].long()
+        cx_c, cy_c, _ = PI.patch_centres(cd['x'].float(), cd['y'].float(), H, W)
+        nmap = nbr_map(p_map, cb, cy_c, cx_c, cd['x'].float(), cd['y'].float(), cd['p'].float())
+
+        x, y, z = det['x'].float(), det['y'].float(), det['z'].float()
+        cx, cy, off = PI.patch_centres(x, y, H, W)
+        pt = extract_patches(frames.float(), b, cy, cx, P)
+        nbrp = nbr_patches(nmap, b, cy, cx, x, y, det['p'].float(), P=P)
+
+        with torch.no_grad():
+            g = tmpl(off, z)
+        g = _crop_center(g.float(), P)
+        g_2d = g.mean(1) if g.dim() == 4 else g
+        g_norm = (g_2d / g_2d.amax((1, 2), keepdim=True).clamp(min=1e-6))[:, None]
+
+        flat = pt.reshape(n, T, -1)
+        border = torch.cat([pt[:, :, 0], pt[:, :, -1], pt[:, :, 1:-1, 0], pt[:, :, 1:-1, -1]], -1)
+        b0 = border.median(-1).values
+        lvl = b0.mean(1)[:, None, None, None]
+        o = torch.arange(P, device=dev, dtype=torch.float32) - P // 2
+        dx = o[None, None, :] - off[:, 0, None, None]
+        dy = o[None, :, None] - off[:, 1, None, None]
+        cx_m = dx.expand(n, P, P) / max(P // 2, 1)
+        cy_m = dy.expand(n, P, P) / max(P // 2, 1)
+        lin = (pt - lvl) / 100.0
+        inp = torch.cat([
+            norm_photons(pt), norm_photons(pt.mean(1, keepdim=True)),
+            lin, lin.mean(1, keepdim=True),
+            cx_m[:, None], cy_m[:, None], nbrp, g_norm,
+        ], 1)
+        sc = torch.cat([norm_photons(b0), off, z[:, None]], 1)
+
+        pad_tot = (4 - P % 4) % 4
+        p_lo = pad_tot // 2
+        p_hi = pad_tot - p_lo
+
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
+            xin = F.pad(inp, (p_lo, p_hi, p_lo, p_hi), mode='replicate') if pad_tot else inp
+            e1 = self.enc1(xin)
+            e2 = self.enc2(F.gelu(self.down1(e1)))
+            mid = self.mid(F.gelu(self.down2(e2)))
+            u2 = F.interpolate(mid, size=e2.shape[-2:], mode='bilinear', align_corners=False)
+            d2 = self.dec2(F.gelu(self.up2(torch.cat([u2, e2], 1))))
+            u1 = F.interpolate(d2, size=e1.shape[-2:], mode='bilinear', align_corners=False)
+            d1_full = self.dec1(F.gelu(self.up1(torch.cat([u1, e1], 1))))
+            hmap = d1_full[:, :, p_lo:p_lo + P, p_lo:p_lo + P] if pad_tot else d1_full
+            m1 = F.gelu(self.wmap[0](hmap))
+            df1 = F.gelu(self.dmap[0](hmap))
+            h = self.pool(mid).flatten(1)
+            hm = self.mlp(torch.cat([h, sc], 1))
+
+        m = self.wmap[2](m1.float())[:, 0]
+        d = self.dmap[2](df1.float())
+        q = self.out(hm.float())
+
+        gg = (g_2d * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
+        w0 = g_2d / gg
+        w = w0 * torch.exp(m.clamp(-5.0, 5.0))
+        w = w / (w * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
+        D = d * w0.amax((1, 2), keepdim=True)[:, None]
+        D = D - ((D * g_2d[:, None]).sum((2, 3), keepdim=True) / gg[:, None]) * g_2d[:, None]
+        wt = w[:, None] + D
+
+        nt = T * (T + 1) // 2
+        dbg = q[:, T + nt:T + nt + T]
+        bg = b0 + dbg * (b0.abs() + 1.0).sqrt()
+        Ilin = (wt.reshape(n, T, -1) * (flat - bg[..., None])).sum(-1)
+        c = (Ilin.clamp(min=0.0).sum(1, keepdim=True) / T + bg.clamp(min=0.0).mean(1, keepdim=True) * 9.0).sqrt().clamp(min=3.0)
+        dI = q[:, :T]
+        ld = q[:, T:2 * T]
+        od = q[:, 2 * T:T + nt]
+        L = torch.zeros(n, T, T, device=dev, dtype=torch.float32)
+        ar, t0, t1 = self._diag_idx(dev)
+        L[:, ar, ar] = c * torch.exp(ld.clamp(-4.0, 4.0)) * 1.5
+        L[:, t0, t1] = c * od
+        I = Ilin + c * dI
+        sig = (L * L).sum(-1).sqrt()
+        return dict(I=I, L=L, sig=sig, bg_t=bg, Ilin=Ilin)
+
+
 def build_intensity_net(arch, **kwargs):
     if arch == 'resid_wls':
         return ResidWLSNet(**kwargs)
     if arch == 'emitter_net':
         return FullEmitterIntNet(**kwargs)
+    if arch == 'intensity_unet':
+        return IntensityUNet(**kwargs)
     raise ValueError(f'unknown intensity net arch {arch!r}')
 
 

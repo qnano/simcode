@@ -56,9 +56,9 @@ def eval_one(spec, scenes, crlbs, isos, calib, dev='cuda'):
     if mode in ('physics', 'resid_wls'):
         wls = WF.JointIntensitySolve(T=6).to(dev).eval()
         jf = wls.make_fitter(calib, S=wls.S, bg_poly=wls.K, n_irls0=wls.n_irls0, device=dev)
-    if mode in ('resid_wls', 'emitter_net'):
+    if mode in ('resid_wls', 'emitter_net', 'intensity_unet'):
         net, _ = load_intensity_net(wpath, dev=dev)
-        if mode == 'emitter_net':
+        if mode in ('emitter_net', 'intensity_unet'):
             tmpl = PI.PSFTemplate(calib, P=net.P, device=dev)
 
     ests, tgts, sigs, crs, iss = [], [], [], [], []

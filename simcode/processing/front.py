@@ -54,8 +54,8 @@ class WidefieldFront:
         if int_cfg is not None:
             C = intensity_config(int_cfg) if isinstance(int_cfg, (str, os.PathLike)) else dict(int_cfg)
         mode = str(C.get('mode', 'physics'))
-        if mode not in ('physics', 'resid_wls', 'emitter_net'):
-            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', or 'emitter_net'")
+        if mode not in ('physics', 'resid_wls', 'emitter_net', 'intensity_unet'):
+            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', 'emitter_net', or 'intensity_unet'")
         self.cfg = dict(
             mode=mode,
             bg_poly=int(C.get('bg_poly', 1)),
@@ -89,16 +89,16 @@ class WidefieldFront:
                     huber_tau=self.cfg['huber_tau'],
                 ).to(dev).eval()
                 self.JFc = self.C.make_fitter(psf_path, S=self.C.S, bg_poly=self.C.K, n_irls0=self.C.n_irls0, device=dev)
-            if mode in ('resid_wls', 'emitter_net'):
+            if mode in ('resid_wls', 'emitter_net', 'intensity_unet'):
                 from simcode.intensity_solve.emitter_net import load_intensity_net
                 self.int_net, self.int_meta = load_intensity_net(C['weights'], C.get('meta'), dev=dev)
-                if mode == 'emitter_net':
+                if mode in ('emitter_net', 'intensity_unet'):
                     from simcode.intensity_solve import templates as PI
                     self.tmpl = PI.PSFTemplate(psf_path, P=self.int_net.P, device=dev)
 
     def _solve_intensities(self, frames, bgA, p_map, d, d_raw, rn2):
         n = len(d['b']); dev = frames.device; T = frames.shape[1]
-        if self.cfg['mode'] == 'emitter_net':
+        if self.cfg['mode'] in ('emitter_net', 'intensity_unet'):
             det_all = {k: d_raw[k] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
             o = self.int_net(frames, det_all, p_map, self.tmpl, cand=det_all)
             return o['I'].float(), o['L'].float(), o['bg_t'].float()
@@ -133,7 +133,7 @@ class WidefieldFront:
             raise NotImplementedError('WidefieldFront requires calib (or int_cfg with psf) unless intensities() is overridden')
         bgA = ctx.pop('_bgA', None) if isinstance(ctx, dict) else None
         p_map = ctx.pop('_p_map', None) if isinstance(ctx, dict) else None
-        if bgA is None or (self.cfg['mode'] == 'emitter_net' and p_map is None):
+        if bgA is None or (self.cfg['mode'] in ('emitter_net', 'intensity_unet') and p_map is None):
             out = self.net(frames)
             if bgA is None:
                 bgA = out[:, 0, 4]

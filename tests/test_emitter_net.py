@@ -1,6 +1,6 @@
 """Unit tests for ResidWLSNet (exact step-0 WLS parity + gradient flow) and FullEmitterIntNet (unit gain + empty batch)."""
 import torch
-from simcode.intensity_solve.emitter_net import ResidWLSNet, FullEmitterIntNet
+from simcode.intensity_solve.emitter_net import ResidWLSNet, FullEmitterIntNet, IntensityUNet
 
 
 class _GaussTmpl:
@@ -95,6 +95,36 @@ def test_full_emitter_net_unit_gain_and_backward():
     assert net.out.weight.grad is not None and net.out.weight.grad.abs().sum() > 0
 
     # Empty batch
+    empty_det = {k: v[:0] for k, v in det.items()}
+    oe = net(frames, empty_det, p_map, tmpl)
+    assert oe['I'].shape == (0, T) and oe['L'].shape == (0, T, T)
+
+
+def test_intensity_unet_unit_gain_and_backward():
+    torch.manual_seed(2)
+    B, T, H, W, P = 1, 6, 32, 32, 21
+    tmpl = _GaussTmpl(P=P)
+    off = torch.tensor([[-0.25, 0.15]])
+    z = torch.tensor([0.12])
+    g = tmpl(off, z)[0]
+    I_true = torch.tensor([[150.0, 600.0, 350.0, 250.0, 800.0, 120.0]])
+    bg_true = 4.0
+    frames = torch.full((B, T, H, W), bg_true)
+    cx, cy = 16, 16
+    h = P // 2
+    frames[0, :, cy - h:cy + h + 1, cx - h:cx + h + 1] += I_true[0, :, None, None] * g[None]
+
+    det = dict(b=torch.tensor([0]), x=torch.tensor([cx + off[0, 0]]), y=torch.tensor([cy + off[0, 1]]), z=z, p=torch.tensor([0.95]))
+    p_map = torch.zeros(B, H, W)
+    p_map[0, cy, cx] = 0.95
+
+    net = IntensityUNet(T=T, P=P, ch=32, bf16=False)
+    out = net(frames, det, p_map, tmpl)
+    assert torch.allclose(out['I'], I_true, atol=1e-2), f"Expected exact unit gain {I_true}, got {out['I']}"
+    loss = (out['I'] - I_true).square().mean() + out['L'].square().mean()
+    loss.backward()
+    assert net.out.weight.grad is not None and net.out.weight.grad.abs().sum() > 0
+
     empty_det = {k: v[:0] for k, v in det.items()}
     oe = net(frames, empty_det, p_map, tmpl)
     assert oe['I'].shape == (0, T) and oe['L'].shape == (0, T, T)
