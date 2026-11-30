@@ -297,18 +297,12 @@ def main(argv=None):
     grad_clip = float(cfg.get('grad_clip', 2.0))
     w_slope = float(cfg.get('w_slope', 0.0))
 
-    pw = int(cfg.get('prefetch_workers', 0))
-    if pw > 0:
-        src = functools.partial(prefetch_source, cfg, cfg['seed'], cfg['batch'])
-        stream = prefetch.Prefetch(
-            src, start_step, steps,
-            workers=pw, depth=int(cfg.get('prefetch_depth', 2)),
-            threads=int(cfg.get('prefetch_threads', 2)), device=0,
-        )
-    else:
+    src = functools.partial(prefetch_source, cfg, cfg['seed'], cfg['batch'])
+    def _local_stream():
         S_tr = make_sim(cfg, cfg['seed'], cfg['batch'])
-        stream = (prepare_scene(S_tr, A, sc, cfg['p_joint'], cal, arch)
-                  for sc in S_tr.training_scenes(steps - start_step, start=start_step))
+        for s_idx, sc in enumerate(S_tr.training_scenes(steps - start_step, start=start_step), start=start_step):
+            yield s_idx, prepare_scene(S_tr, A, sc, cfg['p_joint'], cal, arch)
+    stream = prefetch.Stream(cfg, src, start_step, steps, _local_stream())
 
     net.train()
     tr_nlls = []
@@ -316,8 +310,9 @@ def main(argv=None):
     best_val = float('inf')
 
     try:
-        for idx, v in enumerate(stream, start=start_step + 1):
-            lr = lr_at(idx - 1, cfg)
+        for s_idx, v in stream:
+            idx = s_idx + 1
+            lr = lr_at(s_idx, cfg)
             for pg in opt.param_groups:
                 pg['lr'] = lr
             opt.zero_grad(set_to_none=True)
