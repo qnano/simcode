@@ -34,7 +34,10 @@ from .emitter_net import load_intensity_net
 from .train_emitter import prepare_scene, isolated_mask, fraction_slope, intensity_slope
 
 
-PLOT_BINS = [(0, 100), (100, 250), (250, 500), (500, 1000), (1000, 2000), (2000, 1e9)]
+PLOT_BINS = [
+    (0, 30), (30, 60), (60, 100), (100, 150), (150, 210),
+    (210, 280), (280, 370), (370, 480), (480, 620), (620, 800), (800, 1000),
+]
 
 
 def _bin_label(lo, hi):
@@ -145,40 +148,54 @@ def make_plot(results, out_png):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
-    labels = [_bin_label(lo, hi) for lo, hi in PLOT_BINS]
-    x = np.arange(len(labels))
     fig, axes = plt.subplots(2, 2, figsize=(11.8, 8.4), dpi=160)
     colors = ['#1f77b4', '#d62728', '#2ca02c', '#9467bd', '#ff7f0e']
 
-    # Plot CRLB reference curves once from the first model (same GT spots across all models)
+    # Determine x positions (actual mean true N_i per populated bin, clamped to <= 1000)
     first = next(iter(results.values()))
-    crlb_iso_shape = [b['shape_crlb'] if b['shape_crlb'] is not None else np.nan for b in first['isolated']['bins']]
-    crlb_iso_raw = [b['crlb'] if b['crlb'] is not None else np.nan for b in first['isolated']['bins']]
-    axes[0, 0].plot(x, crlb_iso_shape, 'k--', lw=2.0, label='CRLB (5/6-dof shape bound)')
-    axes[0, 1].plot(x, crlb_iso_raw, 'k--', lw=2.0, label='CRLB (fixed-xyz raw N_i bound)')
+    def _xy(bins, key):
+        xs, ys = [], []
+        for b in bins:
+            if b['mean_t'] is not None and b[key] is not None:
+                xs.append(b['mean_t'])
+                ys.append(b[key])
+        return np.asarray(xs, float), np.asarray(ys, float)
 
+    x_sc, y_sc = _xy(first['isolated']['bins'], 'shape_crlb')
+    x_rc, y_rc = _xy(first['isolated']['bins'], 'crlb')
+    axes[0, 0].plot(x_sc, y_sc, 'k--', lw=2.0, label='CRLB (5/6-dof shape bound)')
+    axes[0, 1].plot(x_rc, y_rc, 'k--', lw=2.0, label='CRLB (fixed-xyz raw N_i bound)')
+
+    max_x = 100.0
     for idx, (name, res) in enumerate(results.items()):
         col = colors[idx % len(colors)]
-        # Panel A: Isolated SIM-relevant (B-scaled) RMSE vs CRLB (log scale!)
-        y_shp = [b['shape_rmse'] if b['shape_rmse'] is not None else np.nan for b in res['isolated']['bins']]
-        axes[0, 0].plot(x, y_shp, '-o', color=col, lw=2,
-                        label=f"{name} ({res['isolated']['shape_ratio_all']:.2f}× CRLB)")
-        # Panel B: Raw per-frame N_i RMSE vs CRLB (isolated solid, all dashed, log scale!)
-        y_iso_r = [b['rmse'] if b['rmse'] is not None else np.nan for b in res['isolated']['bins']]
-        y_all_r = [b['rmse'] if b['rmse'] is not None else np.nan for b in res['all']['bins']]
-        axes[0, 1].plot(x, y_iso_r, '-o', color=col, lw=2,
-                        label=f"{name} iso ({res['isolated']['ratio_all']:.2f}×)")
-        axes[0, 1].plot(x, y_all_r, ':s', color=col, lw=1.4, alpha=0.8,
-                        label=f"{name} all ({res['all']['ratio_all']:.2f}×)")
-        # Panel C: Per-bin intensity slope + overall fraction slope in legend
-        y_sl = [b['slope'] if b['slope'] is not None else np.nan for b in res['all']['bins']]
-        axes[1, 0].plot(x, y_sl, '-^', color=col, lw=2,
-                        label=f"{name} (frac_sl={res['all']['frac_slope']:.3f}, int_sl={res['all']['int_slope']:.3f})")
-        # Panel D: Z-score std (isolated solid, all dashed)
-        y_zi = [b['zstd'] if b['zstd'] is not None else np.nan for b in res['isolated']['bins']]
-        y_za = [b['zstd'] if b['zstd'] is not None else np.nan for b in res['all']['bins']]
-        axes[1, 1].plot(x, y_zi, '-o', color=col, lw=2, label=f"{name} iso ({res['isolated']['zstd_all']:.2f})")
-        axes[1, 1].plot(x, y_za, '--x', color=col, lw=1.4, alpha=0.75, label=f"{name} all ({res['all']['zstd_all']:.2f})")
+        xs, y_shp = _xy(res['isolated']['bins'], 'shape_rmse')
+        if len(xs):
+            max_x = max(max_x, float(xs.max()))
+            axes[0, 0].plot(xs, y_shp, '-o', color=col, lw=2, ms=5,
+                            label=f"{name} ({res['isolated']['shape_ratio_all']:.2f}× CRLB)")
+        xi, yi = _xy(res['isolated']['bins'], 'rmse')
+        xa, ya = _xy(res['all']['bins'], 'rmse')
+        if len(xa):
+            max_x = max(max_x, float(xa.max()))
+        if len(xi):
+            axes[0, 1].plot(xi, yi, '-o', color=col, lw=2, ms=5,
+                            label=f"{name} iso ({res['isolated']['ratio_all']:.2f}×)")
+        if len(xa):
+            axes[0, 1].plot(xa, ya, ':s', color=col, lw=1.4, ms=4, alpha=0.8,
+                            label=f"{name} all ({res['all']['ratio_all']:.2f}×)")
+        xsl, ysl = _xy(res['all']['bins'], 'slope')
+        if len(xsl):
+            axes[1, 0].plot(xsl, ysl, '-^', color=col, lw=2, ms=5,
+                            label=f"{name} (frac_sl={res['all']['frac_slope']:.3f}, int_sl={res['all']['int_slope']:.3f})")
+        xzi, yzi = _xy(res['isolated']['bins'], 'zstd')
+        xza, yza = _xy(res['all']['bins'], 'zstd')
+        if len(xzi):
+            axes[1, 1].plot(xzi, yzi, '-o', color=col, lw=2, ms=5,
+                            label=f"{name} iso ({res['isolated']['zstd_all']:.2f})")
+        if len(xza):
+            axes[1, 1].plot(xza, yza, '--x', color=col, lw=1.4, ms=4, alpha=0.75,
+                            label=f"{name} all ({res['all']['zstd_all']:.2f})")
 
     axes[0, 0].set_yscale('log')
     axes[0, 1].set_yscale('log')
@@ -187,11 +204,11 @@ def make_plot(results, out_png):
     axes[1, 0].set_title('Intensity slope dÎ / dI_true per bin (target = 1.0)', fontsize=10.5)
     axes[1, 1].set_title('Uncertainty calibration: z-score std (target = 1.0)', fontsize=10.5)
     ylabels = ['RMSE / CRLB (photons)', 'RMSE / CRLB (photons)', 'OLS Slope', 'std((Î - I) / σ)']
+    x_hi = min(1000.0, max(100.0, np.ceil(max_x / 50.0) * 50.0 + 25.0))
     for i, (ax, yl) in enumerate(zip(axes.ravel(), ylabels)):
         if i >= 2:
             ax.axhline(1.0, color='k', ls=':', lw=1.2)
-        ax.set_xticks(x)
-        ax.set_xticklabels(labels, rotation=20)
+        ax.set_xlim(0.0, x_hi)
         ax.set_xlabel('True per-frame photons N_i')
         ax.set_ylabel(yl)
         ax.grid(True, which='both', alpha=0.25)
