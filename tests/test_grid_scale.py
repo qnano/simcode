@@ -60,7 +60,30 @@ def test_grid_scale_2_coords_loss_and_subpixel_pair():
     assert abs(xs[0] - 3.75) < 1e-5 and abs(xs[1] - 4.25) < 1e-5
 
 
+def test_gmm_topk_auto_gate():
+    """gmm_components automatically stays on exact full GMM when probability is diffuse (early steps)
+    and activates top-K once top-K captures >= 99% of probability mass."""
+    m = DetectorNet(**SMALL, grid_scale=2)
+    loss_full = m.create_loss(count_loss_weight=0.01, gmm_components=0)
+    loss_auto = m.create_loss(count_loss_weight=0.01, gmm_components=32, gmm_min_mass=0.99)
+    targets = build_targets(torch.ones(1, 2), torch.tensor([[[2.25, 2.25, 0.1], [5.75, 5.75, 0.1]]]),
+                            torch.full((1, 2), 10.0), torch.full((1, 2), 1000.0))
+    # Diffuse probability (early training): top-32 out of 256 cells captures ~12.5% -> exact full GMM
+    diffuse = torch.zeros(1, 1, 11, 16, 16)
+    diffuse[0, 0, 0] = 0.5
+    diffuse[0, 0, 6:] = 0.2
+    diffuse = m.to_global_coords(diffuse)
+    assert torch.allclose(loss_auto(diffuse, targets), loss_full(diffuse, targets), atol=1e-6)
+    # Sharp probability (converged): >99.9% of mass in 2 cells -> top-32 activates and matches full closely
+    sharp = diffuse.clone()
+    sharp[0, 0, 0] = 1e-5
+    sharp[0, 0, 0, 5, 5] = 0.95
+    sharp[0, 0, 0, 12, 12] = 0.95
+    assert torch.allclose(loss_auto(sharp, targets), loss_full(sharp, targets), rtol=1e-4, atol=1e-3)
+
+
 if __name__ == '__main__':
     test_grid_scale_1_unchanged()
     test_grid_scale_2_coords_loss_and_subpixel_pair()
+    test_gmm_topk_auto_gate()
     print('ALL OK')

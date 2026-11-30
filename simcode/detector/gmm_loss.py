@@ -26,12 +26,13 @@ def gmm_log_prob(inputs, mu, sigmas, logprob_norm, input_mask):
 class GMMLoss(nn.Module):
     def __init__(self, num_gaussians, epsilon=1e-8, gmm_components = 0,
                 which_feature_chan = None, which_target_chan = None,
-                 target_scale=None, count_loss_weight=False):
+                 target_scale=None, count_loss_weight=False, gmm_min_mass=0.99):
         super(GMMLoss, self).__init__()
 
         self.num_gaussians = num_gaussians
         self.epsilon = epsilon
         self.gmm_components = gmm_components # if zero, gmm_componets is equal to width*height
+        self.gmm_min_mass = float(gmm_min_mass)
 
         self.which_feature_chan = which_feature_chan
         self.which_target_chan = which_target_chan
@@ -91,13 +92,15 @@ class GMMLoss(nn.Module):
         logprob_norm = torch.log(prob) - (torch.log(prob.sum(-1, keepdim=True)))
 
         if self.gmm_components != 0 and self.gmm_components < h * w:
-            # This allows us to train on a much larger number of pixels without the GMM getting super large
-            # Note that the normalization is still done over all pixels, so the network will learn to push down the near-zero values
+            # Restrict the GMM sum to top-K cells once top-K captures >= gmm_min_mass of every FOV's probability mass
+            # (at random init top-K captures only K/(H*W), so early steps stay on the exact full GMM automatically;
+            # normalization is still over all pixels so background cells keep getting pushed toward zero).
             values, idx = torch.topk(logprob_norm, self.gmm_components, dim=-1, largest=True, sorted=False)
-            indices = idx[:, None].expand(-1, self.num_gaussians, -1)
-            mu = torch.gather(mu, 2, indices)
-            sigma = torch.gather(sigma, 2, indices)
-            logprob_norm = values
+            if self.gmm_min_mass <= 0 or bool(torch.exp(values.detach()).sum(-1).min() >= self.gmm_min_mass):
+                indices = idx[:, None].expand(-1, self.num_gaussians, -1)
+                mu = torch.gather(mu, 2, indices)
+                sigma = torch.gather(sigma, 2, indices)
+                logprob_norm = values
 
         #log_probs = gmm_log_prob(true_values, mu, sigma, prob)
         if target_mask is not None:
