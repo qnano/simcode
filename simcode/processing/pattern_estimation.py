@@ -30,7 +30,8 @@ Steps (as SIMCODE's pattern_estimator: DFT of localizations weighted by intensit
      the angle's intensities with the current psi / rel (Z = A m exp(i th)); weights 1 / var(phase);
      3-block running mean, mean removed (into psi).
   4. m_a: unbiased cross-cycle estimator on pairs of photon-disjoint consecutive windows (w, w + 6) of the same clean
-     emitter: m^2 = sum Re(Z_w conj(Z_w+6) exp(i (eps diff))) / sum A_w A_w+6 (independent noise, position-error free).
+     emitter: m^2 = sum Re(Z_w conj(Z_w+6)) / sum A_w A_w+6 (independent noise, position-error free; no drift term: the
+     two windows are 6 frames apart and eps_a is smooth on 150-frame knots, so its phase difference is negligible).
   2-4 are iterated (`n_iter`).
   5. (2026-11-19; always on) the per-orientation intensity map over the field of view (estimate_relmap): the
      relative intensity of the two orientations varies over the field (illumination envelope per orientation), seen as a smooth
@@ -303,7 +304,11 @@ def depth_pair_query(D, idx, T_win=6):
     return cKDTree(P).query(np.c_[D['x1'][idx], D['y1'][idx], (D['w'][idx] + T_win) * 1e4], distance_upper_bound=1.0, workers=KD_WORKERS)
 
 
-def fit_depth(D, sel, K, psi, rel, eps_knots, kf, verbose=print, pbins=(0, 1000, 2000, 4000, 1e9), pattern_frames=None):
+def fit_depth(D, sel, K, psi, rel, verbose=print, pbins=(0, 1000, 2000, 4000, 1e9), pattern_frames=None):
+    """depth m_a from pairs of windows w, w + T_win of the same clean emitter: m^2 = sum Re(Z1 conj Z2) / sum A1 A2.
+    No phase-drift correction: the two windows are T_win (6) frames apart and the drift eps_a(t) is smooth on kf (150)-frame
+    knots, so its difference between the two windows is negligible (real 1809/2 and 2.5 nM runs, 2026-11-30: <= 0.007 rad,
+    1 - cos <= 2e-5, m changed by < 3e-7)."""
     pf, aos = parse_pattern_frames(pattern_frames)
     T_win = len(aos); n_ang = len(pf)
     idx = np.nonzero(sel)[0]
@@ -315,11 +320,8 @@ def fit_depth(D, sel, K, psi, rel, eps_knots, kf, verbose=print, pbins=(0, 1000,
         out = []
         for ii in (i1, i2):
             w = D['w'][ii]; f = w[:, None] + np.arange(T_win)[None]; st = f % T_win
-            A, Z, cols = angle_Z(D['I'][ii], st, psi, rel, a, pattern_frames=pf)
-            ft = np.take_along_axis(f, cols, 1).mean(1)
-            ek = _eps_common(eps_knots, pf)
-            e = _interp_eps(ek, kf, ft)[a]
-            out.append((A, Z * np.exp(1j * e)))
+            A, Z, _ = angle_Z(D['I'][ii], st, psi, rel, a, pattern_frames=pf)
+            out.append((A, Z))
         (A1, Z1), (A2, Z2) = out
         cross = np.real(Z1 * np.conj(Z2)); aa = A1 * A2
         g = (A1 > 0) & (A2 > 0)
@@ -621,7 +623,7 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
         eps_new, einfo = fit_eps(D, sel, K, psi, rel, m, kf=kf, n_knots=nk, verbose=verbose, pattern_frames=pf)
         eps = eps_new - eps_new.mean(1, keepdims=True)
         psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
-        m, dinfo = fit_depth(D, sel, K, psi, rel, eps, kf, verbose=verbose, pbins=pb, pattern_frames=pf)
+        m, dinfo = fit_depth(D, sel, K, psi, rel, verbose=verbose, pbins=pb, pattern_frames=pf)
         spacing = [float((psi[pf[a][j + 1]] - psi[pf[a][j]]) % (2 * math.pi)) for a in range(n_ang) for j in range(len(pf[a]) - 1)]
         verbose(f' iter {it}: psi {np.round(psi, 3).tolist()} spacing {np.round(spacing, 3).tolist()} rel {np.round(rel, 3).tolist()} '
                 f'amp(diluted) {np.round(amp, 3).tolist()} depth {np.round(m, 3).tolist()}')
@@ -632,7 +634,7 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
                                               wcap=4000.0 * phot_scale, shrink=(per_step_drift != 'raw'), verbose=verbose,
                                               pattern_frames=pf)
         psi, rel, amp = fit_steps(D, sel, K, eps, kf, wcap=4000.0 * phot_scale, pattern_frames=pf)
-        m, dinfo = fit_depth(D, sel, K, psi, rel, _eps_common(eps, pf), kf, verbose=verbose, pbins=pb, pattern_frames=pf)
+        m, dinfo = fit_depth(D, sel, K, psi, rel, verbose=verbose, pbins=pb, pattern_frames=pf)
     dme_drift_info = None
     if drift_xy is not None:
         eps, dme_drift_info = denoise_eps_with_drift(eps, einfo['se'], drift_xy, kf=kf, verbose=verbose, pattern_frames=pf)
@@ -640,7 +642,7 @@ def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, ver
     if depth_vs_nn:
         for nnm in (2.0, 3.0, 4.0, 5.0):
             s_ = D['on'] & (D['nn'] >= nnm) & (D['phot'] >= min_phot)
-            mm, _ = fit_depth(D, s_, K, psi, rel, eps, kf, verbose=lambda *a: None, pbins=pb, pattern_frames=pf)
+            mm, _ = fit_depth(D, s_, K, psi, rel, verbose=lambda *a: None, pbins=pb, pattern_frames=pf)
             nn_diag[str(nnm)] = mm.tolist()
         verbose(f'  depth vs nn_min: {nn_diag}')
     m_step = np.array([m[aos[s]] for s in range(T_win)], dtype=np.float32)
