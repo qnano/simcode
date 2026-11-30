@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from simcode.detector.model import DetectorNet
-from simcode.intensity_solve.widefield import JointIntensitySolve, intensity_solve_loss
+from simcode.intensity_solve.widefield import JointIntensitySolve, residual_excess_variance
 from simcode.processing import pattern_estimation as PE
 from simcode.processing.common import pattern_frames
 from simcode.position_solve import widefield as PS, pattern as PP
@@ -36,11 +36,14 @@ def test_detector_and_intensity_net_arbitrary_T(T):
     x = torch.randn(2, T, 16, 16)
     y = det(x)
     assert y.shape == (2, 1, 11, 16, 16)
-    C = JointIntensitySolve(T=T, S=9, wch=8, wblk=1, ch=8, nblk=1, n_proj=4, hidden=16, n_feat=16, bf16=False)
-    I = torch.rand(5, T) * 200 + 20
-    L = torch.diag_embed(torch.full((5, T), 15.0))
-    loss, parts = intensity_solve_loss(dict(I=I, L=L, ve_ratio=torch.ones(2, 16, 16) * 0.1), I + 5.0, w_ve=0.02)
-    assert torch.isfinite(loss) and 'nll' in parts and 've' in parts
+    C = JointIntensitySolve(T=T, S=9)
+    assert sum(p.numel() for p in C.parameters()) == 0
+    fr = torch.full((2, T, 16, 16), 5.0)
+    mu = fr.clone()
+    mu[0, :, 7:10, 7:10] = 20.0
+    Wt, ve, lam = residual_excess_variance(fr, mu, mu + 1.0)
+    assert Wt.shape == (2, T, 16, 16) and ve.shape == (2, 1, 16, 16) and lam.shape == (2, 1, 16, 16)
+    assert float(lam[0, 0, 8, 8]) > 0.0 and float(lam[1].max()) == 0.0
 
 
 @pytest.mark.parametrize('pf', [

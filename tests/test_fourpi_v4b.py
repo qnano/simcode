@@ -69,82 +69,6 @@ def _lut(work4pi):
     return f(work4pi)
 
 
-def _randomise(J, s=0.5, seed=3):
-    g = torch.Generator(device='cuda').manual_seed(seed)
-    with torch.no_grad():
-        J.wout.weight.copy_(s*torch.randn(J.wout.weight.shape, device='cuda', generator=g))
-        J.wout.bias.copy_(s*torch.randn(J.wout.bias.shape, device='cuda', generator=g))
-
-
-def test_logw_options(work4pi):
-    lut = _lut(work4pi)
-    if lut is None: return
-    from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve
-    frames, mu, b0, det, own, gt = _scene(lut, nw=4, sep=2.0, noise=True, seed=5)
-
-    def mk(**kw):
-        J = FourPiJointIntensitySolve(solve='field', **kw).cuda(); J.lut = lut; return J
-    J0 = mk(); assert J0.logw_clamp == 4.0 and not J0.logw_soft and not J0.logw_center and J0.bg_qmax == 0
-    J1 = mk(logw_soft=False, logw_center=False, bg_qmax=0.0)
-    J1.load_state_dict(J0.state_dict())
-    _randomise(J0, 3.0); _randomise(J1, 3.0)
-    with torch.no_grad():
-        o0, o1 = J0(frames, b0, det), J1(frames, b0, det)
-    assert torch.equal(o0['Y'], o1['Y']) and torch.equal(o0['m'], o1['m'])
-    assert float(o0['m'].abs().max()) == 4.0                     # hard clamp reached with large random weights
-    Js = mk(learn_bg=False, logw_clamp=1.5, logw_soft=True)
-    with torch.no_grad():
-        Js.wout.weight.zero_(); Js.wout.bias.fill_(-5.0)
-    o = Js(frames, b0, det)
-    assert float(o['m'].detach().max()) < 1.5 and float(o['m'].detach().min()) > -1.5
-    o['Y'][..., 0].sum().backward()
-    gsoft = float(Js.wout.weight.grad.abs().sum())
-    Jh = mk(learn_bg=False, logw_clamp=1.5)
-    with torch.no_grad():
-        Jh.wout.weight.zero_(); Jh.wout.bias.fill_(-5.0)
-    Jh(frames, b0, det)['Y'][..., 0].sum().backward()
-    print(f'  |grad| wout beyond the bound: soft {gsoft:.3e}, hard {float(Jh.wout.weight.grad.abs().sum()):.3e}')
-    assert gsoft > 0 and float(Jh.wout.weight.grad.abs().sum()) == 0
-    Jc = mk(learn_bg=False, logw_soft=True, logw_center=True); _randomise(Jc, 0.5)
-    with torch.no_grad():
-        oa = Jc(frames, b0, det)
-        Jc.wout.bias += 2.0
-        ob = Jc(frames, b0, det)
-    torch.testing.assert_close(oa['m'], ob['m'], rtol=0, atol=1e-5)
-    torch.testing.assert_close(oa['Y'], ob['Y'], rtol=1e-3, atol=0.05)      # float32 field solves: round-off of the centred maps
-    Jq = mk(bg_qmax=0.3); _randomise(Jq, 3.0)
-    with torch.no_grad():
-        oq = Jq(frames, b0, det)
-    assert float(oq['eta'].abs().max()) <= 0.3 + 1e-6
-    print('  ok logw options')
-
-
-def test_collapse_monitors(work4pi):
-    lut = _lut(work4pi)
-    if lut is None: return
-    from test_fourpi_joint import _scene
-    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve, collapse_monitors
-    frames, mu, b0, det, own, gt = _scene(lut, nw=6, sep=3.0, noise=True, seed=9)
-    J = FourPiJointIntensitySolve(solve='field').cuda(); J.lut = lut
-    with torch.no_grad():
-        o = J(frames, b0, det)
-    ie = torch.arange(len(det['z']), device='cuda')
-    m0 = collapse_monitors(o, det, ie, b0, J.logw_clamp)
-    print(f'  step 0: {m0}')
-    assert m0['q_core'] == 0 and m0['q_ring'] == 0 and m0['q_bump_share'] == 0 and m0['logw_at_bound'] == 0
-    o2 = dict(o, bgmap=o['bgmap'].clone())
-    for j in range(len(ie)):                     # plant a +3 photon / px bump at every detection's patch centre
-        b = int(det['b'][j])
-        for c in range(4):
-            x, y = int(det['ctr'][j, c, 0]), int(det['ctr'][j, c, 1])
-            o2['bgmap'][b, :, c, y - 1:y + 2, x - 1:x + 2] += 3.0
-    m1 = collapse_monitors(o2, det, ie, b0, J.logw_clamp)
-    print(f'  planted bump: {m1}')
-    assert m1['q_core'] > 2.5 and m1['q_bump_share'] > 0.9
-    print('  ok collapse monitors')
-
-
 def _pattern_scene(m_true=0.8, n=6000, seed=0, F=(15, 50)):
     """emitters seen in two consecutive windows (independent noise), per frame I_j = (N/6)(1 + m cos(k . r - psi_j)) + noise of a
     background of 3 photons / px over ~10 px"""
@@ -189,6 +113,6 @@ def test_cross_depth(work4pi=None):
 
 if __name__ == '__main__':
     wk = sys.argv[1] if len(sys.argv) > 1 else None
-    for f in (test_frame_channel_fractions, test_bg_start, test_cross_depth, test_logw_options, test_collapse_monitors):
+    for f in (test_frame_channel_fractions, test_bg_start, test_cross_depth):
         print(f.__name__, flush=True); f(wk)
     print('ALL OK')

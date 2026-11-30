@@ -168,19 +168,6 @@ def test_stream_train6(case):
 
 
 @cuda
-def test_stream_jlearn():
-    from simcode.intensity_solve import train as M
-    from simcode.detector.infer import load_base
-    torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = True      # the trainer's settings
-    cfg = _cfg('train_jlearn')
-    A, _ = load_base(cfg['base'], 'cuda')
-    S = M.make_sim(cfg, cfg['seed'], cfg['batch'])
-    start, stop = 5, 9
-    local = ((step, M.prepare(S, A, sc, cfg['p_joint'], None)) for step, sc in enumerate(S.training_scenes(stop - start, start), start))
-    _compare(functools.partial(M.prefetch_source, cfg, cfg['seed'], cfg['batch']), local, start, stop)
-
-
-@cuda
 def test_stream_plain():
     from simcode.simulate.live import Live, packet
     from simcode.detector import train as M

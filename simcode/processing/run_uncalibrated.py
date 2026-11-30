@@ -115,16 +115,9 @@ def photon_scale(a):
         return 1.
     from pathlib import Path
     from simcode.detector.infer import metadata_path
-    from simcode.processing.front import PHOT_RATIO, intensity_config, intensity_weights_path, intensity_meta_path
-    int_cfg = getattr(a, 'intensity', '') or getattr(a, 'v1net_int', '')
-    if int_cfg:
-        alt = intensity_config(config.resolve(int_cfg))
-        meta = intensity_meta_path(intensity_weights_path(alt))
-        default = 'detected'
-    else:
-        meta = Path(metadata_path(config.resolve(det), config.resolve(getattr(a, 'detector_meta', '') or getattr(a, 'v1net_meta', ''))))
-        default = 'model'
-    label = json.loads(meta.read_text()).get('photon_label', default)
+    from simcode.processing.front import PHOT_RATIO
+    meta = Path(metadata_path(config.resolve(det), config.resolve(getattr(a, 'detector_meta', '') or getattr(a, 'v1net_meta', ''))))
+    label = json.loads(meta.read_text()).get('photon_label', 'detected')
     return {'model': 1., 'detected': PHOT_RATIO}[label]
 
 
@@ -181,11 +174,12 @@ def _run_stages(a, movie, log):
 
     if 'pass1' in stages:
         t0 = time.time()
-        if not (a.detector and a.intensity):
-            raise SystemExit('stage pass1 needs --detector and --intensity (DetectorNet weights and JointIntensitySolve config)')
+        if not a.detector:
+            raise SystemExit('stage pass1 needs --detector (DetectorNet weights)')
         from simcode.processing.front import WidefieldFront
-        p1 = WidefieldFront(a.detector, a.intensity, a.detector_meta or None, rule=a.rule, sigma_scale=a.sigma_scale or None)
-        say(f'pass1: per-frame intensities from {a.intensity}: {json.dumps(p1.cfg)}')
+        p1 = WidefieldFront(a.detector, int_cfg=a.intensity or None, meta=a.detector_meta or None,
+                            rule=a.rule, sigma_scale=a.sigma_scale or None, calib=a.calib)
+        say(f'pass1: physics JointIntensitySolve: {json.dumps(p1.cfg)}')
         RT['networks_pass1'] = dict(detector=a.detector, cal=a.cal, rule=a.rule or 'default', sigma_scale=a.sigma_scale or None,
                                     intensities=p1.cfg, phot_scale=a.phot_scale, window=p1.T)
         RT['fast'] = dict(batch=a.batch, solve_batch=a.solve_batch)
@@ -220,12 +214,12 @@ def _run_stages(a, movie, log):
             t0 = time.time()
             if a.phot_scale != 1.0: say(f'pattern: rows in a photon convention {a.phot_scale:.3f} x model photons: min_phot {a.min_phot:g} -> '
                                         f'{a.min_phot * a.phot_scale:g}, photon weight cap / bins scaled alike')
-            allow_neg = (a.allow_neg_trough == 1)
+            allow_neg = (a.allow_neg_trough != 0)
             if a.allow_neg_trough < 0 and a.intensity:
                 try:
-                    allow_neg = bool(json.load(open(a.intensity)).get('allow_neg_trough', False))
+                    allow_neg = bool(json.load(open(a.intensity)).get('allow_neg_trough', True))
                 except Exception:
-                    allow_neg = False
+                    allow_neg = True
             if allow_neg:
                 say('pattern: allow_neg_trough=True (unbiased per-angle sum > 0 selection)')
             P, info, clean = estimate_pattern(R, movie.shape, nn_min=a.nn_min, min_phot=a.min_phot * a.phot_scale, verbose=say, clean_rows=True,

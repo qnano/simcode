@@ -26,7 +26,7 @@ def acquisition(cell, movies, zstack, bead_align, delta_deg, work, data):
         registration=dict(mode='insitu'),
         fourpi=dict(delta_deg=delta_deg, zstack=f'{DATA}/{zstack}', bead_align=f'{DATA}/{bead_align}',
                     psf=f'{P4}/psf4pi/NPC_f_dxy15.json', pattern_ref=f'{P4}/smlm/diag/pattern_{cell}.json',
-                    detector=f'{P4}/models/detector/detector.pt', intensity_solve=f'{P4}/models/jsolve4pi/jsolve4pi.pt', coh=1.56),
+                    detector=f'{P4}/models/detector/detector.pt', coh=1.56),
         gpus=[1, 2])
 
 

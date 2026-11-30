@@ -35,33 +35,42 @@ def setup_of(c):
 
 
 def context(c):
-    """Load DetectorNet + FourPiJointIntensitySolve + z-only sigma_scale + FourPiSolve for a 4Pi acquisition."""
-    from simcode.intensity_solve.train_fourpi import load_fourpi_intensity_solve
+    """Load DetectorNet + 0-parameter FourPiJointIntensitySolve + z-only sigma_scale + FourPiSolve for a 4Pi acquisition."""
+    from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve, lut_of, psf_use
     from simcode.detector.infer import load_base
     from simcode.detector.sigma_scale import load as load_scale
     f = c['fourpi']
-    int_path = f.get('intensity_solve') or f.get('joint_solve')
-    if not int_path:
-        raise ValueError(f"{c['name']}: fourpi.intensity_solve (or fourpi.joint_solve) is required")
-    A, J, M = load_fourpi_intensity_solve(int_path, dev)
     det_path = f.get('detector') or f.get('detection_network')
-    if det_path:
-        A, _ = load_base(det_path, dev)
-    cal = f.get('sigma_scale') or M.get('sigma_scale')
+    if not det_path:
+        raise ValueError(f"{c['name']}: fourpi.detector is required")
+    if not f.get('psf'):
+        raise ValueError(f"{c['name']}: fourpi.psf is required")
+    A, _ = load_base(det_path, dev)
     T = int(f['window'])
     if A.window not in (T, 4 * T):
         raise ValueError(f"{c['name']}: DetectorNet window {A.window} incompatible with fourpi.window={T}")
-    if J.T != T:
-        raise ValueError(f"{c['name']}: FourPiJointIntensitySolve T={J.T} != fourpi.window={T}")
+    J = FourPiJointIntensitySolve(
+        T=T, P=int(f['patch']),
+        solve=f.get('solve', 'field'),
+        residual_sigma=float(f.get('residual_sigma', 1.5)),
+        lam_max=float(f.get('lam_max', 20.0)),
+        huber_tau=float(f.get('huber_tau', 3.5)),
+        vread=float(c['camera']['readnoise_e']) ** 2 + 0.2 ** 2,
+    ).to(dev).eval()
+    J.lut = lut_of(f['psf'], dev=dev)
+    if f.get('psf_angle1'):
+        J.luts_angle = [J.lut, lut_of(f['psf_angle1'], dev=dev)]
+    cal = f.get('sigma_scale')
     pat0 = json.load(open(f['pattern_ref'])) if f.get('pattern') and f.get('pattern_ref') else None
     sv = FourPiSolve(J.lut, (('inc', 0.0),) * J.K, **setup_of(c).solve_kw(c, None))
     sv.tab_lim = None
     sv.coh_scale = f['coh']
     sv.luts_angle = J.luts_angle
-    use = M.get('psf_use') or {}
+    use = psf_use(f['psf']) or {}
     for k in ('delta_deg', 'coh'):
         if k in use and abs(float(f.get(k, use[k])) - float(use[k])) > 1e-3:
-            print(f"{c['name']}: WARNING fourpi.{k} = {f.get(k)} but intensity solve PSF prescribes {use[k]}", flush=True)
+            print(f"{c['name']}: WARNING fourpi.{k} = {f.get(k)} but PSF prescribes {use[k]}", flush=True)
+    M = dict(bg_start='auto', psf=f['psf'], psf_use=use)
     return dict(A=A, J=J, meta=M, calib=load_scale(cal) if cal else None, stacked=(A.window == 4 * T),
                 pat0=pat0, sv=sv, px_nm=c['optics']['pixel_um'] * 1000)
 

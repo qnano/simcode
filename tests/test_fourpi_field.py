@@ -27,19 +27,20 @@ def _field(lut, **kw):
     return J
 
 
-def _dense_reference(J, g, Vf, bt, mu1f, frames):
+def _dense_reference(J, g, Vf, bt, mu1f, frames, var_extra=0.0):
     """explicit dense field-wide weighted LS (float64) with the solve's weights Vf, background bt and model mu1f (sandwich)"""
     from simcode.intensity_solve.fourpi import paint
     B, T, C, H, W = frames.shape
     n, kd, U, P = g['n'], g['kd'], g['U'], J.P
+    np_ = g['fp'].shape[0]
     cols = torch.zeros(B, U, T, C, H, W, dtype=torch.float64, device='cuda')
     for j in range(n):
         for k in range(kd):
             st = g['Bj'][j, :, :, k].reshape(-1, C, P, P).expand(T, C, P, P)[None].contiguous()
             f = paint((1, T, C, H, W), torch.zeros(1, dtype=torch.long, device='cuda'), g['ctr'][j:j + 1], st, 'cuda')[0]
             cols[int(g['b'][j]), int(g['R'][j, k])] = f.double()
-    for p in range(3):
-        cols[:, U - 3 + p] = g['fp'][p].reshape(H, W).double()
+    for p in range(np_):
+        cols[:, U - np_ + p] = g['fp'][p].reshape(H, W).double()
     Gm = cols.permute(0, 2, 3, 1, 4, 5).reshape(B, T, C, U, H*W)
     V = Vf.double().reshape(B, T, C, 1, H*W)
     A = (Gm*V) @ Gm.transpose(-1, -2)
@@ -48,7 +49,8 @@ def _dense_reference(J, g, Vf, bt, mu1f, frames):
     Ai = torch.linalg.inv(A)
     u = (Ai @ rhs[..., None])[..., 0]
     Wfull = Ai @ (Gm*V)                                                      # [B, T, C, U, HW]
-    Sfull = Ai @ ((Gm*V*V*(mu1f.double().reshape(B, T, C, 1, H*W) + J.vread)) @ Gm.transpose(-1, -2)) @ Ai
+    Vvar = mu1f.double().clamp(min=J.eps) + J.vread + (var_extra.expand_as(frames).double() if torch.is_tensor(var_extra) else 0.0)
+    Sfull = Ai @ ((Gm*V*V*Vvar.reshape(B, T, C, 1, H*W)) @ Gm.transpose(-1, -2)) @ Ai
     return u, Wfull, Sfull
 
 
@@ -58,13 +60,14 @@ def test_dense_reference(work4pi):
     from simcode.intensity_solve.fourpi import gather_patches
     frames, mu, b0, det, own, gt = _scene(lut, nw=2, sep=1.6, noise=True, seed=21, H=40)
     J = _field(lut)
+    assert sum(p.numel() for p in J.parameters()) == 0
     with torch.no_grad():
         o = J(frames, b0, det)
         g = o['geo']
         A, r = J.field_system(g, o['Vf'], o['Vf']*(frames - o['bgmap']))
         u, _ = J.field_ls(A, r, inverse=False)
         m1, _ = J.field_model(g, u, frames.shape)
-        ud, Wfull, Sfull = _dense_reference(J, g, o['Vf'], o['bgmap'], o['bgmap'] + m1, frames)
+        ud, Wfull, Sfull = _dense_reference(J, g, o['Vf'], o['bgmap'], o['bgmap'] + m1, frames, o['var_extra'])
     B, T, C, H, W = frames.shape
     n, P, K = g['n'], J.P, J.K
     Yref = ud.permute(0, 3, 1, 2)[g['b'][:, None], g['Rexp']].permute(0, 2, 3, 1)
@@ -72,7 +75,8 @@ def test_dense_reference(work4pi):
     Wf = Wfull.permute(0, 3, 1, 2, 4)[g['b'][:, None], g['Rexp']].reshape(n, K, T, C, H, W)            # [n, K, T, C, H, W]
     Wp, _ = gather_patches(Wf.reshape(n, K*T, C, H, W).float(), torch.arange(n, device='cuda'), g['ctr'], P)
     Wp = Wp.reshape(n, K, T, C, P, P).permute(0, 2, 3, 1, 4, 5)
-    eW = float((o['W'] - Wp).abs().max()/Wp.abs().amax())
+    Wo = o['W'][:, None] if o['W'].dim() == 5 else o['W']
+    eW = float((Wo - Wp).abs().max()/Wp.abs().amax())
     Sref = Sfull.permute(0, 3, 4, 1, 2)[g['b'][:, None, None], g['Rexp'][:, :, None], g['Rexp'][:, None, :]].permute(0, 3, 4, 1, 2)
     dS = o['S'].double().diagonal(dim1=-2, dim2=-1); dR = Sref.diagonal(dim1=-2, dim2=-1)
     eS = float(((dS - dR)/dR).abs().max())
@@ -139,38 +143,17 @@ def test_solve_truth(work4pi):
     print('  ok solve truth')
 
 
-def test_gradients(work4pi):
-    lut = _lut(work4pi)
-    if lut is None: return
-    from simcode.intensity_solve.fourpi import fourpi_intensity_solve_loss
-    frames, mu, b0, det, own, gt = _scene(lut, nw=30, sep=2.0, noise=True, seed=7)
-    J = _field(lut)
-    o = J(frames, b0, det)
-    ie = torch.arange(len(det['z']), device='cuda')
-    loss, parts = fourpi_intensity_solve_loss(o, ie, own, bg_true=b0, slope_bins=(0, 2000, 4000), slope_chan='linear')
-    loss.backward()
-    gw, gh = J.wout.weight.grad, J.head.out.weight.grad
-    print(f'  field-wide loss {float(loss.detach()):.3f} parts {parts}; |grad| wout {float(gw.abs().sum()):.3e}, head {float(gh.abs().sum()):.3e}')
-    assert torch.isfinite(loss) and float(loss.detach()) < 50 and float(gw.abs().sum()) > 0 and float(gh.abs().sum()) > 0
-    # the 'fraction' channel slope is unstable here (noisy per-frame channel sums of close pairs): 'linear' is the robust form
-    _, pf = fourpi_intensity_solve_loss({k: (v.detach() if torch.is_tensor(v) else v) for k, v in o.items()}, ie, own, bg_true=b0,
-                               slope_bins=(0, 2000, 4000), slope_chan='fraction')
-    print(f'  (channel slope, fraction form: {pf.get("slope_chan_2000", float("nan")):.3g}; linear form: {parts.get("slope_chan_2000", float("nan")):.3g})')
-    assert all(bool(torch.isfinite(p.grad).all()) for p in J.parameters() if p.grad is not None)
-    print('  ok gradients')
-
-
 def test_shared_and_angle(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
     from simcode.intensity_solve.fourpi import project
     frames, mu, b0, det, own, gt = _scene(lut, nw=3, sep=2.0)
-    J = _field(lut, w_frames='shared')
+    J = _field(lut)
     with torch.no_grad():
         o = J(frames, b0, det)
     rel = float((o['Y'] - project(o['W'], own)).abs().max()/o['Y'].abs().max())
     assert o['W'].dim() == 5 and o['Wsum'].dim() == 3 and rel < 2e-3, rel
-    J = _field(lut)
+    assert torch.equal(o['Lb'], o['L0'])
     with torch.no_grad():
         o1 = J(frames, b0, det); J.luts_angle = [lut, lut]; o2 = J(frames, b0, det)
     d = float((o1['Y'] - o2['Y']).abs().max()/o1['Y'].abs().max())
@@ -234,6 +217,6 @@ def test_coincident(work4pi):
 
 if __name__ == '__main__':
     w = sys.argv[1] if len(sys.argv) > 1 else None
-    for f in (test_dense_reference, test_exact_pair, test_noise_zscores, test_solve_truth, test_gradients, test_shared_and_angle, test_chunks, test_coincident, test_local_equivalence):
+    for f in (test_dense_reference, test_exact_pair, test_noise_zscores, test_solve_truth, test_shared_and_angle, test_chunks, test_coincident, test_local_equivalence):
         print(f.__name__, flush=True); f(w)
     print('ALL OK')

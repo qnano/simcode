@@ -1,10 +1,8 @@
 """Data-parallel training (simcode.detector.ddp): the gradient of a 2-rank run on a fixed batch split over the ranks = the single-process
-gradient on the full batch, for the losses of the two trainers:
-  * detection network (train6 / train): SyncBatchNorm + DistributedDataParallel, DetectorLoss;
-    also the BatchNorm running statistics after the step = those of the full batch;
-  * joint intensity solve (train_jlearn): intensity_solve_loss with the Reducer (nll, slope terms; with and without the excess-variance prior w_ve).
+gradient on the full batch for the detection network (SyncBatchNorm + DistributedDataParallel, DetectorLoss; also the BatchNorm running
+statistics after the step = those of the full batch).
 The 2 ranks run on ONE GPU (gloo backend with CUDA tensors; NCCL refuses two ranks on one device), small models / batches: real live
-scenes of the m1809 recipe (live_v3.args.json) and the frozen base_v4 detection network for the intensity trainers.
+scenes of the m1809 recipe (live_v3.args.json).
 Run with CUDA_VISIBLE_DEVICES=<one GPU>; skipped without CUDA or the m1809 files."""
 import os
 import tempfile
@@ -17,16 +15,12 @@ import torch.multiprocessing as mp
 
 R = Path('/mnt/data/dmdsf/simcode2_out/v1net_m1809')
 LIVE = R/'live_v3.args.json'
-BASE = R/'base_v4/v1net.pt'
-CALIB = '/mnt/data/dmdsf/simcode2_out/m1809_retrain_0fea4ac_joint/calib_z0700.psf.zip'
 pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA'),
-              pytest.mark.skipif(not (LIVE.exists() and BASE.exists() and os.path.exists(CALIB)), reason='m1809 files not available')]
+              pytest.mark.skipif(not LIVE.exists(), reason='m1809 files not available')]
 W = 2
 SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, unet_shared_features=(8, 16), unet_combiner_features=(8, 16, 32),
                unet_combiner_output_features=16, output_head_features=8)
 DET_CASES = [dict()]
-JS_CASES = [dict(w_slope=1., slope_bins=None), dict(w_slope=1., slope_bins=None, w_ve=0.02)]
-JS_MODEL = dict(wch=16, wblk=2, ch=16, nblk=2, n_proj=4, hidden=32, bf16=False)
 
 
 def _exact():
@@ -119,81 +113,3 @@ def test_detection_gradient_equals_full_batch():
         for k in ref['sd']:
             if 'running' in k:
                 assert _rel(r['sd'][k], ref['sd'][k]) < 1e-4, (case, k)
-
-
-# ------------------------------------------------------------------------------------------------ joint intensity solve
-DROW = ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz', 'bg')
-
-
-def _split_js(v, rank):
-    b = len(v['frames'])//W; lo, hi = rank*b, (rank + 1)*b
-    k = (v['det']['b'] >= lo) & (v['det']['b'] < hi)
-    new = torch.cumsum(k.long(), 0) - 1                     # new index of the kept rows
-    det = {key: x[k] for key, x in v['det'].items()}
-    det['b'] = det['b'] - lo
-    ie = v['ie']; ki = k[ie]
-    out = dict(v, det=det, ie=new[ie[ki]], Ni=v['Ni'][ki])
-    for key in ('frames', 'head', 'feat', 'bgA'):
-        out[key] = v[key][lo:hi]
-    if torch.is_tensor(v['rn2']) and v['rn2'].ndim:
-        out['rn2'] = v['rn2'][lo:hi]
-    return out
-
-
-def _js_out(o, ie):
-    """the loss input of train_jlearn (matched emitters)."""
-    return dict(I=o['I'][ie], L=o['L'][ie], ve_ratio=o['ve_ratio'])
-
-
-def _js_worker(rank, tmp):
-    from simcode.detector import ddp
-    from simcode.intensity_solve import widefield as JL
-    ctx, D = _init(rank, tmp)
-    jf = JL.JointIntensitySolve.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cuda')
-    red = ddp.Reducer()
-    res = []
-    for lk, ref in zip(JS_CASES, D['cases']):
-        C = JL.JointIntensitySolve(input_scale=0.01, input_offset=3., **JS_MODEL).cuda(); C.load_state_dict(ref['sd0']); C.train()
-        v = _split_js(D['v'], rank)
-        o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'])
-        ie = v['ie']
-        loss, _ = JL.intensity_solve_loss(_js_out(o, ie), v['Ni'], red=red, **lk)
-        loss.backward()
-        ddp.allreduce_grads(C.parameters())
-        res.append(dict(loss=float(loss.detach()), n=len(ie), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
-    if rank == 0:
-        torch.save(res, Path(tmp)/'res.pt')
-    ctx.close()
-
-
-def test_jsolve_gradient_equals_full_batch():
-    from simcode.intensity_solve import widefield as JL
-    from simcode.detector.infer import load_base
-    from simcode.intensity_solve.train import calibrate_inputs
-    from simcode.intensity_solve.train import prepare
-    _exact()
-    A, _ = load_base(str(BASE))
-    S = _sim(4, 64)
-    sc, = S.scenes(1)
-    v = prepare(S, A, sc, 0.5)
-    jf = JL.JointIntensitySolve.make_fitter(CALIB, S=21, bg_poly=3, n_irls0=3, device='cuda')
-    cases = []
-    for lk in JS_CASES:
-        torch.manual_seed(1)
-        C = JL.JointIntensitySolve(input_scale=0.01, input_offset=3., **JS_MODEL).cuda()
-        calibrate_inputs(C, A, S); _perturb(C); C.train()
-        sd0 = {k: x.clone() for k, x in C.state_dict().items()}
-        o = C(v['frames'], v['head'], v['feat'], v['bgA'], v['det'], jf, v['rn2'])
-        ie = v['ie']
-        loss, parts = JL.intensity_solve_loss(_js_out(o, ie), v['Ni'], **lk)
-        assert 'slope' in parts and (('ve' in parts) == (lk.get('w_ve', 0) > 0)), parts
-        loss.backward()
-        cases.append(dict(sd0=sd0, loss=float(loss.detach()), grads={n: p.grad.clone().cpu() for n, p in C.named_parameters() if p.requires_grad}))
-    keep = ('frames', 'head', 'feat', 'bgA', 'det', 'ie', 'Ni', 'rn2')
-    with tempfile.TemporaryDirectory() as tmp:
-        res = _run(_js_worker, dict(cases=cases, v={k: v[k] for k in keep}), Path(tmp))
-    assert 0 < res[0]['n'] < len(v['ie'])
-    for lk, ref, r in zip(JS_CASES, cases, res):
-        assert abs(r['loss'] - ref['loss']) <= 1e-5*abs(ref['loss']) + 1e-6, (lk, r['loss'], ref['loss'])
-        g0 = torch.cat([g.ravel() for g in ref['grads'].values()]); g1 = torch.cat([r['grads'][n].ravel() for n in ref['grads']])
-        assert _rel(g1, g0) < 1e-4, (lk, _rel(g1, g0))

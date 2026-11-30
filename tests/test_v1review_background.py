@@ -6,7 +6,7 @@ from simcode.processing.front import WidefieldFront
 
 def test_c_reports_background_used_in_low_probability_residual():
     f = WidefieldFront.__new__(WidefieldFront)
-    f.stats, f.p_joint, f.solve_mode, f.cfg = Counter(), .5, 'soft', {}
+    f.stats, f.p_joint, f.cfg = Counter(), .5, {}
     f.JFc = None
     frames = torch.ones(1, 6, 8, 8)
     class Readout:
@@ -18,5 +18,5 @@ def test_c_reports_background_used_in_low_probability_residual():
     f.C = Readout()
     rows = {k: torch.ones(2) for k in ('x', 'y', 'z', 'sx', 'sy', 'sz', 'N')}
     rows.update(b=torch.zeros(2, dtype=torch.long), p=torch.tensor([.9, .3]))
-    _, _, bg = f._solve_intensities(frames, None, None, frames.sum(1), rows, rows, frames[0, 0])
+    _, _, bg = f._solve_intensities(frames, frames.sum(1), rows, rows, frames[0, 0])
     assert (bg == 3).all()

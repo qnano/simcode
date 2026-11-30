@@ -1,15 +1,13 @@
-"""The detection-network model type of the processing pipeline (simcode.run --model <folder with a model.json: v1net + v1net_int>;
-simcode/processing/v1net_front.py, v1net_alt_front.py). Needs a CUDA GPU; a tiny synthetic SIM movie (120 x 120 px, 240 frames, 6-frame
-pattern).
-  folder  a model folder: a randomly initialised small detection network (v1net.pt + v1net.json, stage base) and a freshly initialised
-          joint intensity solve (jsolve.pt + jsolve.json; its zero-initialised heads make it the Poisson-weighted joint solve), int.json
-          (mode jsolve), a 1-D sigma calibration
+"""The detection-network model type of the processing pipeline (simcode.run --model <folder with model.json>;
+simcode/processing/front.py). Needs a CUDA GPU; a tiny synthetic SIM movie (120 x 120 px, 240 frames, 6-frame pattern).
+  folder  a model folder: a randomly initialised small detection network (detector.pt + detector.json, stage base) and a 1-D sigma
+          calibration (sigma_scale.json); intensity readout uses the parameter-free physics JointIntensitySolve directly
   front   WidefieldFront.run_chunk: the pass-1 chunk-file columns / shapes
   e2e     simcode.run on the synthetic movie with a stand-in for the detection network's maps (box sums of the movie: centroid position,
           window photons; the trained network is not needed to test the plumbing) and the joint intensity solve as the read-out:
           pass 1 -> pattern estimation -> pattern solve -> 'pass 2' (= the pass-1 solve) -> the four tables; the pattern pitch is
           recovered, the solved positions are closer to the emitters than the prior
-  refused stages other than 'base' (the removed DetectorNetI / DetectorNetP2 / DetectorNetD2) and models without a read-out
+  refused stages other than 'base' (the removed DetectorNetI / DetectorNetP2 / DetectorNetD2)
 Run: python tests/test_v1net_pipeline.py (or pytest tests)."""
 from contextlib import closing
 import json, os, sys, tempfile
@@ -24,7 +22,6 @@ CALIB = config.resolve('g13/calib_gauss1.3.psf.zip')
 H = 120; NF = 240; PITCH = 2.2
 SMALL = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, unet_shared_features=[8, 16], unet_combiner_features=[8, 16, 32],
              unet_combiner_output_features=16, output_head_features=4)
-JS = dict(wch=8, wblk=1, ch=8, nblk=1, n_proj=4, hidden=16, n_feat=16, bf16=False)
 
 
 def movie_tif(path, seed=0):
@@ -53,9 +50,8 @@ def movie_tif(path, seed=0):
 
 
 def stand_in_maps(A, x):
-    """the detection network's maps (patch_int.a_maps) from box sums of the frames: out [B, 1, 11, H, W] with p = 0.99 at the local maxima
-    of the window sum, x, y = background-subtracted centroid of the 9 x 9 box, N = the box sum, sigma 0.15 px; head = out's 11 channels,
-    feat = zeros (the joint solve's feature input)"""
+    """Stand-in DetectorNet output from box sums of the frames: out [B, 1, 11, H, W] with p = 0.99 at the local maxima
+    of the window sum, x, y = background-subtracted centroid of the 9 x 9 box, N = the box sum, sigma 0.15 px."""
     import torch.nn.functional as F
     B, T, h, w = x.shape
     box = lambda v: F.avg_pool2d(v, 3, 1, 1) * 9
@@ -71,36 +67,31 @@ def stand_in_maps(A, x):
     out[:, 0, 1] = cx[:, 0]; out[:, 0, 2] = cy[:, 0]; out[:, 0, 3] = 0.1
     out[:, 0, 4] = 12.0; out[:, 0, 5] = bs[:, 0]
     out[:, 0, 6:8] = 0.15; out[:, 0, 8] = 0.05; out[:, 0, 9] = 1.; out[:, 0, 10] = 20.
-    return out, out[:, 0].clone(), torch.zeros(B, JS['n_feat'], h, w, device=x.device)
+    return out, out[:, 0].clone()
 
 
 def model_folder(d, stage='base'):
-    """a detection-network model folder (module doc); stage: the v1net.json stage (anything but 'base' is refused)"""
+    """A detection-network-only model folder (no Stage-2 weights needed); stage != 'base' is refused."""
     from simcode.detector.model import DetectorNet
-    from simcode.intensity_solve.widefield import JointIntensitySolve
     os.makedirs(d, exist_ok=True)
     torch.manual_seed(0)
-    torch.save(DetectorNet(**SMALL).state_dict(), f'{d}/v1net.pt')
-    json.dump(dict(model=SMALL, stage=stage), open(f'{d}/v1net.json', 'w'))
-    torch.save(JointIntensitySolve(**JS).state_dict(), f'{d}/intensity_solve.pt')
-    json.dump(dict(model=JS, base=f'{d}/v1net.pt', calib=CALIB, psf_template='mean', p_joint=0.5, photon_label='detected'),
-              open(f'{d}/intensity_solve.json', 'w'))
-    json.dump(dict(mode='intensity_solve', base='v1net.pt', intensity_solve='intensity_solve.pt', solve='soft', allow_neg_trough=True), open(f'{d}/int.json', 'w'))
+    torch.save(DetectorNet(**SMALL).state_dict(), f'{d}/detector.pt')
+    json.dump(dict(model=SMALL, stage=stage, photon_label='detected'), open(f'{d}/detector.json', 'w'))
     json.dump(dict(bin='N', edges=[0, 1000, 1e9], sz=[1.0, 1.0]), open(f'{d}/sigma_scale.json', 'w'))
-    json.dump(dict(tiny=dict(v1net='v1net.pt', v1net_json='v1net.json', v1net_int='int.json', v1net_sigma_scale='sigma_scale.json', psf=CALIB)),
+    json.dump(dict(tiny=dict(detector='detector.pt', detector_json='detector.json', sigma_scale='sigma_scale.json', psf=CALIB)),
               open(f'{d}/model.json', 'w'))
     return d
 
 
 def test_front_columns(monkeypatch):
+    from simcode.detector.model import DetectorNet
     from simcode.processing.front import WidefieldFront
     from simcode.processing.common import load_calib
     from simcode.psf import open_movie
-    from simcode.intensity_solve import templates
-    monkeypatch.setattr(templates, 'a_maps', stand_in_maps)
+    monkeypatch.setattr(DetectorNet, 'forward', lambda self, x: stand_in_maps(self, x)[0])
     with tempfile.TemporaryDirectory() as d:
         movie_tif(f'{d}/m.tif'); model_folder(f'{d}/model')
-        front = WidefieldFront(f'{d}/model/v1net.pt', f'{d}/model/int.json', sigma_scale=f'{d}/model/sigma_scale.json')
+        front = WidefieldFront(f'{d}/model/detector.pt', calib=CALIB, sigma_scale=f'{d}/model/sigma_scale.json')
         with closing(open_movie(f'{d}/m.tif')) as movie:
             R, info = front.run_chunk(movie, load_calib(CALIB), 0, 24, crop=(5, 5, 110))
     n = len(R['x']); assert n > 0
@@ -121,17 +112,17 @@ def test_refused():
         for st in ('int', 'p2', 'p2det'):
             model_folder(f'{d}/{st}', stage=st)
             with pytest.raises(ValueError, match='stage'):
-                infer.load_model(f'{d}/{st}/v1net.pt', dev='cpu')
+                infer.load_model(f'{d}/{st}/detector.pt', dev='cpu')
         model_folder(f'{d}/m')
-        json.dump(dict(tiny=dict(v1net='v1net.pt')), open(f'{d}/m/model.json', 'w'))            # no read-out (v1net_int)
+        json.dump(dict(tiny=dict(psf=CALIB)), open(f'{d}/m/model.json', 'w'))            # no detector weights
         with pytest.raises(SystemExit):
             R.resolve(R.build_parser(), ['--movie', 'x.tif', '--calib', CALIB, '--model', f'{d}/m', '--out', f'{d}/o'])
 
 
 def test_run_end_to_end(monkeypatch):
+    from simcode.detector.model import DetectorNet
     from simcode import run as R, table as SP
-    from simcode.intensity_solve import templates
-    monkeypatch.setattr(templates, 'a_maps', stand_in_maps)
+    monkeypatch.setattr(DetectorNet, 'forward', lambda self, x: stand_in_maps(self, x)[0])
     with tempfile.TemporaryDirectory() as d:
         truth = movie_tif(f'{d}/m.tif'); model_folder(f'{d}/model')
         R.main(['--movie', f'{d}/m.tif', '--calib', CALIB, '--model', f'{d}/model', '--out', f'{d}/out', '--chunk', '240'])
@@ -146,7 +137,7 @@ def test_run_end_to_end(monkeypatch):
         T2 = SP.build_table(f'{d}/out', 'est2', kind='solve')[0]; T1 = SP.build_table(f'{d}/out', 'est', kind='solve')[0]
         assert np.allclose(T2['x'], T1['x']) and (T2['p1_index'] == np.arange(len(T2['x']))).all()          # 'pass 2' = the pass-1 solve
         rec = json.load(open(f'{d}/out/run_config.json'))
-        assert rec['status'] == 'done' and rec['settings']['detector'].endswith('v1net.pt') and 'intensity_solve' in rec['model']['files']
+        assert rec['status'] == 'done' and rec['settings']['detector'].endswith('detector.pt') and 'detector_meta' in rec['model']['files']
         tx = np.array([t[:2] for t in truth])
         def err(T):
             m = T['p'] > 0.9; xy = np.stack([T['x'][m], T['y'][m]], 1)

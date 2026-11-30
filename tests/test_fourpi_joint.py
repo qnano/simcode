@@ -166,30 +166,15 @@ def test_solve_truth(work4pi):
     print('  ok solve truth')
 
 
-def test_gradients(work4pi):
-    lut = _lut(work4pi)
-    if lut is None: return
-    from simcode.intensity_solve.fourpi import fourpi_intensity_solve_loss
-    frames, mu, b0, det, own, gt = _scene(lut, nw=40, sep=2.0, noise=True, seed=7)
-    J = _net(lut)
-    o = J(frames, b0, det)
-    ie = torch.arange(len(det['z']), device='cuda')
-    loss, parts = fourpi_intensity_solve_loss(o, ie, own, bg_true=b0, slope_bins=(0, 2000, 4000))
-    loss.backward()
-    gw, gh = J.wout.weight.grad, J.head.out.weight.grad
-    print(f'  loss {float(loss):.3f} parts {parts}; |grad| wout {float(gw.abs().sum()):.3e}, head {float(gh.abs().sum()):.3e}')
-    assert torch.isfinite(loss) and float(gw.abs().sum()) > 0 and float(gh.abs().sum()) > 0
-    assert all(bool(torch.isfinite(p.grad).all()) for p in J.parameters() if p.grad is not None)
-    print('  ok gradients')
-
-
 def test_per_angle(work4pi):
     lut = _lut(work4pi)
     if lut is None: return
     frames, mu, b0, det, own, gt = _scene(lut, nw=3, sep=2.0)
     J = _net(lut)
+    assert sum(p.numel() for p in J.parameters()) == 0
     with torch.no_grad():
         o1 = J(frames, b0, det)
+        assert torch.equal(o1['Lb'], o1['L0'])
         J.luts_angle = [lut, lut]
         o2 = J(frames, b0, det)
     d = float((o1['Y'] - o2['Y']).abs().max()/o1['Y'].abs().max())
@@ -222,7 +207,7 @@ def test_shared_weights(work4pi):
     if lut is None: return
     from simcode.intensity_solve.fourpi import project
     frames, mu, b0, det, own, gt = _scene(lut, nw=3, sep=2.0)
-    J = _net(lut, w_frames='shared')
+    J = _net(lut)
     with torch.no_grad():
         o = J(frames, b0, det)
     rel = float((o['Y'] - project(o['W'], own)).abs().max()/o['Y'].abs().max())
@@ -233,6 +218,6 @@ def test_shared_weights(work4pi):
 
 if __name__ == '__main__':
     w = sys.argv[1] if len(sys.argv) > 1 else None
-    for f in (test_perframe_windows, test_exact_and_pair, test_noise_zscores, test_solve_truth, test_gradients, test_per_angle, test_stored_resolve, test_shared_weights):
+    for f in (test_perframe_windows, test_exact_and_pair, test_noise_zscores, test_solve_truth, test_per_angle, test_stored_resolve, test_shared_weights):
         print(f.__name__, flush=True); f(w)
     print('ALL OK')

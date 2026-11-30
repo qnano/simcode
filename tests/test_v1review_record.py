@@ -1,37 +1,36 @@
 import hashlib
 import json
-import torch
 from simcode import run
 from simcode.util.runconfig import model_record
 
 
-def test_record_detects_replaced_readout(tmp_path):
-    base = tmp_path/'v1net.pt'
-    base.touch()
-    (tmp_path/'v1net.json').write_text('{}')
-    c = tmp_path/'intensity_solve.pt'
-    torch.save({}, c)
-    (tmp_path/'intensity_solve.json').write_text(json.dumps(dict(base=str(base), calib='cal.zip')))
-    cfg = tmp_path/'alt.json'
-    cfg.write_text(json.dumps(dict(mode='intensity_solve', base=str(base), intensity_solve=str(c))))
+def test_record_detects_replaced_metadata(tmp_path):
+    det = tmp_path / 'detector.pt'
+    det.touch()
+    meta = tmp_path / 'detector.json'
+    meta.write_text('{}')
+    psf = tmp_path / 'cal.zip'
+    psf.write_bytes(b'psf-v1')
+    cfg = tmp_path / 'int.json'
+    cfg.write_text(json.dumps(dict(psf=str(psf))))
     def record():
-        files = run.model_files(dict(detector=str(base), detector_meta='', intensity=str(cfg)))
+        files = run.model_files(dict(detector=str(det), detector_meta='', intensity=str(cfg)))
         return model_record('test', {}, files)['files']
     first = record()
-    assert first['intensity_solve']['sha256'] == hashlib.sha256(c.read_bytes()).hexdigest()
-    torch.save({'step': 2}, c)
-    assert record()['intensity_solve']['sha256'] != first['intensity_solve']['sha256']
+    assert first['template_psf']['sha256'] == hashlib.sha256(psf.read_bytes()).hexdigest()
+    psf.write_bytes(b'psf-v2')
+    assert record()['template_psf']['sha256'] != first['template_psf']['sha256']
 
 
-def test_existing_relative_weight_keeps_its_meaning(tmp_path, monkeypatch):
+def test_existing_relative_path_keeps_its_meaning(tmp_path, monkeypatch):
     from simcode.processing.front import intensity_config
     bundle = tmp_path / 'bundle'
     bundle.mkdir()
-    cfg = bundle / 'alt.json'
-    cfg.write_text(json.dumps(dict(mode='intensity_solve', intensity_solve='c.pt')))
+    cfg = bundle / 'int.json'
+    cfg.write_text(json.dumps(dict(psf='cal.zip')))
     for parent in (tmp_path, bundle):
-        (parent / 'c.pt').write_bytes(parent.name.encode())
+        (parent / 'cal.zip').write_bytes(parent.name.encode())
     monkeypatch.chdir(tmp_path)
-    assert intensity_config(cfg)['intensity_solve'] == str(tmp_path / 'c.pt')
-    (tmp_path / 'c.pt').unlink()
-    assert intensity_config(cfg)['intensity_solve'] == str(bundle / 'c.pt')
+    assert intensity_config(cfg)['psf'] == str(tmp_path / 'cal.zip')
+    (tmp_path / 'cal.zip').unlink()
+    assert intensity_config(cfg)['psf'] == str(bundle / 'cal.zip')

@@ -22,18 +22,3 @@ def test_validation_stream_restores_outside_rng():
     scenes = list(sim.scenes(3, seed=24))
     assert torch.equal(torch.get_rng_state(), before)
     assert torch.equal(scenes[0], next(sim.scenes(1, seed=24)))
-
-
-def test_input_statistics_use_a_separate_scene(monkeypatch):
-    from simcode.intensity_solve import train as intensity_train
-    sim = SimWindow.__new__(SimWindow)
-    sim.seed, sim.batch, sim.mid, sim.T = 17, 1, 1, 6
-    sim.live = SimpleNamespace(source=SimpleNamespace(batch=lambda n: {'frames': torch.rand(n, 18, 4, 4)}))
-    monkeypatch.setattr(intensity_train.PI, 'a_maps', lambda A, frames: (None, frames, frames + 1))
-    calibration = []
-    readout = SimpleNamespace(set_input_stats=lambda head, feat: calibration.append(head.clone()))
-    for count in (1, 3):
-        val = list(sim.scenes(count, seed=24))[0]['frames'][:, 6:12]
-        intensity_train.calibrate_inputs(readout, None, sim)
-        assert not torch.equal(calibration[-1], val)
-    assert torch.equal(*calibration)

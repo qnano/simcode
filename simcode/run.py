@@ -114,8 +114,8 @@ def resolve(ap, argv):
     a.sigma_scale = N.get('sigma_scale') or N.get('v1net_sigma_scale', '')
     a.intensity = N.get('intensity') or N.get('v1net_int', '')
     a.cov_scale_fit = int(bool(N.get('pattern_cov_scale', False))) if a.cov_scale_fit == 'model' else int(a.cov_scale_fit)
-    if not a.detector or not a.intensity:
-        ap.error(f'model {N["name"]!r} needs detector weights and intensity config (model.json keys "detector"/"intensity" or legacy "v1net"/"v1net_int")')
+    if not a.detector:
+        ap.error(f'model {N["name"]!r} needs detector weights (model.json key "detector" or legacy "v1net")')
     a.cal_pass2 = N.get('cal_sim_pass2', '')
     return a, N, N.get('cal_sim') or ''
 
@@ -169,10 +169,9 @@ def _from_config(path, rest):
 
 
 def model_files(settings):
-    """Metadata, weights and template calibrations opened indirectly by WidefieldFront."""
-    from pathlib import Path
+    """Metadata and optional intensity config files opened indirectly by WidefieldFront."""
     from simcode.detector.infer import metadata_path
-    from simcode.processing.front import intensity_config, intensity_weights_path, intensity_meta_path, read_paths
+    from simcode.processing.front import intensity_config
     files = {}
     det = settings.get('detector') or settings.get('v1net')
     if det:
@@ -180,12 +179,8 @@ def model_files(settings):
     int_cfg = settings.get('intensity') or settings.get('v1net_int')
     if int_cfg:
         alt = intensity_config(int_cfg)
-        files.update(base=alt['base'], base_meta=metadata_path(alt['base']))
-        w_path = intensity_weights_path(alt)
-        files['intensity_solve'] = w_path
-        meta = intensity_meta_path(w_path)
-        files['intensity_solve_meta'] = str(meta)
-        files['template_psf'] = read_paths(meta, ('calib',))['calib']
+        if alt.get('psf') or alt.get('calib'):
+            files['template_psf'] = alt.get('psf') or alt.get('calib')
     return files
 
 

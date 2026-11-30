@@ -28,12 +28,11 @@ SMALL_A = dict(window=6, max_intensity=20000, max_bg=100, enable3D=True, unet_sh
 COMMON = dict(live=LIVE, batch=4, size=32, label_min=150, photon_label='detected', val_batches=1, log_every=2, save_every=2, warmup=2)
 CFG = {
     'train6': dict(COMMON, stage='base', model=SMALL_A, tb_image_every=1000, tb_crlb_every=1000),
-    'train_jlearn': dict(COMMON, base=BASE, calib=CALIB, model=dict(wch=8, wblk=1, ch=8, nblk=1, n_proj=4, hidden=16, bf16=False)),
     'train': dict(COMMON, scene='plain', live=LIVE_PLAIN, label_min=100, model=dict(SMALL_A, window=3, max_bg=200)),
 }
-MODULES = {'train6': 'simcode.detector.train', 'train_jlearn': 'simcode.intensity_solve.train', 'train': 'simcode.detector.train'}
-WEIGHTS = {'train6': 'detector.pt', 'train_jlearn': 'intensity_solve.pt', 'train': 'detector.pt'}
-TRAINERS = ['train6', 'train_jlearn', 'train']
+MODULES = {'train6': 'simcode.detector.train', 'train': 'simcode.detector.train'}
+WEIGHTS = {'train6': 'detector.pt', 'train': 'detector.pt'}
+TRAINERS = ['train6', 'train']
 
 
 def _env(pythonpath):
@@ -69,15 +68,9 @@ def _load_pipeline(trainer, out):
         M = json.loads((out/'detector.json').read_text())
         net = DetectorNet(**M['model']).cuda(); net.load_state_dict(torch.load(w, map_location='cuda'))
         return net.state_dict()
-    if trainer == 'train6':
-        from simcode.detector.infer import load_model
-        net, M = load_model(w, dev='cuda')
-        return net.state_dict()
-    from simcode.intensity_solve import widefield as JL
-    from simcode.intensity_solve.train import load_intensity_solve
-    _, C, _, M = load_intensity_solve(w)
-    C2 = JL.JointIntensitySolve(**M['model']).cuda(); C2.load_state_dict(torch.load(w, map_location='cuda'))
-    return C2.state_dict()
+    from simcode.detector.infer import load_model
+    net, M = load_model(w, dev='cuda')
+    return net.state_dict()
 
 
 @pytest.mark.parametrize('trainer', TRAINERS)

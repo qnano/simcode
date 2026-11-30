@@ -11,7 +11,7 @@ def run(ds):
     model = Tc['model'] or ds.c['process']['model']
     if not model:
         raise ValueError('stage train: set train.model (or process.model) to a model folder; the pipeline does not train '
-                         'networks (train them with simcode.detector.train / bn_recal / sigma_scale / simcode.intensity_solve.train)')
+                         'networks (train DetectorNet with simcode.detector.train -> bn_recal -> sigma_scale)')
     return dict(model=model, skipped=True, note='existing model from the config; nothing trained', checks=[])
 
 
