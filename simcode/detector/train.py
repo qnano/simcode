@@ -102,7 +102,7 @@ def main(argv=None):
     ap.add_argument('--out', type=Path, help='override')
     a = ap.parse_args(argv)
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
-               count_loss_weight=0.01, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
+               count_loss_weight=0.01, gmm_components=0, val_batches=16, save_every=10000, log_every=1000, model={}, resume=True, stage='base',
                scene='sim', init=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None, photon_label='model',
                mix_presets=1, prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
@@ -157,7 +157,7 @@ def main(argv=None):
     dnet = net
     if ctx.on:
         net, dnet = ddp.wrap_detection(net, ctx, cfg.get('ddp_find_unused', False))
-    loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight']).to(dev)
+    loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight'], gmm_components=cfg['gmm_components']).to(dev)
     from lion_pytorch import Lion
     groups = [dict(params=[p for p in net.parameters() if p.requires_grad], lr_scale=1.)]
     opt = Lion(groups, lr=cfg['lr'], weight_decay=cfg['weight_decay'])

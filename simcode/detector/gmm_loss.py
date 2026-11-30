@@ -90,14 +90,14 @@ class GMMLoss(nn.Module):
         true_values = true_values.reshape(-1, max_spots, self.num_gaussians)        
         logprob_norm = torch.log(prob) - (torch.log(prob.sum(-1, keepdim=True)))
 
-        if self.gmm_components != 0:
+        if self.gmm_components != 0 and self.gmm_components < h * w:
             # This allows us to train on a much larger number of pixels without the GMM getting super large
             # Note that the normalization is still done over all pixels, so the network will learn to push down the near-zero values
-            logprob_exp = logprob_norm[:,None].expand(-1, self.num_gaussians, -1)
-            values, indices = torch.topk(logprob_exp, self.gmm_components, dim=-1, largest=True, sorted=False)
+            values, idx = torch.topk(logprob_norm, self.gmm_components, dim=-1, largest=True, sorted=False)
+            indices = idx[:, None].expand(-1, self.num_gaussians, -1)
             mu = torch.gather(mu, 2, indices)
             sigma = torch.gather(sigma, 2, indices)
-            logprob_norm = values[:,0]
+            logprob_norm = values
 
         #log_probs = gmm_log_prob(true_values, mu, sigma, prob)
         if target_mask is not None:
