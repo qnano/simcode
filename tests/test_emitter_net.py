@@ -1,0 +1,100 @@
+"""Unit tests for ResidWLSNet (exact step-0 WLS parity + gradient flow) and FullEmitterIntNet (unit gain + empty batch)."""
+import torch
+from simcode.intensity_solve.emitter_net import ResidWLSNet, FullEmitterIntNet
+
+
+class _GaussTmpl:
+    def __init__(self, P=21, sigma=1.3):
+        self.P = P
+        self.sigma = sigma
+
+    def __call__(self, off, z, angle=None):
+        n = len(off)
+        o = torch.arange(self.P, device=off.device, dtype=torch.float32) - self.P // 2
+        dx = o[None, None, :] - off[:, 0, None, None]
+        dy = o[None, :, None] - off[:, 1, None, None]
+        g = torch.exp(-0.5 * (dx * dx + dy * dy) / (self.sigma ** 2))
+        return g / g.sum((1, 2), keepdim=True)
+
+
+def test_resid_wls_step0_exact_and_backward():
+    torch.manual_seed(0)
+    B, T, H, W, n, S = 2, 6, 32, 32, 5, 21
+    frames = torch.rand(B, T, H, W) * 50.0
+    det = dict(
+        b=torch.tensor([0, 0, 1, 1, 1]),
+        x=torch.tensor([10.2, 20.4, 8.7, 15.1, 22.8]),
+        y=torch.tensor([12.3, 18.9, 14.2, 16.5, 9.4]),
+        z=torch.tensor([0.1, 0.2, 0.05, 0.3, 0.15]),
+        p=torch.full((n,), 0.9),
+    )
+    I_wls = torch.rand(n, T) * 500.0 + 50.0
+    sig_wls = torch.rand(n, T) * 20.0 + 5.0
+    o_wls = dict(
+        I=I_wls, sig=sig_wls,
+        bg_t=torch.full((n, T), 2.5),
+        vif=torch.full((n, T), 1.2),
+        overlap=torch.full((n, T), 0.1),
+        mu=torch.rand(B, T, H, W) * 40.0 + 1.0,
+        V=torch.rand(B, T, H, W) * 40.0 + 2.0,
+        fitted_bg=torch.full((B, T, H, W), 2.5),
+        ve_ratio=torch.zeros(B, 1, H, W),
+    )
+    tmpl = _GaussTmpl(P=S)
+    g = tmpl(torch.zeros(n, 2), det['z'])[:, None]
+
+    net = ResidWLSNet(T=T, P=15, ch=32, nblk=3, bf16=False)
+    out = net(frames, det, o_wls, g)
+    assert torch.allclose(out['I'], I_wls, atol=1e-5), 'Step-0 ResidWLSNet I must equal I_WLS exactly'
+    assert torch.allclose(out['sig'], sig_wls, atol=1e-5), 'Step-0 ResidWLSNet sig must equal sig_WLS exactly'
+    assert torch.allclose(out['L'], torch.diag_embed(sig_wls), atol=1e-5), 'Step-0 L must be diag(sig_WLS)'
+
+    loss = (out['I'].square().mean() + out['L'].square().mean())
+    loss.backward()
+    assert net.dmap[-1].weight.grad is not None and net.dmap[-1].weight.grad.abs().sum() > 0
+    assert net.out.weight.grad is not None and net.out.weight.grad.abs().sum() > 0
+
+    # Empty batch
+    empty_det = {k: v[:0] for k, v in det.items()}
+    empty_o = {k: (v[:0] if k in ('I', 'sig', 'bg_t', 'vif', 'overlap') else v) for k, v in o_wls.items()}
+    oe = net(frames, empty_det, empty_o, g[:0])
+    assert oe['I'].shape == (0, T) and oe['L'].shape == (0, T, T)
+
+
+def test_full_emitter_net_unit_gain_and_backward():
+    torch.manual_seed(1)
+    B, T, H, W, P = 1, 6, 32, 32, 21
+    tmpl = _GaussTmpl(P=P)
+    off = torch.tensor([[0.2, -0.3]])
+    z = torch.tensor([0.1])
+    g = tmpl(off, z)[0]  # [P, P], sums to 1
+    I_true = torch.tensor([[100.0, 400.0, 900.0, 200.0, 700.0, 300.0]])
+    bg_true = 3.0
+    frames = torch.full((B, T, H, W), bg_true)
+    cx, cy = 16, 16
+    h = P // 2
+    frames[0, :, cy - h:cy + h + 1, cx - h:cx + h + 1] += I_true[0, :, None, None] * g[None]
+
+    det = dict(
+        b=torch.tensor([0]),
+        x=torch.tensor([cx + off[0, 0]]),
+        y=torch.tensor([cy + off[0, 1]]),
+        z=z,
+        p=torch.tensor([0.95]),
+    )
+    p_map = torch.zeros(B, H, W)
+    p_map[0, cy, cx] = 0.95
+
+    net = FullEmitterIntNet(T=T, P=P, ch=32, nblk=2, bf16=False)
+    out = net(frames, det, p_map, tmpl)
+    # Zero-initialized net uses exact unit-gain matched filter w0 = g / <g,g>, so Ilin == I_true on noiseless spot!
+    assert torch.allclose(out['I'], I_true, atol=1e-2), f"Expected exact unit gain {I_true}, got {out['I']}"
+
+    loss = (out['I'] - I_true).square().mean() + out['L'].square().mean()
+    loss.backward()
+    assert net.out.weight.grad is not None and net.out.weight.grad.abs().sum() > 0
+
+    # Empty batch
+    empty_det = {k: v[:0] for k, v in det.items()}
+    oe = net(frames, empty_det, p_map, tmpl)
+    assert oe['I'].shape == (0, T) and oe['L'].shape == (0, T, T)
