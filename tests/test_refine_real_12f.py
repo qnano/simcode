@@ -32,7 +32,8 @@ def test_diff_simflux_xy_recovers_exact_position_and_gradients():
     assert (cov[:, 0, 0] > 0).all() and (cov[:, 1, 1] > 0).all()
 
     # Cross-cycle marginal NLL gradients flow cleanly to both I and L, and penalize variance inflation!
-    xyB = xy.detach() + torch.randn_like(xy) * 0.03
+    sig_true = cov.diagonal(dim1=1, dim2=2).sqrt().detach()
+    xyB = xy.detach() + torch.randn_like(xy) * (sig_true * math.sqrt(2.0))
     covB = cov.detach()
     x0_2d = torch.stack([x0, y0], 1)
     loss1, st1 = cross_cycle_loss(xy, cov, xyB, covB, x0_2d, x0_2d, pt)
@@ -40,6 +41,6 @@ def test_diff_simflux_xy_recovers_exact_position_and_gradients():
     assert I.grad is not None and I.grad.abs().sum() > 0
     assert L.grad is not None and L.grad.abs().sum() > 0
 
-    # Variance-inflation collapse check: inflating covariance 100x MUST increase cross_cycle_loss (unlike KL!)
+    # Variance-inflation collapse check: inflating covariance 100x MUST strictly increase cross_cycle_loss (unlike KL!)
     loss_inflated, _ = cross_cycle_loss(xy.detach(), cov.detach() * 100.0, xyB, covB * 100.0, x0_2d, x0_2d, pt)
-    assert loss_inflated.item() > loss1.item() + 2.0, 'Marginal NLL must strictly penalize variance inflation!'
+    assert loss_inflated.item() > loss1.item() + 2.0, f'Marginal NLL must strictly penalize variance inflation ({loss_inflated.item():.2f} vs {loss1.item():.2f})'
