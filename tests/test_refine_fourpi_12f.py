@@ -117,7 +117,7 @@ def test_diff_fourpi_xyz_recovery_ift_gradients_and_nll_guard():
     gY_auto = Y_in.grad.detach().clone()
     assert gY_auto.abs().sum() > 0
 
-    eps = 1e-2
+    eps = 0.5
     with torch.no_grad():
         Y_p = Y_clean.clone(); Y_p[0, 0, 0, 0] += eps
         Y_m = Y_clean.clone(); Y_m[0, 0, 0, 0] -= eps
