@@ -68,36 +68,47 @@ def _ols_slope(est, tgt):
     return (tc * ec).sum() / tc.square().sum().clamp(min=1e-6)
 
 
+def _target_photons(Yc, Bt):
+    """Per-(frame, channel) photons of the target-basis model: sum_k Y_k * sum_px Bt_k -> [m, T, C]."""
+    s = Bt.sum((-1, -2))                                                   # [m, Tg, C, Kt]
+    return (Yc[..., :Bt.shape[3]] * s).sum(-1)
+
+
 def fourpi_loss(ro, o_wls, v, w_slope=5.0):
     ie = v['ie']
     if len(ie) < 2:
-        return ro['Y'].sum() * 0.0, dict(nll=0.0, sim_sl=1.0, ch_sl=1.0)
+        return ro['Y'].sum() * 0.0, dict(nll=0.0, sim_sl=1.0, ch_sl=1.0, zstd=1.0)
     Y = ro['Y'][ie]                                                        # [m, T, C, K]
     Lb = ro['Lb'][ie]                                                      # [m, T, C, K, K]
     W = o_wls['W'][ie]
+    Bt = o_wls['Bt'][ie]                                                   # [m, Tg, C, Kt, P, P]
     Ystar = J4.project(W, v['mu_star'])                                    # [m, T, C, K]
     T, C, K = Y.shape[1:]
     nll, z = J4.block_nll(Y - Ystar, Lb)
     loss_nll = (nll / (T * C * K)).mean()
 
-    # Incoherent intensity channel (k=0) slope monitors: SIM-frame fractions + 4Pi-channel fractions
-    Ie = Y[..., 0]                                                         # [m, T, C]
-    It = Ystar[..., 0]
-    wt = It.sum((1, 2))
-    we = Ie.sum((1, 2))
-    ok = (wt > 100.0) & (we > 0.2 * wt)
+    # Full target-basis photons per (frame, channel) including 4Pi interference (inc + cr + ci + grad)
+    nh = _target_photons(Y, Bt)                                            # [m, T, C]
+    ns = _target_photons(Ystar, Bt).detach()                               # [m, T, C]
+    wt = ns.sum((1, 2))
+    we = nh.sum((1, 2))
+    ok = (wt > 150.0) & (we > 0.1 * wt)
     sim_sl = Y.new_tensor(1.0)
     ch_sl = Y.new_tensor(1.0)
     loss_sl = Y.new_zeros(())
     if ok.sum() > 8:
-        fe_t = Ie[ok].sum(2) / we[ok, None].clamp(min=1e-6)
-        ft_t = It[ok].sum(2) / wt[ok, None].clamp(min=1e-6)
+        fe_t = nh[ok].sum(2) / we[ok, None].clamp(min=1e-6)
+        ft_t = ns[ok].sum(2) / wt[ok, None].clamp(min=1e-6)
         sim_sl = _ols_slope(fe_t.reshape(-1), ft_t.reshape(-1))
-        fe_c = Ie[ok].sum(1) / we[ok, None].clamp(min=1e-6)
-        ft_c = It[ok].sum(1) / wt[ok, None].clamp(min=1e-6)
-        ch_sl = _ols_slope(fe_c.reshape(-1), ft_c.reshape(-1))
+        # Linear interference-channel contrast slope (true denominator -> unbiased by readout noise)
+        den = ns[ok].sum(2, keepdim=True).clamp(min=1e-3)
+        ce = (nh[ok] - nh[ok].mean(2, keepdim=True)) / den
+        ct = (ns[ok] - ns[ok].mean(2, keepdim=True)) / den
+        tok = (ns[ok].sum(2) > 0.05 * wt[ok, None])[..., None].expand_as(ct)
+        if tok.sum() > 16:
+            ch_sl = _ols_slope(ce[tok], ct[tok])
         if w_slope > 0.0:
-            loss_sl = (sim_sl - 1.0).square() + (ch_sl - 1.0).square()
+            loss_sl = 0.5 * ((sim_sl - 1.0).square() + (ch_sl - 1.0).square())
     return loss_nll + w_slope * loss_sl, dict(
         nll=float(loss_nll.detach()),
         sim_sl=float(sim_sl.detach()),
