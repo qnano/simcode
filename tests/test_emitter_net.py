@@ -128,3 +128,43 @@ def test_intensity_unet_unit_gain_and_backward():
     empty_det = {k: v[:0] for k, v in det.items()}
     oe = net(frames, empty_det, p_map, tmpl)
     assert oe['I'].shape == (0, T) and oe['L'].shape == (0, T, T)
+
+
+def test_fourpi_intensity_nets_step0_exact_and_backward():
+    from simcode.intensity_solve.fourpi_emitter_net import FourPiResidWLSNet, FourPiIntensityUNet
+    torch.manual_seed(3)
+    n, T, C, Kt, K, P = 4, 6, 4, 6, 7, 15
+    Q = P * P
+    Y0 = torch.randn(n, T, C, K) * 100.0 + 200.0
+    Y0[..., -1] = torch.randn(n, T, C) * 0.2                                 # flat channel ~ photons/px
+    L0 = torch.tril(torch.randn(n, T, C, K, K) * 0.1)
+    scales = torch.tensor([50.0, 30.0, 30.0, 10.0, 10.0, 10.0, 0.1])
+    L0 = L0 * scales[:, None]
+    ar = torch.arange(K)
+    L0[..., ar, ar] = scales
+    det = dict(dxy=torch.randn(n, 2) * 0.2, z=torch.randn(n) * 0.1)
+
+    for tg in (1, T):
+        W = torch.randn(n, C, K, P, P) * 0.1 if tg == 1 else torch.randn(n, T, C, K, P, P) * 0.1
+        Bt = torch.randn(n, tg, C, Kt, P, P) * 0.1                           # exact 6D shape from FourPiJointIntensitySolve
+        o = dict(
+            Y=Y0, L0=L0, Lb=L0, W=W, Bt=Bt,
+            own=torch.rand(n, T, C, Q) * 20.0,
+            mu1=torch.rand(n, T, C, Q) * 25.0 + 2.0,
+            bt=torch.full((n, T, C, Q), 2.0),
+            patches=dict(y=torch.rand(n, T, C, P, P) * 25.0 + 2.0),
+        )
+        for cls, kw in [(FourPiResidWLSNet, dict(ch=16, nblk=2)), (FourPiIntensityUNet, dict(ch=16))]:
+            net = cls(T=T, C=C, K=K, P=P, bf16=False, **kw)
+            ro = net(o, det)
+            assert torch.allclose(ro['Y'], Y0, atol=1e-4), f'{cls.__name__} tg={tg} step-0 Y mismatch'
+            assert torch.allclose(ro['Lb'], L0, atol=1e-4), f'{cls.__name__} tg={tg} step-0 Lb mismatch'
+            loss = ro['Y'].square().mean() + ro['Lb'].square().mean()
+            loss.backward()
+            assert net.out.weight.grad is not None and net.out.weight.grad.abs().sum() > 0
+            if hasattr(net, 'dmap'):
+                assert net.dmap[2].weight.grad is not None and net.dmap[2].weight.grad.abs().sum() > 0
+            # Empty batch safety
+            o0 = dict(Y=Y0[:0], L0=L0[:0], Lb=L0[:0])
+            ro0 = net(o0, dict(dxy=det['dxy'][:0], z=det['z'][:0]))
+            assert ro0['Y'].shape == (0, T, C, K) and ro0['Lb'].shape == (0, T, C, K, K)

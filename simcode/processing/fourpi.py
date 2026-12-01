@@ -70,8 +70,13 @@ def context(c):
     for k in ('delta_deg', 'coh'):
         if k in use and abs(float(f.get(k, use[k])) - float(use[k])) > 1e-3:
             print(f"{c['name']}: WARNING fourpi.{k} = {f.get(k)} but PSF prescribes {use[k]}", flush=True)
-    M = dict(bg_start='auto', psf=f['psf'], psf_use=use)
-    return dict(A=A, J=J, meta=M, calib=load_scale(cal) if cal else None, stacked=(A.window == 4 * T),
+    int_net = None
+    if f.get('intensity_net'):
+        from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
+        int_net, int_meta = load_fourpi_intensity_net(f['intensity_net'], dev=dev)
+        print(f"{c['name']}: loaded 4Pi intensity net {int_meta['arch']} from {f['intensity_net']}", flush=True)
+    M = dict(bg_start='auto', psf=f['psf'], psf_use=use, intensity_net=f.get('intensity_net'))
+    return dict(A=A, J=J, int_net=int_net, meta=M, calib=load_scale(cal) if cal else None, stacked=(A.window == 4 * T),
                 pat0=pat0, sv=sv, px_nm=c['optics']['pixel_um'] * 1000)
 
 
@@ -117,6 +122,8 @@ def process_file(rd, fr, ctx, a, fi, nfr):
                            p=r['p'].float(), N=r['N'].float(), sx=r['sx'].float(), sy=r['sy'].float(), sz=r['sz'].float())
                 b0 = J4.bg_start(A, out, grids[None].expand(nb, -1, -1, -1, -1), Eb, stacked, mode=ctx['meta'].get('bg_start', 'auto'))
                 o = J(Eb, b0, det)
+                if ctx.get('int_net') is not None:
+                    o = ctx['int_net'].refine_out(o, det)
                 dd = nn_dist(b, cx, cy)
                 valid = o['patches']['valid'].reshape(len(b), -1).all(1)
                 kp = ((det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1) & valid
