@@ -196,11 +196,11 @@ def extract_real_blocks(movie_path, calib_path, pattern_path, det_net, sigma_sca
     return a list of CPU-cached block dicts containing frames_A/B, bgA_A/B, p_map_A/B, cand_A/B, det_A/B,
     and exact pattern tensors pt_A/B for strictly interior persistent spots present across all 4 cycles."""
     from simcode.io.movie import open_movie
-    from simcode.psf import load_camera
+    from simcode.processing.common import load_calib
 
     T = int(det_net.window)
     mov = open_movie(movie_path)
-    cal = load_camera(calib_path)
+    cal = load_calib(calib_path, dev=dev)
     patt = torch.load(pattern_path, map_location='cpu', weights_only=False)
     X0, Y0, S = region(mov, crop, margin)
     off = torch.tensor(cal['offset'][Y0:Y0 + S, X0:X0 + S], device=dev, dtype=torch.float32)
