@@ -140,7 +140,8 @@ def diff_fourpi_xyz(sv, Y, Lb, W, Wsum, dxy_p, z_p, ls_p, sb, Phi0, doff, m, psi
     J_tot = torch.cat([Ju, Jp], 1)
 
     H = torch.einsum('nmp,nmq->npq', J_tot, J_tot)
-    diag_reg = 1e-5 * H.diagonal(dim1=1, dim2=2).clamp(min=1.0).mean(1)[:, None, None] * eyeP
+    # Per-parameter relative diagonal jitter (H_zz ~ 1e7 vs H_FF ~ 1e-2 -> never average across parameters!)
+    diag_reg = 1e-6 * torch.diag_embed(H.diagonal(dim1=1, dim2=2).clamp(min=1e-6))
     H_reg = H + diag_reg
     g = torch.einsum('nmp,nm->np', J_tot, r_tot)
     # Exact IFT: detach H_reg in the step solve so g~=0 doesn't inject noisy dH^{-1} g; keep H_reg live for cov!
